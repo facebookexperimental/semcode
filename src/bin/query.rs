@@ -17,8 +17,8 @@ use semcode::display::print_welcome_message_with_model;
 #[command(name = "semcode")]
 #[command(about = "Query the semantic code database", long_about = None)]
 struct Args {
-    /// Path to database directory or parent directory containing .semcode.db (default: search current directory)
-    #[arg(short, long)]
+    /// Path to database directory or parent directory containing .semcode.db (default: SEMCODE_DB, or current directory)
+    #[arg(short, long, env = "SEMCODE_DB")]
     database: Option<String>,
 
     /// Path to the git repository for git-aware queries
@@ -288,7 +288,7 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // Process database path with search order: 1) -d flag, 2) current directory
+    // Process database path with search order: 1) -d flag, 2) SEMCODE_DB, 3) current directory
     let database_path = process_database_path(args.database.as_deref(), None);
 
     info!("Connecting to database: {}", database_path);
@@ -936,5 +936,27 @@ mod tests {
         env::remove_var(key);
         let args = Args::try_parse_from(["query"]).unwrap();
         assert_eq!(args.git_repo, ".");
+    }
+
+    #[test]
+    fn test_database_arg_env_metadata_and_help() {
+        use clap::CommandFactory;
+
+        let mut cmd = Args::command();
+        let db_arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "database")
+            .expect("database argument must exist");
+        assert_eq!(
+            db_arg.get_env(),
+            Some(std::ffi::OsStr::new("SEMCODE_DB")),
+            "database argument must declare env = \"SEMCODE_DB\""
+        );
+
+        let help = cmd.render_help().to_string();
+        assert!(
+            help.contains("[env: SEMCODE_DB="),
+            "expected `[env: SEMCODE_DB=` in --help output:\n{help}"
+        );
     }
 }

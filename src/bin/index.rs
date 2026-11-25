@@ -35,8 +35,8 @@ struct Args {
     #[arg(short, long, default_value = ".")]
     source: PathBuf,
 
-    /// Path to database directory or parent directory containing .semcode.db (default: search source dir, then current dir)
-    #[arg(short, long)]
+    /// Path to database directory or parent directory containing .semcode.db (default: SEMCODE_DB, source dir, or current dir)
+    #[arg(short, long, env = "SEMCODE_DB")]
     database: Option<String>,
 
     /// File extensions to process (comma-separated). Omitted means the
@@ -2100,7 +2100,7 @@ fn resolve_git_range(args: &Args) -> Result<String> {
 async fn run_pipeline(args: Args) -> Result<()> {
     info!("Starting Tree-sitter pipeline processing");
 
-    // Process database path with search order: 1) -d flag, 2) source directory, 3) current directory
+    // Process database path with search order: 1) -d flag, 2) SEMCODE_DB, 3) source directory, 4) current directory
     let database_path = process_database_path(args.database.as_deref(), Some(&args.source));
 
     // Resolve the range before table setup, not just before the wipe: on
@@ -2417,6 +2417,28 @@ mod tests {
         assert_eq!(
             result.unwrap().unwrap_err().to_string(),
             "Failed to fetch manifest: HTTP 503 Service Unavailable"
+        );
+    }
+
+    #[test]
+    fn test_database_arg_env_metadata_and_help() {
+        use clap::CommandFactory;
+
+        let mut cmd = Args::command();
+        let db_arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "database")
+            .expect("database argument must exist");
+        assert_eq!(
+            db_arg.get_env(),
+            Some(std::ffi::OsStr::new("SEMCODE_DB")),
+            "database argument must declare env = \"SEMCODE_DB\""
+        );
+
+        let help = cmd.render_help().to_string();
+        assert!(
+            help.contains("[env: SEMCODE_DB="),
+            "expected `[env: SEMCODE_DB=` in --help output:\n{help}"
         );
     }
 }

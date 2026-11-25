@@ -6,11 +6,11 @@ use std::path::Path;
 /// Process database path argument according to semcode's database location rules
 ///
 /// This function implements the standard semcode database path resolution logic:
-/// 1. If `database_arg` is provided:
+/// 1. If `database_arg` is provided and non-empty after trimming whitespace:
 ///    - If it's a directory, look for `.semcode.db` within it
 ///    - Otherwise, use the path as-is (direct database path)
-/// 2. If `database_arg` is None, check the `SEMCODE_DB` environment variable
-///    (same directory/suffix semantics as the `-d` flag)
+/// 2. If `database_arg` is None, empty, or whitespace-only, check the `SEMCODE_DB`
+///    environment variable (same directory/suffix semantics as the `-d` flag)
 /// 3. If neither is set:
 ///    - For indexing operations: prefer `source_dir/.semcode.db`, fallback to current directory
 ///    - For query operations: use current directory `./.semcode.db`
@@ -22,7 +22,7 @@ use std::path::Path;
 /// # Returns
 /// String representation of the database path to use
 pub fn process_database_path(database_arg: Option<&str>, source_dir: Option<&Path>) -> String {
-    match database_arg {
+    match database_arg.map(str::trim).filter(|s| !s.is_empty()) {
         Some(path) => resolve_path(path),
         None => {
             // Check SEMCODE_DB environment variable before falling back to
@@ -197,6 +197,36 @@ mod tests {
             Some(v) => std::env::set_var("SEMCODE_DB", v),
             None => std::env::remove_var("SEMCODE_DB"),
         }
+    }
+
+    #[test]
+    fn test_whitespace_arg_and_env_var_ignored() {
+        struct EnvGuard<'a> {
+            _lock: std::sync::MutexGuard<'a, ()>,
+            saved: Option<String>,
+        }
+        impl Drop for EnvGuard<'_> {
+            fn drop(&mut self) {
+                match self.saved.take() {
+                    Some(v) => std::env::set_var("SEMCODE_DB", v),
+                    None => std::env::remove_var("SEMCODE_DB"),
+                }
+            }
+        }
+        let _guard = EnvGuard {
+            _lock: ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()),
+            saved: std::env::var("SEMCODE_DB").ok(),
+        };
+
+        std::env::set_var("SEMCODE_DB", "   \t ");
+        assert_eq!(process_database_path(Some("   "), None), "./.semcode.db");
+        assert_eq!(
+            process_database_path(Some(""), Some(Path::new("/source/code"))),
+            "/source/code/.semcode.db"
+        );
+
+        std::env::set_var("SEMCODE_DB", "/env/fallback.db");
+        assert_eq!(process_database_path(Some("  "), None), "/env/fallback.db");
     }
 }
 

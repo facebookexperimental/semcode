@@ -2628,8 +2628,8 @@ async fn mcp_show_callchain_with_limits(
 #[command(name = "semcode-mcp")]
 #[command(about = "Semcode MCP Server - Provides semantic code search via Model Context Protocol", long_about = None)]
 struct Args {
-    /// Path to database directory or parent directory containing .semcode.db (default: search current directory)
-    #[arg(short, long)]
+    /// Path to database directory or parent directory containing .semcode.db (default: SEMCODE_DB, or current directory)
+    #[arg(short, long, env = "SEMCODE_DB")]
     database: Option<String>,
 
     /// Path to the git repository for git-aware queries
@@ -6629,6 +6629,24 @@ fn main() -> Result<()> {
     result
 }
 
+fn startup_database_display(
+    database_arg: Option<&str>,
+    fallback_env: impl FnOnce() -> Option<String>,
+) -> String {
+    database_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            fallback_env()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "(auto-detect)".to_string())
+}
+
 async fn run() -> Result<()> {
     // Suppress ORT verbose logging
     std::env::set_var("ORT_LOG_LEVEL", "ERROR");
@@ -6638,11 +6656,12 @@ async fn run() -> Result<()> {
 
     let args = Args::parse();
 
+    let display_database = startup_database_display(args.database.as_deref(), || {
+        std::env::var("SEMCODE_DB").ok()
+    });
+
     eprintln!("Starting Semcode MCP Server...");
-    eprintln!(
-        "Database: {}",
-        args.database.as_deref().unwrap_or("(auto-detect)")
-    );
+    eprintln!("Database: {}", display_database);
     eprintln!("Git repository: {}", args.git_repo);
     eprintln!(
         "Lazy loading: {}",
@@ -6654,7 +6673,7 @@ async fn run() -> Result<()> {
         args.max_concurrent_requests
     );
 
-    // Process database path with search order: 1) -d flag, 2) current directory
+    // Process database path with search order: 1) -d flag, 2) SEMCODE_DB, 3) current directory
     let database_path = process_database_path(args.database.as_deref(), None);
 
     // Create MCP server
@@ -8453,5 +8472,50 @@ mod tests {
         assert!(text.contains("Via Macros"), "{text}");
         assert!(text.contains("via WRAP"), "{text}");
         assert!(text.contains("c1"), "{text}");
+    }
+
+    #[test]
+    fn test_database_arg_env_metadata_and_help() {
+        use clap::CommandFactory;
+
+        let mut cmd = Args::command();
+        let db_arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "database")
+            .expect("database argument must exist");
+        assert_eq!(
+            db_arg.get_env(),
+            Some(std::ffi::OsStr::new("SEMCODE_DB")),
+            "database argument must declare env = \"SEMCODE_DB\""
+        );
+
+        let help = cmd.render_help().to_string();
+        assert!(
+            help.contains("[env: SEMCODE_DB="),
+            "expected `[env: SEMCODE_DB=` in --help output:\n{help}"
+        );
+    }
+
+    #[test]
+    fn test_startup_database_display() {
+        assert_eq!(
+            startup_database_display(Some(" /tmp/cli.db "), || {
+                panic!("env fallback should not be evaluated")
+            }),
+            "/tmp/cli.db"
+        );
+        assert_eq!(
+            startup_database_display(Some(""), || Some(" /tmp/env.db ".to_string())),
+            "/tmp/env.db"
+        );
+        assert_eq!(
+            startup_database_display(Some("   "), || Some("/tmp/env.db".to_string())),
+            "/tmp/env.db"
+        );
+        assert_eq!(
+            startup_database_display(None, || Some("   ".to_string())),
+            "(auto-detect)"
+        );
+        assert_eq!(startup_database_display(None, || None), "(auto-detect)");
     }
 }
