@@ -918,6 +918,7 @@ fn show_indirect_callers(
     writer: &mut dyn Write,
 ) -> Result<()> {
     use crate::database::resolution::Evidence;
+    use crate::database::resolution::IndirectCaller;
 
     if indirect.is_empty() {
         return Ok(());
@@ -934,21 +935,36 @@ fn show_indirect_callers(
         return Ok(());
     }
 
+    // A typed-member row is a direct call to a definition, not a call
+    // through a function pointer: it stands under its own header, never
+    // under the pointer one.
+    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) = confident
+        .iter()
+        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+
     // The header goes up whenever anything indirect was found, including the
     // case where all of it is member-name evidence: a bare `Note:` hanging
     // off the direct callers reads as a footnote to them, and "further" says
-    // there was a list above when there was not.
-    let header = format!("\n{}", "=== Indirect Callers ===".bold().green());
+    // there was a list above when there was not. A section with pointer
+    // rows is headed Indirect Callers; a section with only direct calls
+    // keeps the neutral Callers heading.
+    let section = if !typed.is_empty() && via_pointer.is_empty() {
+        "=== Callers ==="
+    } else {
+        "=== Indirect Callers ==="
+    };
+    let header = format!("\n{}", section.bold().green());
     writeln!(writer, "{header}")?;
-    if !confident.is_empty() {
+
+    if !via_pointer.is_empty() {
         writeln!(
             writer,
             "{} call sites can reach it through a function pointer:",
-            confident.len()
+            via_pointer.len()
         )?;
     }
 
-    for (i, caller) in confident.iter().enumerate() {
+    for (i, caller) in via_pointer.iter().enumerate() {
         let where_from = if caller.caller_name.is_empty() {
             "(file scope)".to_string()
         } else {
@@ -1013,6 +1029,58 @@ fn show_indirect_callers(
                     elsewhere.bright_black(),
                     confidence.bright_black()
                 )?;
+            }
+            Evidence::TypedMethod { .. } => {
+                unreachable!("typed row partitioned out of the pointer section");
+            }
+        }
+    }
+
+    if !typed.is_empty() {
+        writeln!(writer, "{} call sites call it directly:", typed.len())?;
+    }
+
+    for (i, caller) in typed.iter().enumerate() {
+        let where_from = if caller.caller_name.is_empty() {
+            "(file scope)".to_string()
+        } else {
+            caller.caller_name.clone()
+        };
+
+        writeln!(
+            writer,
+            "  {}. {} at {}:{} [{}]",
+            (i + 1).to_string().yellow(),
+            where_from.cyan(),
+            caller.site_file.bright_black(),
+            caller.site_line,
+            caller.site_kind.bright_black()
+        )?;
+
+        match &caller.evidence {
+            Evidence::TypedMethod {
+                owner,
+                definition_file,
+                definition_line,
+                definition_count,
+            } => {
+                let definitions = match definition_count {
+                    1 => "1 definition".to_string(),
+                    n => format!("{n} definitions"),
+                };
+                writeln!(
+                    writer,
+                    "     defined in {}::{} at {}:{}, {} ({})",
+                    owner.cyan(),
+                    caller.member.cyan(),
+                    definition_file.bright_black(),
+                    definition_line,
+                    definitions.bright_black(),
+                    "receiver type matches".bright_black()
+                )?;
+            }
+            Evidence::StatedAtSite | Evidence::Registered { .. } => {
+                unreachable!("pointer row partitioned out of the typed section");
             }
         }
     }
@@ -1541,9 +1609,12 @@ fn write_caller_above(
 /// confident dispatchers shown as answers, and the member-name-only sites
 /// folded into a count line. Both matter to the callers of this section: a
 /// zero `shown` with a nonzero `by_name_only` is not an isolated function.
+/// `shown` covers both sections below; `direct_shown` is the typed-member
+/// share, so summaries can name dispatchers and direct callers separately.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IndirectChainSummary {
     pub shown: usize,
+    pub direct_shown: usize,
     pub by_name_only: usize,
 }
 
@@ -1561,6 +1632,100 @@ pub fn weak_dispatch_note(count: usize, further: bool) -> String {
     )
 }
 
+/// One entry per calling function: a function calling through the same
+/// member twice is one way in, not two.
+fn group_reverse_chain_sites<'a>(
+    callers: &[&'a crate::database::resolution::IndirectCaller],
+) -> (
+    Vec<String>,
+    HashMap<String, Vec<&'a crate::database::resolution::IndirectCaller>>,
+) {
+    let mut order: Vec<String> = Vec::new();
+    let mut sites: HashMap<String, Vec<&'a crate::database::resolution::IndirectCaller>> =
+        HashMap::new();
+    for caller in callers.iter().copied() {
+        let key = if caller.caller_name.is_empty() {
+            format!("{}:{}", caller.site_file, caller.site_line)
+        } else {
+            caller.caller_name.clone()
+        };
+        if !sites.contains_key(&key) {
+            order.push(key.clone());
+        }
+        sites.entry(key).or_default().push(caller);
+    }
+    (order, sites)
+}
+
+/// One reverse-chain entry: the site line plus the chain above the site,
+/// when the site names the code it sits in. `verb` is the action after the
+/// location: pointer rows dispatch a member, typed rows call a definition.
+async fn write_reverse_chain_group(
+    db: &DatabaseManager,
+    git_sha: &str,
+    depth: usize,
+    writer: &mut dyn Write,
+    group: &[&crate::database::resolution::IndirectCaller],
+    verb: &str,
+) -> Result<()> {
+    let first = group[0];
+    let more = if group.len() > 1 {
+        format!(" ({} sites)", group.len())
+    } else {
+        String::new()
+    };
+
+    if first.caller_name.is_empty() {
+        writeln!(
+            writer,
+            "{} at {}:{} {}{}",
+            "STORE".yellow(),
+            first.site_file.bright_black(),
+            first.site_line,
+            verb,
+            more
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        writer,
+        "{} ({}:{}) {}{}",
+        first.caller_name.yellow(),
+        first.site_file.bright_black(),
+        first.site_line,
+        verb,
+        more
+    )?;
+
+    // A chain above the site can only be walked by name, so the name must
+    // belong to the code the site is in. bcache writes its sysfs stores
+    // with a STORE() macro and lib/raid has another, so walking `STORE`
+    // answers with the callers of every macro sharing the name — the
+    // altivec xor routines, under a shrinker callback.
+    //
+    // One definition, in the file the site is in, or no chain.
+    let definitions = db
+        .find_all_functions_git_aware(&first.caller_name, git_sha)
+        .await?;
+    let names_the_site = definitions.len() == 1
+        && definitions
+            .first()
+            .is_some_and(|f| f.file_path == first.site_file);
+
+    if depth > 0 && names_the_site {
+        // One level deeper than is printed, so the printed nodes carry the
+        // file and line the deeper walk resolves for them.
+        let above =
+            build_reverse_callchain_with_git(db, &first.caller_name, depth + 1, Some(git_sha))
+                .await?;
+        for child in &above.children {
+            write_caller_above(child, 1, depth, writer)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn write_indirect_reverse_chain(
     db: &DatabaseManager,
     name: &str,
@@ -1569,6 +1734,8 @@ pub async fn write_indirect_reverse_chain(
     limit: usize,
     writer: &mut dyn Write,
 ) -> Result<IndirectChainSummary> {
+    use crate::database::resolution::Evidence;
+
     let indirect = db.find_indirect_callers(name, git_sha).await?;
     if indirect.is_empty() {
         return Ok(IndirectChainSummary::default());
@@ -1581,89 +1748,35 @@ pub async fn write_indirect_reverse_chain(
     let (confident, by_name_only): (Vec<_>, Vec<_>) =
         indirect.iter().partition(|caller| caller.is_confident());
 
-    // One entry per dispatching function: a function dispatching through the
-    // same member twice is one way in, not two.
-    let mut order: Vec<String> = Vec::new();
-    let mut sites: HashMap<String, Vec<&crate::database::resolution::IndirectCaller>> =
-        HashMap::new();
-    for caller in &confident {
-        let key = if caller.caller_name.is_empty() {
-            format!("{}:{}", caller.site_file, caller.site_line)
-        } else {
-            caller.caller_name.clone()
-        };
-        if !sites.contains_key(&key) {
-            order.push(key.clone());
-        }
-        sites.entry(key).or_default().push(caller);
-    }
+    // A typed-member row is a direct call to a definition, not a call
+    // through a function pointer: each side gets its own section below,
+    // mirroring show_indirect_callers.
+    let (typed, via_pointer): (Vec<_>, Vec<_>) = confident
+        .into_iter()
+        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+    let (order, sites) = group_reverse_chain_sites(&via_pointer);
+    let (typed_order, typed_sites) = group_reverse_chain_sites(&typed);
 
-    writeln!(
-        writer,
-        "\n{}",
-        "=== Reverse Chain (Through a Function Pointer) ==="
-            .bold()
-            .magenta()
-    )?;
-
-    let shown = order.len().min(limit.max(1));
-    for key in order.iter().take(shown) {
-        let group = &sites[key];
-        let first = group[0];
-        let more = if group.len() > 1 {
-            format!(" ({} sites)", group.len())
-        } else {
-            String::new()
-        };
-
-        if first.caller_name.is_empty() {
-            writeln!(
-                writer,
-                "{} at {}:{} dispatches {}{}",
-                "STORE".yellow(),
-                first.site_file.bright_black(),
-                first.site_line,
-                first.member,
-                more
-            )?;
-            continue;
-        }
-
+    // The weak-only note hangs off the pointer header, so the header
+    // goes up when nothing confident was found.
+    if !order.is_empty() || typed_order.is_empty() {
         writeln!(
             writer,
-            "{} ({}:{}) dispatches {}{}",
-            first.caller_name.yellow(),
-            first.site_file.bright_black(),
-            first.site_line,
-            first.member,
-            more
+            "\n{}",
+            "=== Reverse Chain (Through a Function Pointer) ==="
+                .bold()
+                .magenta()
         )?;
+    }
 
-        // A chain above the site can only be walked by name, so the name must
-        // belong to the code the site is in. bcache writes its sysfs stores
-        // with a STORE() macro and lib/raid has another, so walking `STORE`
-        // answers with the callers of every macro sharing the name — the
-        // altivec xor routines, under a shrinker callback.
-        //
-        // One definition, in the file the site is in, or no chain.
-        let definitions = db
-            .find_all_functions_git_aware(&first.caller_name, git_sha)
-            .await?;
-        let names_the_site = definitions.len() == 1
-            && definitions
-                .first()
-                .is_some_and(|f| f.file_path == first.site_file);
-
-        if depth > 0 && names_the_site {
-            // One level deeper than is printed, so the printed nodes carry the
-            // file and line the deeper walk resolves for them.
-            let above =
-                build_reverse_callchain_with_git(db, &first.caller_name, depth + 1, Some(git_sha))
-                    .await?;
-            for child in &above.children {
-                write_caller_above(child, 1, depth, writer)?;
-            }
-        }
+    // Each section shows at most `limit` entries; typed-only output
+    // never borrows the pointer header or its verb.
+    let cap = limit.max(1);
+    let shown = order.len().min(cap);
+    for key in order.iter().take(shown) {
+        let group = &sites[key];
+        let verb = format!("dispatches {}", group[0].member);
+        write_reverse_chain_group(db, git_sha, depth, writer, group, &verb).await?;
     }
 
     if order.len() > shown {
@@ -1674,17 +1787,58 @@ pub async fn write_indirect_reverse_chain(
         )?;
     }
 
+    // Typed rows name a definition, not a dispatch: they stand under
+    // their own header with a verb to match, and the chain above each
+    // site is walked the same way.
+    if !typed_order.is_empty() {
+        writeln!(
+            writer,
+            "\n{}",
+            "=== Reverse Chain (Direct Method Calls) ==="
+                .bold()
+                .magenta()
+        )?;
+    }
+
+    let typed_shown = typed_order.len().min(cap);
+    for key in typed_order.iter().take(typed_shown) {
+        let group = &typed_sites[key];
+        let first = group[0];
+        let owner = match &first.evidence {
+            Evidence::TypedMethod { owner, .. } => owner,
+            _ => unreachable!("typed section holds only typed rows"),
+        };
+        let verb = format!("calls {}::{}", owner.cyan(), first.member.cyan());
+        write_reverse_chain_group(db, git_sha, depth, writer, group, &verb).await?;
+    }
+
+    if typed_order.len() > typed_shown {
+        writeln!(
+            writer,
+            "{}",
+            format!(
+                "... and {} more method call sites",
+                typed_order.len() - typed_shown
+            )
+            .bright_black()
+        )?;
+    }
+
     if !by_name_only.is_empty() {
         let note = format!(
             "\n{} {}",
             "Note:".yellow(),
-            weak_dispatch_note(by_name_only.len(), !confident.is_empty())
+            weak_dispatch_note(
+                by_name_only.len(),
+                !order.is_empty() || !typed_order.is_empty()
+            )
         );
         writeln!(writer, "{note}")?;
     }
 
     Ok(IndirectChainSummary {
-        shown,
+        shown: shown + typed_shown,
+        direct_shown: typed_shown,
         by_name_only: by_name_only.len(),
     })
 }

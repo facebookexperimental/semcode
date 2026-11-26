@@ -579,7 +579,7 @@ async fn write_indirect_callers(
     git_sha: &str,
     buffer: &mut Vec<u8>,
 ) -> Result<()> {
-    use semcode::Evidence;
+    use semcode::{Evidence, IndirectCaller};
 
     let indirect = db.find_indirect_callers(function_name, git_sha).await?;
     if indirect.is_empty() {
@@ -589,15 +589,31 @@ async fn write_indirect_callers(
     let (confident, by_name_only): (Vec<_>, Vec<_>) =
         indirect.iter().partition(|caller| caller.is_confident());
 
+    // A typed-member row is a direct call to a definition, not a call
+    // through a function pointer: it stands under its own header, never
+    // under the pointer one.
+    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) = confident
+        .iter()
+        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+
+    // A section with pointer rows is headed Indirect Callers; a section
+    // with only direct calls keeps the neutral Callers heading.
     if !confident.is_empty() {
-        writeln!(buffer, "\n=== Indirect Callers ===")?;
+        if !typed.is_empty() && via_pointer.is_empty() {
+            writeln!(buffer, "\n=== Callers ===")?;
+        } else {
+            writeln!(buffer, "\n=== Indirect Callers ===")?;
+        }
+    }
+
+    if !via_pointer.is_empty() {
         writeln!(
             buffer,
             "{} call sites can reach it through a function pointer:",
-            confident.len()
+            via_pointer.len()
         )?;
 
-        for (i, caller) in confident.iter().enumerate() {
+        for (i, caller) in via_pointer.iter().enumerate() {
             let where_from = if caller.caller_name.is_empty() {
                 "(file scope)"
             } else {
@@ -634,6 +650,56 @@ async fn write_indirect_callers(
                         registration_count,
                         if *registration_count == 1 { "" } else { "s" }
                     )?;
+                }
+                Evidence::TypedMethod { .. } => {
+                    unreachable!("typed row partitioned out of the pointer section");
+                }
+            }
+        }
+    }
+
+    if !typed.is_empty() {
+        writeln!(buffer, "{} call sites call it directly:", typed.len())?;
+
+        for (i, caller) in typed.iter().enumerate() {
+            let where_from = if caller.caller_name.is_empty() {
+                "(file scope)"
+            } else {
+                caller.caller_name.as_str()
+            };
+            writeln!(
+                buffer,
+                "  {}. {} at {}:{} [{}]",
+                i + 1,
+                where_from,
+                caller.site_file,
+                caller.site_line,
+                caller.site_kind
+            )?;
+
+            match &caller.evidence {
+                Evidence::TypedMethod {
+                    owner,
+                    definition_file,
+                    definition_line,
+                    definition_count,
+                } => {
+                    writeln!(
+                        buffer,
+                        "     defined in {}::{} at {}:{}, {} (receiver type matches)",
+                        owner,
+                        caller.member,
+                        definition_file,
+                        definition_line,
+                        if *definition_count == 1 {
+                            "1 definition".to_string()
+                        } else {
+                            format!("{definition_count} definitions")
+                        }
+                    )?;
+                }
+                Evidence::StatedAtSite | Evidence::Registered { .. } => {
+                    unreachable!("pointer row partitioned out of the typed section");
                 }
             }
         }
@@ -2469,11 +2535,17 @@ async fn mcp_show_callchain_with_limits(
         writeln!(buffer, "Total direct callers: {}", callers.len())?;
         writeln!(buffer, "Total direct callees: {}", callees.len())?;
 
-        if dispatched.shown > 0 {
+        // Typed rows are direct calls, not dispatches: dispatching sites
+        // and method call sites get their own summary lines.
+        let dispatching = dispatched.shown.saturating_sub(dispatched.direct_shown);
+        if dispatching > 0 {
+            writeln!(buffer, "Dispatching sites that reach it: {dispatching}")?;
+        }
+        if dispatched.direct_shown > 0 {
             writeln!(
                 buffer,
-                "Dispatching sites that reach it: {}",
-                dispatched.shown
+                "Method call sites that reach it: {}",
+                dispatched.direct_shown
             )?;
         }
 

@@ -1764,6 +1764,10 @@ mod ambiguity_note_tests {
         assert!(!qualifier_matches_path("sync::arc::Arc", "Ar"));
         assert!(qualifier_matches_path("fmt::<Foo as Display>", "Foo"));
         assert!(qualifier_matches_path("fmt::<Foo as Display>", "Display"));
+        // The receiver side of the typed-member join: a trait-impl owner
+        // answers for the implementing type.
+        assert!(qualifier_matches_path("src::lib::<S as Tr>", "S"));
+        assert!(qualifier_matches_path("src::lib::<S as Tr>", "Tr"));
         assert!(qualifier_matches_path(
             "fmt::<Foo as fmt::Display>",
             "Display"

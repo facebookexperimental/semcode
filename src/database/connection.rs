@@ -2046,11 +2046,145 @@ impl DatabaseManager {
         self.type_chained_receivers(&mut sites, &manifest).await?;
         self.type_global_receivers(&mut sites, &manifest).await?;
 
-        Ok(indirect_callers(
-            &registrations,
-            &group_by_member(sites),
-            &stated,
-        ))
+        let mut found = indirect_callers(&registrations, &group_by_member(sites), &stated);
+        found.extend(
+            self.typed_member_callers(member, target, &manifest, &found, git_sha)
+                .await?,
+        );
+        found.sort_by(|a, b| {
+            (
+                &a.caller_name,
+                &a.site_file,
+                a.site_line,
+                a.site_byte_start,
+                &a.member,
+                &a.site_kind,
+            )
+                .cmp(&(
+                    &b.caller_name,
+                    &b.site_file,
+                    b.site_line,
+                    b.site_byte_start,
+                    &b.member,
+                    &b.site_kind,
+                ))
+        });
+        found.dedup();
+        Ok(found)
+    }
+
+    /// Callers that reach an inherent method through its receiver's type.
+    ///
+    /// A site written `w.process(1)` records the receiver type `Widget`
+    /// beside the member `process`, but nothing is ever installed in that
+    /// member: inherent methods have no registration rows, so the join
+    /// above finds nothing. A site whose receiver type names an owner
+    /// joins that owner's member instead: the functions table stores the
+    /// definition under a qualifier the receiver type addresses, checked
+    /// with the same rule qualified queries already use.
+    ///
+    /// One row per site: a site the registration join already answered
+    /// keeps its row, and several definitions matching one site still
+    /// answer once. A site that states no receiver type joins nothing:
+    /// member names alone over-match.
+    async fn typed_member_callers(
+        &self,
+        member: &str,
+        target: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        answered: &[crate::database::resolution::IndirectCaller],
+        git_sha: &str,
+    ) -> Result<Vec<crate::database::resolution::IndirectCaller>> {
+        use crate::database::resolution::{at_revision, Evidence, IndirectCaller};
+
+        // The definitions the query addresses, owner-filtered the same way
+        // the definition lookup filters them: a qualified query joins only
+        // its owner's sites, a bare one joins every owner's.
+        let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
+        let addressed: Vec<_> = addressed
+            .into_iter()
+            .filter(|func| func.qualifier.is_some())
+            .collect();
+        if addressed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sites = at_revision(
+            self.dispatch_site_store.find_by_member(member).await?,
+            manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        self.type_chained_receivers(&mut sites, manifest).await?;
+        self.type_global_receivers(&mut sites, manifest).await?;
+
+        // Sites the registration join already answered keep their row.
+        type SiteKey = (String, String, u32, u64, String, String);
+        let mut occupied: std::collections::HashSet<SiteKey> = answered
+            .iter()
+            .map(|caller| {
+                (
+                    caller.caller_name.clone(),
+                    caller.site_file.clone(),
+                    caller.site_line,
+                    caller.site_byte_start,
+                    caller.member.clone(),
+                    caller.site_kind.clone(),
+                )
+            })
+            .collect();
+
+        let mut found = Vec::new();
+        for site in &sites {
+            let Some(receiver_type) = site.receiver_type.as_deref() else {
+                continue;
+            };
+            let key: SiteKey = (
+                site.caller_name.clone(),
+                site.file_path.clone(),
+                site.line,
+                site.byte_start,
+                site.member.clone(),
+                site.kind.as_str().to_string(),
+            );
+            if !occupied.insert(key) {
+                continue;
+            }
+            let mut matching: Vec<_> = addressed
+                .iter()
+                .filter(|func| {
+                    func.qualifier.as_deref().is_some_and(|qualifier| {
+                        crate::types::qualifier_matches_path(qualifier, receiver_type)
+                    })
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            // Whichever definition comes first in the tree, so the answer
+            // does not change with the order rows come back in.
+            matching
+                .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            let exemplar = matching[0];
+            found.push(IndirectCaller {
+                caller_name: site.caller_name.clone(),
+                site_file: site.file_path.clone(),
+                site_line: site.line,
+                site_byte_start: site.byte_start,
+                member: site.member.clone(),
+                site_kind: site.kind.as_str().to_string(),
+                evidence: Evidence::TypedMethod {
+                    owner: exemplar
+                        .qualifier
+                        .clone()
+                        .expect("typed join only keeps qualified definitions"),
+                    definition_file: exemplar.file_path.clone(),
+                    definition_line: exemplar.line_start,
+                    definition_count: matching.len(),
+                },
+            });
+        }
+
+        Ok(found)
     }
 
     /// Finish typing the receivers the analyzer could only half-type.

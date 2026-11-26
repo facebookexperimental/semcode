@@ -771,10 +771,18 @@ async fn show_callchain_with_limits(
     println!("Total direct callers: {}", callers.len());
     println!("Total direct callees: {}", callees.len());
 
-    if reached_through_pointer.shown > 0 {
+    // Typed rows are direct calls, not dispatches: dispatching sites
+    // and method call sites get their own summary lines.
+    let dispatching = reached_through_pointer
+        .shown
+        .saturating_sub(reached_through_pointer.direct_shown);
+    if dispatching > 0 {
+        println!("Dispatching sites that reach it: {dispatching}");
+    }
+    if reached_through_pointer.direct_shown > 0 {
         println!(
-            "Dispatching sites that reach it: {}",
-            reached_through_pointer.shown
+            "Method call sites that reach it: {}",
+            reached_through_pointer.direct_shown
         );
     }
 
