@@ -752,15 +752,28 @@ async fn show_callchain_with_limits(
                     println!("   └─ {}", target.yellow());
                 }
                 if site.targets.len() > 3 {
-                    println!(
-                        "   └─ {} more of {} installed in {}::{}, see `implementors {}.{}`",
-                        (site.targets.len() - 3).to_string().yellow(),
-                        site.targets.len(),
-                        site.container_type,
-                        site.member,
-                        site.container_type,
-                        site.member
-                    );
+                    // A typed row names definitions, never installations.
+                    if site.typed_method {
+                        println!(
+                            "   └─ {} more of {} defined as {}::{}, see `func {}::{}`",
+                            (site.targets.len() - 3).to_string().yellow(),
+                            site.targets.len(),
+                            site.container_type,
+                            site.member,
+                            site.container_type,
+                            site.member
+                        );
+                    } else {
+                        println!(
+                            "   └─ {} more of {} installed in {}::{}, see `implementors {}.{}`",
+                            (site.targets.len() - 3).to_string().yellow(),
+                            site.targets.len(),
+                            site.container_type,
+                            site.member,
+                            site.container_type,
+                            site.member
+                        );
+                    }
                 }
             }
         }
@@ -791,6 +804,7 @@ async fn show_callchain_with_limits(
         && dispatched.is_empty()
         && reached_through_pointer.shown == 0
         && reached_through_pointer.by_name_only == 0
+        && dispatched.is_empty()
     {
         println!(
             "{} This function is isolated (no callers or callees)",

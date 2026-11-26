@@ -1247,6 +1247,11 @@ pub struct ResolvedDispatch {
     /// (Some), rather than a receiver's member (None). Both forward
     /// surfaces render the slot's first-wins/run-all wording from it.
     pub lsm_kind: Option<DispatchKind>,
+    /// A row the receiver-type join adds rather than an installation:
+    /// the site names a type whose owner defines the member, so the
+    /// targets are qualified definitions. The calls surface lists only
+    /// these rows; the chain surfaces list every row alike.
+    pub typed_method: bool,
 }
 
 /// The member recorded for a call through, or an installation into, an

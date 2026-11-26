@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Reverse typed-member join: a site whose receiver type names an owner
-// reaches that owner's member, even where nothing was ever installed in
-// it. Inherent methods have no registration rows, so the slot join finds
+// Typed-member join: a site whose receiver type names an owner reaches
+// that owner's member, even where nothing was ever installed in it.
+// Inherent methods have no registration rows, so the slot join finds
 // nothing; the functions table holds the definition under a qualifier
-// the receiver type addresses.
+// the receiver type addresses. The reverse direction lists the callers;
+// the forward direction lists the same rows under Dispatches.
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -355,4 +356,114 @@ async fn an_inherent_rust_method_answers_through_the_receiver() {
 
     let callers = db.find_indirect_callers("S::im", &git_sha).await.unwrap();
     assert_eq!(caller_names(&callers), vec!["ruser"], "{callers:?}");
+}
+
+#[tokio::test]
+async fn forward_dispatch_joins_the_typed_site() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // driver names Widget::process through a typed receiver only: no
+    // direct edge carries it, and the slot holds no row for it, so the
+    // one row below is the receiver-type join's own.
+    let resolved = db
+        .resolve_dispatches_in(&["driver".to_string()], &git_sha)
+        .await
+        .unwrap();
+    let rows = resolved.get("driver").expect("typed site joins nothing");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].member, "process", "{rows:?}");
+    assert_eq!(rows[0].targets, vec!["Widget::process"], "{rows:?}");
+    assert!(rows[0].typed_method, "{rows:?}");
+}
+
+#[tokio::test]
+async fn forward_dispatch_pins_the_owner_and_spares_the_untyped() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // typed_user's receiver is Nav, while Script and Wefax define the
+    // same member beside it: only Nav's definition joins.
+    let resolved = db
+        .resolve_dispatches_in(&["typed_user".to_string()], &git_sha)
+        .await
+        .unwrap();
+    let rows = resolved
+        .get("typed_user")
+        .expect("typed site joins nothing");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].targets, vec!["Nav::process_afc"], "{rows:?}");
+
+    // auto's type is unknown and T names no owner in the tree: a join
+    // by member alone would hand both callers Nav's method.
+    for caller in ["auto_user", "tmpl_user"] {
+        let resolved = db
+            .resolve_dispatches_in(&[caller.to_string()], &git_sha)
+            .await
+            .unwrap();
+        assert!(!resolved.contains_key(caller), "{caller}: {resolved:?}");
+    }
+}
+
+#[tokio::test]
+async fn forward_dispatch_lists_the_rust_trait_and_inherent_targets() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // ruser's two sites take the typed path together: tm through the
+    // trait impl's owner, im through the inherent one.
+    let resolved = db
+        .resolve_dispatches_in(&["ruser".to_string()], &git_sha)
+        .await
+        .unwrap();
+    let rows = resolved.get("ruser").expect("typed sites join nothing");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let inherent = rows
+        .iter()
+        .find(|row| row.member == "im")
+        .expect("{rows:?}");
+    assert_eq!(inherent.targets, vec!["shapes::S::im"], "{rows:?}");
+    let through_trait = rows
+        .iter()
+        .find(|row| row.member == "tm")
+        .expect("{rows:?}");
+    assert_eq!(
+        through_trait.targets,
+        vec!["shapes::<S as Tr>::tm"],
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|row| row.typed_method), "{rows:?}");
+}
+
+async fn forward_text(db: &DatabaseManager, name: &str, sha: &str) -> String {
+    let mut out = Vec::new();
+    semcode::callchain::show_callees_to_writer(db, name, &mut out, false, sha)
+        .await
+        .unwrap();
+    plain(&String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn calls_lists_the_typed_target_under_dispatches() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // driver calls nothing by name: the definition below arrives only
+    // through the Dispatches section.
+    let text = forward_text(&db, "driver", &git_sha).await;
+    assert!(text.contains("=== Dispatches ==="), "{text}");
+    assert!(text.contains("Widget::process"), "{text}");
+    assert!(!text.contains("doesn't call any other"), "{text}");
+
+    let text = forward_text(&db, "ruser", &git_sha).await;
+    assert!(text.contains("=== Dispatches ==="), "{text}");
+    assert!(text.contains("shapes::S::im"), "{text}");
+    assert!(text.contains("shapes::<S as Tr>::tm"), "{text}");
+}
+
+#[tokio::test]
+async fn calls_of_an_untyped_only_caller_lists_no_dispatches() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // auto_user's only member site states no receiver type, so no row
+    // joins it: the direct callee lists alone, with no section below.
+    let text = forward_text(&db, "auto_user", &git_sha).await;
+    assert!(text.contains("make_nav"), "{text}");
+    assert!(!text.contains("Dispatches"), "{text}");
 }

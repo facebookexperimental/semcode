@@ -753,7 +753,19 @@ async fn mcp_show_calls(
                 .get_function_callees_in(function_name, git_sha, subject_context)
                 .await?;
 
-            if calls.is_empty() {
+            // A call through a typed receiver reaches a definition no
+            // direct edge names. Fetch those rows before deciding the
+            // direct section is the whole answer: the info line below is
+            // only true when both come back empty.
+            let dispatched = db
+                .resolve_dispatches_in(&[function_name.to_string()], git_sha)
+                .await
+                .unwrap_or_default();
+            let typed: Vec<_> = dispatched
+                .get(function_name)
+                .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
+                .unwrap_or_default();
+            if calls.is_empty() && typed.is_empty() {
                 writeln!(
                     buffer,
                     "Info: {entity_type} '{function_name}' doesn't call any other functions{}",
@@ -768,7 +780,7 @@ async fn mcp_show_calls(
                     calls.len(),
                     scope_suffix(subject_context)
                 )?;
-            } else {
+            } else if !calls.is_empty() {
                 writeln!(buffer, "\n=== Direct Calls ===")?;
                 writeln!(
                     buffer,
@@ -814,6 +826,32 @@ async fn mcp_show_calls(
                             )?;
                         }
                         _ => {}
+                    }
+                }
+            }
+
+            // Those rows list under their own section. Installed targets
+            // stay with the chain's section.
+            if !typed.is_empty() {
+                writeln!(buffer, "\n=== Dispatches ===")?;
+                for site in typed {
+                    writeln!(
+                        buffer,
+                        "{} {}->{} ({}:{})",
+                        function_name, site.receiver_expr, site.member, site.file_path, site.line
+                    )?;
+                    for target in site.targets.iter().take(3) {
+                        writeln!(buffer, "   └─ {target}")?;
+                    }
+                    if site.targets.len() > 3 {
+                        writeln!(
+                            buffer,
+                            "   └─ {} more of {} defined as {}::{}, see find_function",
+                            site.targets.len() - 3,
+                            site.targets.len(),
+                            site.container_type,
+                            site.member
+                        )?;
                     }
                 }
             }
@@ -2516,7 +2554,18 @@ async fn mcp_show_callchain_with_limits(
                             writeln!(buffer, "   └─ {target}")?;
                         }
                         if site.targets.len() > 3 {
-                            writeln!(
+                            // A typed row names definitions, never installations.
+                            if site.typed_method {
+                                writeln!(
+                                    buffer,
+                                    "   └─ {} more of {} defined as {}::{}, see find_function",
+                                    site.targets.len() - 3,
+                                    site.targets.len(),
+                                    site.container_type,
+                                    site.member
+                                )?;
+                            } else {
+                                writeln!(
                                 buffer,
                                 "   └─ {} more of {} installed in {}::{}, see find_implementors",
                                 site.targets.len() - 3,
@@ -2524,6 +2573,7 @@ async fn mcp_show_callchain_with_limits(
                                 site.container_type,
                                 site.member
                             )?;
+                            }
                         }
                     }
                 }

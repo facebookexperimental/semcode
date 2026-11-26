@@ -1304,6 +1304,10 @@ impl DatabaseManager {
         // and ops tables are shared: cache what each one holds.
         let mut slots: std::collections::HashMap<(String, String), Vec<String>> =
             std::collections::HashMap::new();
+        // A typed member is looked up once per receiver type: the same site
+        // shape recurs across the callers one chain passes through.
+        let mut typed: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
 
         for caller in callers {
             let mut sites = at_revision(
@@ -1368,6 +1372,7 @@ impl DatabaseManager {
                         line: site.line,
                         targets,
                         lsm_kind: Some(site.kind),
+                        typed_method: false,
                     });
                     continue;
                 }
@@ -1376,7 +1381,7 @@ impl DatabaseManager {
                 // implementations of its member whose container the bound
                 // names. Only where the receiver type is missing — a typed
                 // site takes the slot path it always took.
-                let (container_type, targets) =
+                let (container_type, targets, typed_method) =
                     match (site.receiver_type.clone(), site.receiver_bound.clone()) {
                         (None, Some(bound)) => {
                             let mut targets: Vec<String> = at_revision(
@@ -1399,7 +1404,7 @@ impl DatabaseManager {
                             .collect();
                             targets.sort();
                             targets.dedup();
-                            (bound, targets)
+                            (bound, targets, false)
                         }
                         (Some(container_type), _) => {
                             // A site whose receiver type is unknown reaches
@@ -1426,7 +1431,27 @@ impl DatabaseManager {
                                     targets
                                 }
                             };
-                            (container_type, targets)
+                            // A typed site the slot holds nothing for still
+                            // names its owner's member: inherent methods are
+                            // never installed anywhere, so the slot lookup
+                            // above finds no row for them. The owner check is
+                            // the same rule qualified queries already use,
+                            // and a site the slot answered keeps its row.
+                            let (targets, typed_method) = if targets.is_empty() {
+                                (
+                                    self.typed_method_targets(
+                                        &site.member,
+                                        &container_type,
+                                        git_sha,
+                                        &mut typed,
+                                    )
+                                    .await?,
+                                    true,
+                                )
+                            } else {
+                                (targets, false)
+                            };
+                            (container_type, targets, typed_method)
                         }
                         (None, None) => continue,
                     };
@@ -1443,6 +1468,7 @@ impl DatabaseManager {
                     line: site.line,
                     targets,
                     lsm_kind: None,
+                    typed_method,
                 });
             }
 
@@ -2185,6 +2211,49 @@ impl DatabaseManager {
         }
 
         Ok(found)
+    }
+
+    /// The definitions a typed site reaches through its receiver's type.
+    ///
+    /// The forward half of the typed-member join: a site whose receiver
+    /// type names an owner reaches that owner's member, even where no
+    /// registration row installs anything in it. The candidate fetch and
+    /// the owner check run the same rule from the site's member and
+    /// receiver type instead of from a queried name. A site stating no
+    /// receiver type never reaches here, since member names alone
+    /// over-match.
+    async fn typed_method_targets(
+        &self,
+        member: &str,
+        receiver_type: &str,
+        git_sha: &str,
+        cache: &mut std::collections::HashMap<(String, String), Vec<String>>,
+    ) -> Result<Vec<String>> {
+        let key = (member.to_string(), receiver_type.to_string());
+        if let Some(known) = cache.get(&key) {
+            return Ok(known.clone());
+        }
+        let mut joined: Vec<String> = self
+            .find_all_functions_git_aware(member, git_sha)
+            .await?
+            .iter()
+            .filter(|func| {
+                func.qualifier.as_deref().is_some_and(|qualifier| {
+                    crate::types::qualifier_matches_path(qualifier, receiver_type)
+                })
+            })
+            .map(|func| {
+                format!(
+                    "{}::{}",
+                    func.qualifier.as_deref().unwrap_or_default(),
+                    member
+                )
+            })
+            .collect();
+        joined.sort();
+        joined.dedup();
+        cache.insert(key, joined.clone());
+        Ok(joined)
     }
 
     /// Finish typing the receivers the analyzer could only half-type.

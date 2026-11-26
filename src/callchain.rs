@@ -1476,14 +1476,25 @@ pub async fn show_callees_to_writer(
                 .next()
                 .map(|definition| definition.callees)
                 .unwrap_or_default();
-            if callees.is_empty() {
+            // A call through a typed receiver reaches a definition no
+            // direct edge names. Fetch those rows before deciding the
+            // direct section is the whole answer: the info line below is
+            // only true when both come back empty.
+            let dispatched = db
+                .resolve_dispatches_in(&[name.to_string()], git_sha)
+                .await?;
+            let typed: Vec<_> = dispatched
+                .get(name)
+                .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
+                .unwrap_or_default();
+            if callees.is_empty() && typed.is_empty() {
                 let info_msg = format!(
                     "{} Function '{}' doesn't call any other functions",
                     "Info:".yellow(),
                     name
                 );
                 writeln!(writer, "{info_msg}")?;
-            } else {
+            } else if !callees.is_empty() {
                 let header = format!("\n{}", "=== Direct Callees ===".bold().green());
                 writeln!(writer, "{header}")?;
 
@@ -1536,6 +1547,39 @@ pub async fn show_callees_to_writer(
                             );
                             writeln!(writer, "{info}")?;
                         }
+                    }
+                }
+            }
+
+            // Those rows list under their own section. Installed targets
+            // stay with the chain's section.
+            if !typed.is_empty() {
+                let header = format!("\n{}", "=== Dispatches ===".bold().blue());
+                writeln!(writer, "{header}")?;
+                for site in typed {
+                    let where_ = format!("{}:{}", site.file_path, site.line);
+                    writeln!(
+                        writer,
+                        "{} {}->{} ({})",
+                        name.cyan(),
+                        site.receiver_expr.bright_black(),
+                        site.member.cyan(),
+                        where_.bright_black()
+                    )?;
+                    for target in site.targets.iter().take(3) {
+                        writeln!(writer, "   └─ {}", target.yellow())?;
+                    }
+                    if site.targets.len() > 3 {
+                        writeln!(
+                            writer,
+                            "   └─ {} more of {} defined as {}::{}, see `func {}::{}`",
+                            (site.targets.len() - 3).to_string().yellow(),
+                            site.targets.len(),
+                            site.container_type,
+                            site.member,
+                            site.container_type,
+                            site.member
+                        )?;
                     }
                 }
             }
