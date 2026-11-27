@@ -2091,6 +2091,7 @@ mod tests {
                 receiver_base_type: None,
                 receiver_field: None,
                 receiver_bound: None,
+                arity: None,
                 kind: crate::types::DispatchKind::MemberArrow,
                 target: None,
             }],

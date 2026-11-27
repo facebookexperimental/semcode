@@ -59,6 +59,7 @@ impl DispatchSiteStore {
         let mut receiver_base_type = StringBuilder::new();
         let mut receiver_field = StringBuilder::new();
         let mut receiver_bound = StringBuilder::new();
+        let mut arity = Int64Builder::new();
         let mut kind = StringBuilder::new();
         let mut target = StringBuilder::new();
 
@@ -74,6 +75,7 @@ impl DispatchSiteStore {
             receiver_base_type.append_option(site.receiver_base_type.as_deref());
             receiver_field.append_option(site.receiver_field.as_deref());
             receiver_bound.append_option(site.receiver_bound.as_deref());
+            arity.append_option(site.arity.map(|count| count as i64));
             kind.append_value(site.kind.as_str());
             target.append_value(site.target.as_deref().unwrap_or(""));
         }
@@ -108,6 +110,7 @@ impl DispatchSiteStore {
                 "receiver_bound",
                 Arc::new(receiver_bound.finish()) as ArrayRef,
             ),
+            ("arity", Arc::new(arity.finish()) as ArrayRef),
             ("kind", Arc::new(kind.finish()) as ArrayRef),
             ("target", Arc::new(target.finish()) as ArrayRef),
         ])?;
@@ -238,6 +241,14 @@ impl DispatchSiteStore {
             receiver_base_type: optional_text("receiver_base_type")?,
             receiver_field: optional_text("receiver_field")?,
             receiver_bound: optional_text("receiver_bound")?,
+            arity: {
+                let column = get_column::<Int64Array>(batch, "arity")?;
+                if column.is_null(row) {
+                    None
+                } else {
+                    u32::try_from(column.value(row)).ok()
+                }
+            },
             kind,
             target: optional_text("target")?.filter(|t| !t.is_empty()),
         })

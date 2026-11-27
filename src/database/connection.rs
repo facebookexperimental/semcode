@@ -2096,6 +2096,33 @@ impl DatabaseManager {
                 ))
         });
         found.dedup();
+        // A typed row is a direct call to the definition its evidence names.
+        // Where the answer is about one overload of several same-file,
+        // same-owner definitions, rows reaching the other overloads do not
+        // belong under its heading: the call site records only the member
+        // name, so listing them here says another overload's callers are
+        // this one's. A bare name spanning several owners aggregates
+        // across the definitions it addresses by design, so the scoping
+        // stops there: each answer lists the callers of the definitions
+        // it is about.
+        if let Some(about) = self
+            .find_function_with_manifest_reporting(target, &manifest, crate::domain::Context::Any)
+            .await?
+            .chosen()
+        {
+            if !about.spans_owners() {
+                found.retain(|caller| {
+                    !matches!(&caller.evidence, crate::database::resolution::Evidence::TypedMethod {
+                        owner,
+                        definition_file,
+                        definition_line,
+                        ..
+                    } if Some(owner.as_str()) == about.function.qualifier.as_deref()
+                        && *definition_file == about.function.file_path
+                        && *definition_line != about.function.line_start)
+                });
+            }
+        }
         Ok(found)
     }
 
@@ -2185,6 +2212,21 @@ impl DatabaseManager {
                 .collect();
             if matching.is_empty() {
                 continue;
+            }
+            // An overload set answers one member under one owner: where the
+            // site carries its argument count, the definition choice prefers
+            // the same-count overload. Uncounted sites, and counted sites
+            // with no same-count answer, fall back to the first definition
+            // in the tree, so a default argument or a pack still reaches.
+            if let Some(wanted) = site.arity {
+                let same_count: Vec<_> = matching
+                    .iter()
+                    .filter(|func| func.parameters.len() == wanted as usize)
+                    .copied()
+                    .collect();
+                if !same_count.is_empty() {
+                    matching = same_count;
+                }
             }
             // Whichever definition comes first in the tree, so the answer
             // does not change with the order rows come back in.
@@ -9808,6 +9850,7 @@ mod tests {
             receiver_base_type: None,
             receiver_field: None,
             receiver_bound: None,
+            arity: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };
@@ -9915,6 +9958,7 @@ mod tests {
             receiver_base_type: None,
             receiver_field: None,
             receiver_bound: None,
+            arity: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };

@@ -52,11 +52,39 @@ fn write_fixture(repo: &Path) {
         repo.join("widget.cpp"),
         "struct Widget {\n\
          \tvoid process(int v) { (void)v; }\n\
+         \tvoid process(int a, int b) { (void)a; (void)b; }\n\
+         };\n\
+         struct Gadget {\n\
+         \tvoid process(int v) { (void)v; }\n\
+         };\n\
+         struct Flip {\n\
+         \tvoid run(int a, int b) { (void)a; (void)b; }\n\
+         \tvoid run(int v) { (void)v; }\n\
          };\n\
          void driver()\n\
          {\n\
          \tWidget w;\n\
+         \tw.process(1, 2);\n\
+         }\n\
+         void one()\n\
+         {\n\
+         \tWidget w;\n\
          \tw.process(1);\n\
+         }\n\
+         void gad()\n\
+         {\n\
+         \tGadget g;\n\
+         \tg.process(1);\n\
+         }\n\
+         void fdriver()\n\
+         {\n\
+         \tFlip f;\n\
+         \tf.run(1, 2);\n\
+         }\n\
+         void fone()\n\
+         {\n\
+         \tFlip f;\n\
+         \tf.run(1);\n\
          }\n",
     )
     .unwrap();
@@ -176,22 +204,23 @@ fn caller_names(callers: &[semcode::IndirectCaller]) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn a_typed_member_call_reaches_the_receivers_method() {
+async fn an_overload_answer_lists_only_the_same_arity_caller() {
     let (_dir, db, git_sha) = index_fixture().await;
 
+    // driver passes two arguments, so its site joins the two-argument
+    // overload; the answer is about the one-argument overload, which one
+    // reaches with one. Dropping the count rejoins by rank, so this also
+    // pins the arity-blind mutant: uncounted, the answer would list driver
+    // beside one.
     let callers = db
         .find_indirect_callers("Widget::process", &git_sha)
         .await
         .unwrap();
-    assert_eq!(caller_names(&callers), vec!["driver"], "{callers:?}");
-    assert!(
-        callers.iter().all(|c| c.evidence.is_type_matched()),
-        "{callers:?}"
-    );
+    assert_eq!(caller_names(&callers), vec!["one"], "{callers:?}");
 }
 
 #[tokio::test]
-async fn reverse_display_lists_the_typed_caller() {
+async fn reverse_display_scopes_overload_rows_to_the_answered_definition() {
     let (_dir, db, git_sha) = index_fixture().await;
 
     let mut output = Vec::new();
@@ -205,14 +234,113 @@ async fn reverse_display_lists_the_typed_caller() {
     .await
     .unwrap();
     let output = plain(&String::from_utf8(output).unwrap());
+    // one's one-argument site reaches the answered overload, so the
+    // reverse display lists it as a definition with its receiver type
+    // matching ...
     assert!(
-        output.contains("driver") && output.contains("receiver type matches"),
+        output.contains("one")
+            && output.contains("defined in Widget::process at")
+            && output.contains("(receiver type matches)"),
+        "same-arity caller missing from reverse display:\n{output}"
+    );
+    assert!(
+        !output.contains("driver"),
+        "other overload's caller listed:\n{output}"
+    );
+    // ... but the answer still says which overload it is about, and that
+    // wording names the arguments, not the file or the configuration.
+    assert!(
+        output.contains("widget.cpp:2") && output.contains("Which overload"),
+        "answer lost its overload note:\n{output}"
+    );
+}
+
+#[tokio::test]
+async fn reverse_chain_scopes_overload_rows_to_the_answered_definition() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // one's site reaches the one-argument overload, so under the
+    // one-argument heading the reverse chain lists one and not driver.
+    let mut output = Vec::new();
+    let summary = semcode::callchain::write_indirect_reverse_chain(
+        &db,
+        "Widget::process",
+        &git_sha,
+        2,
+        10,
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let output = plain(&String::from_utf8(output).unwrap());
+    assert!(
+        output.contains("one") && output.contains("calls Widget::process"),
+        "same-arity caller missing from reverse chain:\n{output}"
+    );
+    assert!(
+        !output.contains("driver"),
+        "other overload's caller listed:\n{output}"
+    );
+    assert_eq!(summary.direct_shown, 1, "{summary:?}");
+    assert_eq!(summary.shown, 1, "{summary:?}");
+
+    // The full chain carries the same section: one reaches the answered
+    // definition, and nothing else does.
+    let mut chain = Vec::new();
+    semcode::callchain::show_callchain_to_writer(&db, "Widget::process", &mut chain, &git_sha)
+        .await
+        .unwrap();
+    let chain = plain(&String::from_utf8(chain).unwrap());
+    assert!(
+        chain.contains("one") && chain.contains("calls Widget::process"),
+        "same-arity caller missing from call chain:\n{chain}"
+    );
+    assert!(
+        !chain.contains("driver") && !chain.contains("isolated"),
+        "other overload's caller listed, or the reached chain reads isolated:\n{chain}"
+    );
+}
+
+#[tokio::test]
+async fn a_typed_member_call_reaches_the_receivers_method() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // Gadget defines process once, so its typed caller lists with no
+    // overload scoping in play.
+    let callers = db
+        .find_indirect_callers("Gadget::process", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(caller_names(&callers), vec!["gad"], "{callers:?}");
+    assert!(
+        callers.iter().all(|c| c.evidence.is_type_matched()),
+        "{callers:?}"
+    );
+}
+
+#[tokio::test]
+async fn reverse_display_lists_the_typed_caller() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    let mut output = Vec::new();
+    semcode::callchain::show_callers_to_writer(
+        &db,
+        "Gadget::process",
+        &mut output,
+        false,
+        &git_sha,
+    )
+    .await
+    .unwrap();
+    let output = plain(&String::from_utf8(output).unwrap());
+    assert!(
+        output.contains("gad") && output.contains("receiver type matches"),
         "typed caller missing from reverse display:\n{output}"
     );
     // A direct method call is a definition, never an installation: the
     // row reads as one, and nothing here borrows the slot wording.
     assert!(
-        output.contains("defined in Widget::process at")
+        output.contains("defined in Gadget::process at")
             && output.contains("(receiver type matches)"),
         "typed row does not read as a definition:\n{output}"
     );
@@ -229,7 +357,7 @@ async fn reverse_chain_lists_the_typed_caller_as_a_direct_call() {
     let mut output = Vec::new();
     let summary = semcode::callchain::write_indirect_reverse_chain(
         &db,
-        "Widget::process",
+        "Gadget::process",
         &git_sha,
         2,
         10,
@@ -239,7 +367,7 @@ async fn reverse_chain_lists_the_typed_caller_as_a_direct_call() {
     .unwrap();
     let output = plain(&String::from_utf8(output).unwrap());
     assert!(
-        output.contains("driver") && output.contains("calls Widget::process"),
+        output.contains("gad") && output.contains("calls Gadget::process"),
         "typed caller missing from reverse chain:\n{output}"
     );
     // A direct method call is not a dispatch: neither the pointer header
@@ -258,12 +386,12 @@ async fn reverse_chain_lists_the_typed_caller_as_a_direct_call() {
     // The full chain carries the same section, and its summary counts the
     // row as a direct call rather than a dispatch.
     let mut chain = Vec::new();
-    semcode::callchain::show_callchain_to_writer(&db, "Widget::process", &mut chain, &git_sha)
+    semcode::callchain::show_callchain_to_writer(&db, "Gadget::process", &mut chain, &git_sha)
         .await
         .unwrap();
     let chain = plain(&String::from_utf8(chain).unwrap());
     assert!(
-        chain.contains("calls Widget::process"),
+        chain.contains("calls Gadget::process"),
         "typed caller missing from call chain:\n{chain}"
     );
     assert!(
@@ -273,6 +401,55 @@ async fn reverse_chain_lists_the_typed_caller_as_a_direct_call() {
             && !chain.contains("Dispatching")
             && !chain.contains("installed in"),
         "call chain borrows slot wording:\n{chain}"
+    );
+}
+
+#[tokio::test]
+async fn a_two_argument_first_overload_answers_its_own_caller() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // Flip lists the two-argument overload first, so the answer is about
+    // it: fdriver's two-argument site joins it while fone's one-argument
+    // site joins the other overload. Without the count both sites rejoin
+    // by rank, so this also pins the arity-blind mutant.
+    let callers = db
+        .find_indirect_callers("Flip::run", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(caller_names(&callers), vec!["fdriver"], "{callers:?}");
+}
+
+#[tokio::test]
+async fn a_bare_name_aggregates_every_owners_typed_callers() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // The bare name answers for every owner that writes it: Nav's two
+    // typed callers stay listed even though the answer is about Script's
+    // definition. An owner-blind scoping would drop them with the
+    // other-overload rows.
+    let callers = db
+        .find_indirect_callers("process_afc", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        caller_names(&callers),
+        vec!["param_user", "typed_user"],
+        "{callers:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_bare_overload_answer_keeps_the_other_overloads_caller() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // Bare `process` spans Widget and Gadget, so the answer aggregates
+    // across both owners: driver's two-argument site stays listed even
+    // though the answer is about Widget's one-argument overload.
+    let callers = db.find_indirect_callers("process", &git_sha).await.unwrap();
+    assert_eq!(
+        caller_names(&callers),
+        vec!["driver", "gad", "one"],
+        "{callers:?}"
     );
 }
 

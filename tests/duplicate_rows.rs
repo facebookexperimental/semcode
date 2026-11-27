@@ -76,6 +76,7 @@ async fn a_batch_holding_one_dispatch_site_twice_still_inserts() {
         receiver_base_type: None,
         receiver_field: None,
         receiver_bound: None,
+        arity: None,
         kind: semcode::DispatchKind::MemberArrow,
         target: None,
     };
@@ -104,6 +105,7 @@ async fn a_generic_bound_survives_the_round_trip() {
         receiver_base_type: None,
         receiver_field: None,
         receiver_bound: Some("Display".into()),
+        arity: Some(2),
         kind: semcode::DispatchKind::MemberArrow,
         target: None,
     };
@@ -117,6 +119,7 @@ async fn a_generic_bound_survives_the_round_trip() {
         Some("Display"),
         "{found:?}"
     );
+    assert_eq!(found[0].arity, Some(2), "{found:?}");
 }
 
 #[tokio::test]
