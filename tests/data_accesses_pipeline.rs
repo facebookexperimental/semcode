@@ -289,3 +289,39 @@ async fn revision_filter_holds_back_later_rows() {
         .unwrap();
     assert_eq!(at_second.len(), 5, "second revision sees all five");
 }
+
+#[tokio::test]
+async fn awkward_names_still_match() {
+    // Quote-only escaping: backslash is literal in an equality filter,
+    // so doubling it (the regexp_match rule) would match nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseManager::new(
+        dir.path().join(".semcode.db").to_str().unwrap(),
+        dir.path().to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    db.create_tables().await.unwrap();
+
+    let site = |name: &str| DataAccess {
+        caller_name: "f".into(),
+        file_path: "a.c".into(),
+        git_file_hash: "abc123".into(),
+        byte_start: 10,
+        line: 1,
+        name: name.into(),
+        container_type: None,
+        container_base_type: None,
+        container_field: None,
+        access: AccessKind::Read,
+        receiver_expr: Some("s".into()),
+    };
+    db.insert_data_accesses(vec![site("back\\slash"), site("o'brien")])
+        .await
+        .unwrap();
+
+    let found = db.find_data_accesses_by_name("back\\slash").await.unwrap();
+    assert_eq!(found.len(), 1, "backslash matches literally");
+    let found = db.find_data_accesses_by_name("o'brien").await.unwrap();
+    assert_eq!(found.len(), 1, "quote matches escaped");
+}

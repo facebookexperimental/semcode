@@ -137,7 +137,10 @@ impl DataAccessStore {
             .open_table("data_accesses")
             .execute()
             .await?;
-        let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+        // Equality, not regexp_match: backslash is literal here, so only
+        // the quote is escaped, as in the dispatch-sites and
+        // argument-functions stores.
+        let escaped = value.replace('\'', "''");
         let batches: Vec<RecordBatch> = table
             .query()
             .only_if(format!("{column} = '{escaped}'"))
