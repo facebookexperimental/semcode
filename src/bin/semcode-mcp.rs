@@ -3678,7 +3678,10 @@ impl McpServer {
         let result = match method {
             "initialize" => self.handle_initialize(params).await,
             "tools/list" => self.handle_list_tools().await,
-            "tools/call" => self.handle_tool_call(params).await,
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("");
+                self.handle_tool_call(name, &params["arguments"]).await
+            }
             "ping" => json!({}),
             _ => {
                 return json!({
@@ -3779,43 +3782,51 @@ impl McpServer {
         }
     }
 
-    async fn handle_tool_call(&self, params: &Value) -> Value {
-        let name = params["name"].as_str().unwrap_or("");
-        let arguments = &params["arguments"];
-
-        if let Some(refusal) = refuse_unscopable_tool(name, arguments) {
-            return refusal;
-        }
+    /// Answer a `tools/call` for `name`, including the lazy-mode meta-tools.
+    async fn handle_tool_call(&self, name: &str, arguments: &Value) -> Value {
         // Each tool call is a new command: the working copy or HEAD may have
         // changed since the last one.
         self.db.note_repl_command();
 
         match name {
-            "file_survey" => self.handle_file_survey(arguments).await,
-            "find_function" => self.handle_find_function(arguments).await,
-            "find_type" => self.handle_find_type(arguments).await,
-            "find_callers" => self.handle_find_callers(arguments).await,
-            "find_calls" => self.handle_find_calls(arguments).await,
-            "find_implementors" => self.handle_find_implementors(arguments).await,
-            "find_registrations" => self.handle_find_registrations(arguments).await,
-            "find_callchain" => self.handle_find_callchain(arguments).await,
-            "diff_functions" => self.handle_diff_functions(arguments).await,
-            "grep_functions" => self.handle_grep_functions(arguments).await,
-            "vgrep_functions" => self.handle_vgrep_functions(arguments).await,
-            "find_commit" => self.handle_find_commit(arguments).await,
-            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(arguments).await,
-            "lore_search" => self.handle_lore_search(arguments).await,
-            "dig" => self.handle_dig(arguments).await,
-            "vlore_similar_emails" => self.handle_vlore_similar_emails(arguments).await,
-            "indexing_status" => self.handle_indexing_status().await,
-            "list_branches" => self.handle_list_branches().await,
-            "compare_branches" => self.handle_compare_branches(arguments).await,
-            // Lazy loading meta-tools
             "list_categories" => self.handle_list_categories().await,
             "get_tools" => self.handle_get_tools(arguments).await,
             "call_tool" => self.handle_call_tool(arguments).await,
-            _ => tool_error(format!("Unknown tool: {}", name)),
+            _ => self
+                .run_tool(name, arguments)
+                .await
+                .unwrap_or_else(|| tool_error(format!("Unknown tool: {}", name))),
         }
+    }
+
+    /// Run one of semcode's tools, or return `None` when `name` is not one.
+    async fn run_tool(&self, name: &str, args: &Value) -> Option<Value> {
+        if let Some(refusal) = refuse_unscopable_tool(name, args) {
+            return Some(refusal);
+        }
+
+        Some(match name {
+            "file_survey" => self.handle_file_survey(args).await,
+            "find_function" => self.handle_find_function(args).await,
+            "find_type" => self.handle_find_type(args).await,
+            "find_callers" => self.handle_find_callers(args).await,
+            "find_calls" => self.handle_find_calls(args).await,
+            "find_implementors" => self.handle_find_implementors(args).await,
+            "find_registrations" => self.handle_find_registrations(args).await,
+            "find_callchain" => self.handle_find_callchain(args).await,
+            "diff_functions" => self.handle_diff_functions(args).await,
+            "grep_functions" => self.handle_grep_functions(args).await,
+            "vgrep_functions" => self.handle_vgrep_functions(args).await,
+            "find_commit" => self.handle_find_commit(args).await,
+            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(args).await,
+            "lore_search" => self.handle_lore_search(args).await,
+            "dig" => self.handle_dig(args).await,
+            "vlore_similar_emails" => self.handle_vlore_similar_emails(args).await,
+            "indexing_status" => self.handle_indexing_status().await,
+            "list_branches" => self.handle_list_branches().await,
+            "compare_branches" => self.handle_compare_branches(args).await,
+            _ => return None,
+        })
     }
 
     // Lazy loading meta-tool handlers
@@ -3883,53 +3894,20 @@ impl McpServer {
         let empty_obj = json!({});
         let tool_args = args.get("arguments").unwrap_or(&empty_obj);
 
-        if let Some(refusal) = refuse_unscopable_tool(tool_name, tool_args) {
-            return refusal;
-        }
-
-        // Dispatch to the underlying tool handler directly
-        // (avoids async recursion through handle_tool_call)
-        match tool_name {
-            "file_survey" => self.handle_file_survey(tool_args).await,
-            "find_function" => self.handle_find_function(tool_args).await,
-            "find_type" => self.handle_find_type(tool_args).await,
-            "find_callers" => self.handle_find_callers(tool_args).await,
-            "find_calls" => self.handle_find_calls(tool_args).await,
-            "find_implementors" => self.handle_find_implementors(tool_args).await,
-            "find_registrations" => self.handle_find_registrations(tool_args).await,
-            "find_callchain" => self.handle_find_callchain(tool_args).await,
-            "diff_functions" => self.handle_diff_functions(tool_args).await,
-            "grep_functions" => self.handle_grep_functions(tool_args).await,
-            "vgrep_functions" => self.handle_vgrep_functions(tool_args).await,
-            "find_commit" => self.handle_find_commit(tool_args).await,
-            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(tool_args).await,
-            "lore_search" => self.handle_lore_search(tool_args).await,
-            "dig" => self.handle_dig(tool_args).await,
-            "vlore_similar_emails" => self.handle_vlore_similar_emails(tool_args).await,
-            "indexing_status" => self.handle_indexing_status().await,
-            "list_branches" => self.handle_list_branches().await,
-            "compare_branches" => self.handle_compare_branches(tool_args).await,
-            // Meta-tools cannot be called via call_tool
-            "list_categories" | "get_tools" | "call_tool" => {
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Cannot call meta-tool '{}' via call_tool. Use it directly.", tool_name)
-                    }]
-                })
-            }
-            _ => {
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "Unknown tool: '{}'\nUse list_categories and get_tools to discover available tools.",
-                            tool_name
-                        )
-                    }]
-                })
-            }
-        }
+        let text = match tool_name {
+            "list_categories" | "get_tools" | "call_tool" => format!(
+                "Cannot call meta-tool '{}' via call_tool. Use it directly.",
+                tool_name
+            ),
+            _ => match self.run_tool(tool_name, tool_args).await {
+                Some(result) => return result,
+                None => format!(
+                    "Unknown tool: '{}'\nUse list_categories and get_tools to discover available tools.",
+                    tool_name
+                ),
+            },
+        };
+        json!({"content": [{"type": "text", "text": text}]})
     }
 
     // Tool implementation methods
@@ -6788,6 +6766,21 @@ mod tests {
     use semcode::FunctionInfo;
     use std::env;
 
+    /// A server over `db` with no git checkout, for handler tests.
+    fn test_server(db: Arc<DatabaseManager>) -> McpServer {
+        McpServer {
+            db,
+            database_path: String::new(),
+            default_git_sha: None,
+            model_path: None,
+            git_repo_path: ".".to_string(),
+            page_cache: PageCache::new(),
+            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
+            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
+            lazy_mode: false,
+        }
+    }
+
     #[test]
     fn request_limit_preserves_blocking_pool_headroom() {
         assert_eq!(
@@ -7263,17 +7256,7 @@ mod tests {
         db.insert_lore_emails(&emails, &known_ids).await.unwrap();
         db.create_lore_fts_indices().await.unwrap();
 
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let text = |response: &Value| response["content"][0]["text"].as_str().unwrap().to_string();
 
@@ -7317,17 +7300,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let result = server.handle_indexing_status().await;
         let content = result["content"][0]["text"].as_str().unwrap();
@@ -7354,15 +7327,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7392,15 +7358,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7425,15 +7384,8 @@ mod tests {
         db.create_tables().await.unwrap();
 
         let server = McpServer {
-            db: db.clone(),
             database_path: temp_dir.path().join("db").to_string_lossy().into_owned(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db.clone())
         };
 
         // A fresh index is current, so nothing is refused.
@@ -7506,15 +7458,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7641,17 +7586,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let cases = [
             (
@@ -7693,7 +7628,8 @@ mod tests {
             ),
         ];
         for (params, expected) in cases {
-            let result = server.handle_tool_call(&params).await;
+            let name = params["name"].as_str().unwrap();
+            let result = server.handle_tool_call(name, &params["arguments"]).await;
             assert_tool_error(&result, expected);
         }
 
@@ -7723,15 +7659,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server.handle_list_categories().await;
@@ -7754,15 +7683,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7787,15 +7709,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7816,15 +7731,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7845,15 +7753,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         // Try to call meta-tools via call_tool
@@ -7888,15 +7789,8 @@ mod tests {
             .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
             git_repo_path: temp_dir.path().to_string_lossy().into_owned(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server
@@ -7918,15 +7812,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: true, // Enable lazy mode
+            lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server.handle_list_tools().await;
@@ -7949,17 +7836,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false, // Disable lazy mode
-        };
+        let server = test_server(db);
 
         let result = server.handle_list_tools().await;
         let tools = result["tools"].as_array().unwrap();
@@ -7977,15 +7854,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let init = server.handle_initialize(&json!({})).await;
@@ -8003,17 +7873,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let init = server.handle_initialize(&json!({})).await;
         let instructions = init["instructions"].as_str().unwrap();
