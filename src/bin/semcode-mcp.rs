@@ -3626,9 +3626,9 @@ impl McpServer {
     /// extracted, so a query against it returns fewer callers and no
     /// registrations while looking exactly like a complete answer. A caller
     /// that is a language model cannot tell, and will act on it, so the
-    /// refusal carries the facts as fields rather than only as prose: what
-    /// wrote the index, what this build expects, and the command that fixes
-    /// it.
+    /// refusal carries the facts as `_meta` fields rather than only as prose:
+    /// what wrote the index, what this build expects, and the command that
+    /// fixes it.
     async fn refuse_stale_index(&self) -> Option<Value> {
         if !self.db.index_predates_reader().await.ok()? {
             return None;
@@ -3659,10 +3659,12 @@ impl McpServer {
                 )
             }],
             "isError": true,
-            "index_stale": true,
-            "written_by": written_by,
-            "expected": semcode::SCHEMA_VERSION,
-            "command": command,
+            "_meta": {
+                "index_stale": true,
+                "written_by": written_by,
+                "expected": semcode::SCHEMA_VERSION,
+                "command": command,
+            },
         }))
     }
 
@@ -7430,11 +7432,12 @@ mod tests {
             .refuse_stale_index()
             .await
             .expect("a stale index must be refused");
-        assert_eq!(refusal["index_stale"], json!(true));
         assert_eq!(refusal["isError"], json!(true));
-        assert_eq!(refusal["written_by"], json!(0));
-        assert_eq!(refusal["expected"], json!(semcode::SCHEMA_VERSION));
-        assert!(refusal["command"]
+        let meta = &refusal["_meta"];
+        assert_eq!(meta["index_stale"], json!(true));
+        assert_eq!(meta["written_by"], json!(0));
+        assert_eq!(meta["expected"], json!(semcode::SCHEMA_VERSION));
+        assert!(meta["command"]
             .as_str()
             .unwrap()
             .starts_with("semcode-index -s "));

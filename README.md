@@ -299,6 +299,13 @@ You can test the MCP server outside of Claude:
 # Press Ctrl+C to exit
 ```
 
+#### Protocol Details
+
+- **Stale index:** a query against an index written by an older semcode is
+  refused with an `isError` result. Its text gives the rebuild command, and
+  its `_meta` carries the same facts as fields: `index_stale` (`true`),
+  `written_by` and `expected` (schema versions), and `command`.
+
 **Security Notes:**
 - The MCP server operates in read-only mode
 - It only accesses the pre-indexed database files
