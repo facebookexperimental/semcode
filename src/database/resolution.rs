@@ -68,12 +68,25 @@ pub enum Evidence {
         /// is exact and execution is decided only at runtime.
         via_bound: bool,
     },
+    /// The site calls the definition directly: a typed member call whose
+    /// receiver type addresses the definition's owner. Nothing is
+    /// installed anywhere — inherent methods have no registration rows —
+    /// so the row reads as a definition, not an installation. `owner`
+    /// names the definition's owner, with one of its definitions and how
+    /// many of the receiver type's definitions carry that name.
+    TypedMethod {
+        owner: String,
+        definition_file: String,
+        definition_line: u32,
+        definition_count: usize,
+    },
 }
 
 impl Evidence {
     pub fn is_type_matched(&self) -> bool {
         match self {
             Evidence::StatedAtSite => true,
+            Evidence::TypedMethod { .. } => true,
             Evidence::Registered { type_matched, .. } => *type_matched,
         }
     }
@@ -705,6 +718,7 @@ mod tests {
             receiver_base_type: None,
             receiver_field: None,
             receiver_bound: None,
+            arity: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         }

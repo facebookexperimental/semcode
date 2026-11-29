@@ -3,7 +3,11 @@
 // An index written by an older semcode does not hold what a newer one
 // extracts. It has to say so, or every later run trusts it and skips the
 // files that would have produced the missing rows.
-use semcode::{extractor_version, DatabaseManager, Language, SCHEMA_VERSION};
+use semcode::{
+    extractor_version, DatabaseManager, Language, ProcessedFileRecord, EXTRACTOR_VERSION,
+    SCHEMA_VERSION,
+};
+use std::sync::Arc;
 
 async fn manager(dir: &std::path::Path) -> DatabaseManager {
     let db = DatabaseManager::new(
@@ -731,4 +735,162 @@ async fn a_processed_table_with_integer_versions_is_started_again() {
         0,
         "rows no language can be named for survived the migration"
     );
+}
+
+fn git_run(repo: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        // Do not inherit developer's git configuration.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Semcode Test")
+        .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
+        .env("GIT_COMMITTER_NAME", "Semcode Test")
+        .env("GIT_COMMITTER_EMAIL", "semcode@example.com")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+#[tokio::test]
+async fn an_old_dispatch_table_is_refilled_by_reindex() {
+    // A version 14-shaped index holds dispatch rows without the arity
+    // column, and processed records naming the previous extractor. Opening
+    // it drops the column-less table, and only the stale records make the
+    // re-index that follows read the files again: without the extractor
+    // bump the records count as current, the files are skipped, and every
+    // member-call answer stays empty.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("widget.cpp"),
+        "struct Gadget {\n\tvoid process(int v) { (void)v; }\n};\nvoid gad()\n{\n\tGadget g;\n\tg.process(1);\n}\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "member fixture"]);
+
+    let git_sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(manager(repo).await);
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["cpp".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Control: the fresh index answers the member call.
+    let callers = db
+        .find_indirect_callers("Gadget::process", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
+
+    // Backdate the processed records to name the previous extractor, the
+    // way a version 14 index reads: same files and hashes, older reader.
+    // The "10" is the extractor this bump replaces; the grammar suffix
+    // comes from this build so the shape never drifts from the lockfile.
+    let current = extractor_version(Language::Cpp);
+    let previous = current.replacen(&format!("{EXTRACTOR_VERSION}+"), "10+", 1);
+    // Without the bump previous == current: the records stay current, the
+    // reopen below trusts them, and the staleness assert fails. That is the
+    // bug this test pins: only the bump makes these records stale.
+    let mut records: Vec<ProcessedFileRecord> = db.get_all_processed_files().await.unwrap();
+    assert!(!records.is_empty(), "the index recorded no files");
+    for record in &mut records {
+        record.extractor_version = Some(previous.clone());
+    }
+    db.mark_files_processed(records).await.unwrap();
+
+    // A version 14 dispatch table has no arity column. The open below
+    // drops a table missing a column it must hold, rows and all, so
+    // rebuilding it empty here changes nothing observable.
+    let table = db
+        .connection()
+        .open_table("dispatch_sites")
+        .execute()
+        .await
+        .unwrap();
+    let schema = table.schema().await.unwrap();
+    assert!(
+        schema.fields().iter().any(|f| f.name() == "arity"),
+        "this build wrote no arity column to drop"
+    );
+    let older = std::sync::Arc::new(arrow_schema::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| field.name() != "arity")
+            .cloned()
+            .collect::<Vec<_>>(),
+    ));
+    db.connection()
+        .drop_table("dispatch_sites", &[])
+        .await
+        .unwrap();
+    db.connection()
+        .create_empty_table("dispatch_sites", older)
+        .execute()
+        .await
+        .unwrap();
+    drop(db);
+
+    // Opening the old shape drops the column-less table and starts it
+    // again empty; the stale records refuse to trust the index until the
+    // tree is read again.
+    let db = Arc::new(manager(repo).await);
+    let table = db
+        .connection()
+        .open_table("dispatch_sites")
+        .execute()
+        .await
+        .unwrap();
+    assert!(
+        table
+            .schema()
+            .await
+            .unwrap()
+            .fields()
+            .iter()
+            .any(|field| field.name() == "arity"),
+        "the arity column did not come back with the reopen"
+    );
+    assert_eq!(
+        table.count_rows(None).await.unwrap(),
+        0,
+        "a column-less dispatch table survived the open"
+    );
+    assert!(
+        db.index_predates_reader().await.unwrap(),
+        "an index holding previous-extractor rows was taken for a current one"
+    );
+
+    // Re-indexing without --clear refills the dropped table, and the
+    // member-call caller is listed again. Without the extractor bump the
+    // records count as current, the file is skipped, and this stays empty.
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["cpp".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db
+        .find_indirect_callers("Gadget::process", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
 }

@@ -51,7 +51,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 10;
+pub const EXTRACTOR_VERSION: u32 = 11;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -435,6 +435,9 @@ struct RawDispatchSite {
     receiver_base_type: Option<String>,
     receiver_field: Option<String>,
     receiver_bound: Option<String>,
+    /// How many arguments the call passes. Counted where the member block
+    /// runs; the other constructions name no call, so they carry none.
+    arity: Option<u32>,
     kind: DispatchKind,
     byte_start: usize,
     line: u32,
@@ -455,6 +458,7 @@ impl RawDispatchSite {
             receiver_base_type: self.receiver_base_type.clone(),
             receiver_field: self.receiver_field.clone(),
             receiver_bound: self.receiver_bound.clone(),
+            arity: self.arity,
             kind: self.kind,
             target: self.target.clone(),
         }
@@ -2651,6 +2655,7 @@ impl TreeSitterAnalyzer {
                                 receiver_base_type: None,
                                 receiver_field: None,
                                 receiver_bound: None,
+                                arity: None,
                                 kind: DispatchKind::PointerDeref,
                                 byte_start: capture.node.start_byte(),
                                 line: capture.node.start_position().row as u32 + 1,
@@ -2695,6 +2700,7 @@ impl TreeSitterAnalyzer {
                     receiver_base_type: None,
                     receiver_field: None,
                     receiver_bound: None,
+                    arity: None,
                     kind: DispatchKind::StaticCall,
                     byte_start: call.start_byte(),
                     line: call.start_position().row as u32 + 1,
@@ -2727,6 +2733,7 @@ impl TreeSitterAnalyzer {
                         receiver_base_type: None,
                         receiver_field: None,
                         receiver_bound: None,
+                        arity: None,
                         kind: DispatchKind::ArrayElement,
                         byte_start: array.start_byte(),
                         line: array.start_position().row as u32 + 1,
@@ -2760,6 +2767,7 @@ impl TreeSitterAnalyzer {
                                     receiver_base_type: None,
                                     receiver_field: None,
                                     receiver_bound: None,
+                                    arity: None,
                                     kind,
                                     byte_start: hook.start_byte(),
                                     line: hook.start_position().row as u32 + 1,
@@ -2802,6 +2810,7 @@ impl TreeSitterAnalyzer {
                     receiver_base_type: None,
                     receiver_field: None,
                     receiver_bound: None,
+                    arity: Self::call_site_arity(member),
                     kind,
                     byte_start: member.start_byte(),
                     line: member.start_position().row as u32 + 1,
@@ -3064,6 +3073,7 @@ impl TreeSitterAnalyzer {
                         receiver_base_type: None,
                         receiver_field: None,
                         receiver_bound: Some(bound),
+                        arity: None,
                         kind: DispatchKind::MemberDot,
                         byte_start: start,
                         line: head.start_position().row as u32 + 1,
@@ -3919,6 +3929,7 @@ impl TreeSitterAnalyzer {
                     receiver_base_type: None,
                     receiver_field: None,
                     receiver_bound: None,
+                    arity: None,
                     kind: if var.is_parameter {
                         DispatchKind::PointerParam
                     } else {
@@ -5662,6 +5673,7 @@ impl TreeSitterAnalyzer {
                 receiver_base_type: None,
                 receiver_field: None,
                 receiver_bound: None,
+                arity: None,
                 kind: DispatchKind::MacroDeclared,
                 byte_start: candidate.start_byte(),
                 line: candidate.start_position().row as u32 + 1,
@@ -5683,6 +5695,31 @@ impl TreeSitterAnalyzer {
             Some(".") => DispatchKind::MemberDot,
             _ => DispatchKind::MemberArrow,
         }
+    }
+
+    /// How many arguments the call around a member name passes: the count
+    /// the overload join prefers. `None` where no enclosing call spells
+    /// its arguments out, so those sites fall back to the first definition
+    /// in the tree.
+    fn call_site_arity(member: tree_sitter::Node) -> Option<u32> {
+        let mut node = member.parent()?;
+        while matches!(node.kind(), "field_expression" | "attribute") {
+            node = node.parent()?;
+        }
+        if !matches!(node.kind(), "call_expression" | "call") {
+            return None;
+        }
+        let arguments = match node.child_by_field_name("arguments") {
+            Some(arguments) => arguments,
+            None => {
+                let mut cursor = node.walk();
+                let found = node
+                    .children(&mut cursor)
+                    .find(|child| matches!(child.kind(), "argument_list" | "arguments"));
+                found?
+            }
+        };
+        u32::try_from(crate::call_actuals(arguments).len()).ok()
     }
 
     /// Turn one `function_name` capture into a call site: the called name and

@@ -1304,6 +1304,10 @@ impl DatabaseManager {
         // and ops tables are shared: cache what each one holds.
         let mut slots: std::collections::HashMap<(String, String), Vec<String>> =
             std::collections::HashMap::new();
+        // A typed member is looked up once per receiver type: the same site
+        // shape recurs across the callers one chain passes through.
+        let mut typed: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
 
         for caller in callers {
             let mut sites = at_revision(
@@ -1368,6 +1372,7 @@ impl DatabaseManager {
                         line: site.line,
                         targets,
                         lsm_kind: Some(site.kind),
+                        typed_method: false,
                     });
                     continue;
                 }
@@ -1376,7 +1381,7 @@ impl DatabaseManager {
                 // implementations of its member whose container the bound
                 // names. Only where the receiver type is missing — a typed
                 // site takes the slot path it always took.
-                let (container_type, targets) =
+                let (container_type, targets, typed_method) =
                     match (site.receiver_type.clone(), site.receiver_bound.clone()) {
                         (None, Some(bound)) => {
                             let mut targets: Vec<String> = at_revision(
@@ -1399,7 +1404,7 @@ impl DatabaseManager {
                             .collect();
                             targets.sort();
                             targets.dedup();
-                            (bound, targets)
+                            (bound, targets, false)
                         }
                         (Some(container_type), _) => {
                             // A site whose receiver type is unknown reaches
@@ -1426,7 +1431,27 @@ impl DatabaseManager {
                                     targets
                                 }
                             };
-                            (container_type, targets)
+                            // A typed site the slot holds nothing for still
+                            // names its owner's member: inherent methods are
+                            // never installed anywhere, so the slot lookup
+                            // above finds no row for them. The owner check is
+                            // the same rule qualified queries already use,
+                            // and a site the slot answered keeps its row.
+                            let (targets, typed_method) = if targets.is_empty() {
+                                (
+                                    self.typed_method_targets(
+                                        &site.member,
+                                        &container_type,
+                                        git_sha,
+                                        &mut typed,
+                                    )
+                                    .await?,
+                                    true,
+                                )
+                            } else {
+                                (targets, false)
+                            };
+                            (container_type, targets, typed_method)
                         }
                         (None, None) => continue,
                     };
@@ -1443,6 +1468,7 @@ impl DatabaseManager {
                     line: site.line,
                     targets,
                     lsm_kind: None,
+                    typed_method,
                 });
             }
 
@@ -2046,11 +2072,230 @@ impl DatabaseManager {
         self.type_chained_receivers(&mut sites, &manifest).await?;
         self.type_global_receivers(&mut sites, &manifest).await?;
 
-        Ok(indirect_callers(
-            &registrations,
-            &group_by_member(sites),
-            &stated,
-        ))
+        let mut found = indirect_callers(&registrations, &group_by_member(sites), &stated);
+        found.extend(
+            self.typed_member_callers(member, target, &manifest, &found, git_sha)
+                .await?,
+        );
+        found.sort_by(|a, b| {
+            (
+                &a.caller_name,
+                &a.site_file,
+                a.site_line,
+                a.site_byte_start,
+                &a.member,
+                &a.site_kind,
+            )
+                .cmp(&(
+                    &b.caller_name,
+                    &b.site_file,
+                    b.site_line,
+                    b.site_byte_start,
+                    &b.member,
+                    &b.site_kind,
+                ))
+        });
+        found.dedup();
+        // A typed row is a direct call to the definition its evidence names.
+        // Where the answer is about one overload of several same-file,
+        // same-owner definitions, rows reaching the other overloads do not
+        // belong under its heading: the call site records only the member
+        // name, so listing them here says another overload's callers are
+        // this one's. A bare name spanning several owners aggregates
+        // across the definitions it addresses by design, so the scoping
+        // stops there: each answer lists the callers of the definitions
+        // it is about.
+        if let Some(about) = self
+            .find_function_with_manifest_reporting(target, &manifest, crate::domain::Context::Any)
+            .await?
+            .chosen()
+        {
+            if !about.spans_owners() {
+                found.retain(|caller| {
+                    !matches!(&caller.evidence, crate::database::resolution::Evidence::TypedMethod {
+                        owner,
+                        definition_file,
+                        definition_line,
+                        ..
+                    } if Some(owner.as_str()) == about.function.qualifier.as_deref()
+                        && *definition_file == about.function.file_path
+                        && *definition_line != about.function.line_start)
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Callers that reach an inherent method through its receiver's type.
+    ///
+    /// A site written `w.process(1)` records the receiver type `Widget`
+    /// beside the member `process`, but nothing is ever installed in that
+    /// member: inherent methods have no registration rows, so the join
+    /// above finds nothing. A site whose receiver type names an owner
+    /// joins that owner's member instead: the functions table stores the
+    /// definition under a qualifier the receiver type addresses, checked
+    /// with the same rule qualified queries already use.
+    ///
+    /// One row per site: a site the registration join already answered
+    /// keeps its row, and several definitions matching one site still
+    /// answer once. A site that states no receiver type joins nothing:
+    /// member names alone over-match.
+    async fn typed_member_callers(
+        &self,
+        member: &str,
+        target: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        answered: &[crate::database::resolution::IndirectCaller],
+        git_sha: &str,
+    ) -> Result<Vec<crate::database::resolution::IndirectCaller>> {
+        use crate::database::resolution::{at_revision, Evidence, IndirectCaller};
+
+        // The definitions the query addresses, owner-filtered the same way
+        // the definition lookup filters them: a qualified query joins only
+        // its owner's sites, a bare one joins every owner's.
+        let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
+        let addressed: Vec<_> = addressed
+            .into_iter()
+            .filter(|func| func.qualifier.is_some())
+            .collect();
+        if addressed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sites = at_revision(
+            self.dispatch_site_store.find_by_member(member).await?,
+            manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        self.type_chained_receivers(&mut sites, manifest).await?;
+        self.type_global_receivers(&mut sites, manifest).await?;
+
+        // Sites the registration join already answered keep their row.
+        type SiteKey = (String, String, u32, u64, String, String);
+        let mut occupied: std::collections::HashSet<SiteKey> = answered
+            .iter()
+            .map(|caller| {
+                (
+                    caller.caller_name.clone(),
+                    caller.site_file.clone(),
+                    caller.site_line,
+                    caller.site_byte_start,
+                    caller.member.clone(),
+                    caller.site_kind.clone(),
+                )
+            })
+            .collect();
+
+        let mut found = Vec::new();
+        for site in &sites {
+            let Some(receiver_type) = site.receiver_type.as_deref() else {
+                continue;
+            };
+            let key: SiteKey = (
+                site.caller_name.clone(),
+                site.file_path.clone(),
+                site.line,
+                site.byte_start,
+                site.member.clone(),
+                site.kind.as_str().to_string(),
+            );
+            if !occupied.insert(key) {
+                continue;
+            }
+            let mut matching: Vec<_> = addressed
+                .iter()
+                .filter(|func| {
+                    func.qualifier.as_deref().is_some_and(|qualifier| {
+                        crate::types::qualifier_matches_path(qualifier, receiver_type)
+                    })
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            // An overload set answers one member under one owner: where the
+            // site carries its argument count, the definition choice prefers
+            // the same-count overload. Uncounted sites, and counted sites
+            // with no same-count answer, fall back to the first definition
+            // in the tree, so a default argument or a pack still reaches.
+            if let Some(wanted) = site.arity {
+                let same_count: Vec<_> = matching
+                    .iter()
+                    .filter(|func| func.parameters.len() == wanted as usize)
+                    .copied()
+                    .collect();
+                if !same_count.is_empty() {
+                    matching = same_count;
+                }
+            }
+            // Whichever definition comes first in the tree, so the answer
+            // does not change with the order rows come back in.
+            matching
+                .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            let exemplar = matching[0];
+            found.push(IndirectCaller {
+                caller_name: site.caller_name.clone(),
+                site_file: site.file_path.clone(),
+                site_line: site.line,
+                site_byte_start: site.byte_start,
+                member: site.member.clone(),
+                site_kind: site.kind.as_str().to_string(),
+                evidence: Evidence::TypedMethod {
+                    owner: exemplar
+                        .qualifier
+                        .clone()
+                        .expect("typed join only keeps qualified definitions"),
+                    definition_file: exemplar.file_path.clone(),
+                    definition_line: exemplar.line_start,
+                    definition_count: matching.len(),
+                },
+            });
+        }
+
+        Ok(found)
+    }
+
+    /// The definitions a typed site reaches through its receiver's type.
+    ///
+    /// The forward half of the typed-member join: a site whose receiver
+    /// type names an owner reaches that owner's member, even where no
+    /// registration row installs anything in it. The candidate fetch and
+    /// the owner check run the same rule from the site's member and
+    /// receiver type instead of from a queried name. A site stating no
+    /// receiver type never reaches here, since member names alone
+    /// over-match.
+    async fn typed_method_targets(
+        &self,
+        member: &str,
+        receiver_type: &str,
+        git_sha: &str,
+        cache: &mut std::collections::HashMap<(String, String), Vec<String>>,
+    ) -> Result<Vec<String>> {
+        let key = (member.to_string(), receiver_type.to_string());
+        if let Some(known) = cache.get(&key) {
+            return Ok(known.clone());
+        }
+        let mut joined: Vec<String> = self
+            .find_all_functions_git_aware(member, git_sha)
+            .await?
+            .iter()
+            .filter(|func| {
+                func.qualifier.as_deref().is_some_and(|qualifier| {
+                    crate::types::qualifier_matches_path(qualifier, receiver_type)
+                })
+            })
+            .map(|func| {
+                format!(
+                    "{}::{}",
+                    func.qualifier.as_deref().unwrap_or_default(),
+                    member
+                )
+            })
+            .collect();
+        joined.sort();
+        joined.dedup();
+        cache.insert(key, joined.clone());
+        Ok(joined)
     }
 
     /// Finish typing the receivers the analyzer could only half-type.
@@ -9605,6 +9850,7 @@ mod tests {
             receiver_base_type: None,
             receiver_field: None,
             receiver_bound: None,
+            arity: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };
@@ -9712,6 +9958,7 @@ mod tests {
             receiver_base_type: None,
             receiver_field: None,
             receiver_bound: None,
+            arity: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };

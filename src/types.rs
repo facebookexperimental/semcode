@@ -612,16 +612,51 @@ impl ChosenDefinition {
         };
         Some(format!(
             "'{}' is defined {} times in this revision. This answer is about \
-             {}:{}{}; the others are {}. Which one a call site reaches depends on \
-             the file it is written in and on the configuration the tree is \
-             built with, and neither is recorded here.",
+             {}:{}{}; the others are {}.{}",
             self.function.name,
             self.others.len() + 1,
             self.function.file_path,
             self.function.line_start,
             under(self.function.guard.as_deref()),
-            listed
+            listed,
+            self.overload_or_config_wording()
         ))
+    }
+
+    /// How the reader tells same-file, same-owner definitions apart: those
+    /// are overloads, and the file and the configuration do not pick one.
+    /// Argument types do; only their count is recorded here, not the types
+    /// themselves. Anything else keeps the general wording.
+    fn overload_or_config_wording(&self) -> String {
+        let unguarded = |guard: &Option<String>| guard.as_deref().unwrap_or_default().is_empty();
+        let overloads = !self.others.is_empty()
+            && unguarded(&self.function.guard)
+            && self.others.iter().all(|site| {
+                site.file_path == self.function.file_path
+                    && site.qualifier == self.function.qualifier
+                    && unguarded(&site.guard)
+            });
+        if overloads {
+            " Which overload a call site reaches depends on the arguments it \
+             passes; only the count is recorded here, not their types."
+                .to_string()
+        } else {
+            " Which one a call site reaches depends on the file it is written in \
+             and on the configuration the tree is built with, and neither is \
+             recorded here."
+                .to_string()
+        }
+    }
+
+    /// Whether the answer aggregates definitions several owners write: a
+    /// bare name answers for every path that writes it, so no one owner's
+    /// overload scopes its callers out. True where any set-aside
+    /// definition names another owner, the same condition the
+    /// multi-owner note reports on.
+    pub fn spans_owners(&self) -> bool {
+        self.others
+            .iter()
+            .any(|site| site.qualifier != self.function.qualifier)
     }
 
     /// The note for a name several owners write: definitions no build
@@ -1225,6 +1260,12 @@ pub struct DispatchSite {
     /// Bound of a receiver typed as a generic parameter. The trait
     /// join reads it.
     pub receiver_bound: Option<String>,
+    /// How many arguments the call passes, counted where the tree spells
+    /// the call out. `None` where the site names no call (a macro's
+    /// declared targets, a pointer dereference with no member), so those
+    /// fall back to the first definition in the tree. Nullable and off
+    /// the merge key, so a null keeps its row.
+    pub arity: Option<u32>,
     pub kind: DispatchKind,
     /// A target the site itself names, such as a local pointer's initializer.
     pub target: Option<String>,
@@ -1247,6 +1288,11 @@ pub struct ResolvedDispatch {
     /// (Some), rather than a receiver's member (None). Both forward
     /// surfaces render the slot's first-wins/run-all wording from it.
     pub lsm_kind: Option<DispatchKind>,
+    /// A row the receiver-type join adds rather than an installation:
+    /// the site names a type whose owner defines the member, so the
+    /// targets are qualified definitions. The calls surface lists only
+    /// these rows; the chain surfaces list every row alike.
+    pub typed_method: bool,
 }
 
 /// The member recorded for a call through, or an installation into, an
@@ -1764,6 +1810,10 @@ mod ambiguity_note_tests {
         assert!(!qualifier_matches_path("sync::arc::Arc", "Ar"));
         assert!(qualifier_matches_path("fmt::<Foo as Display>", "Foo"));
         assert!(qualifier_matches_path("fmt::<Foo as Display>", "Display"));
+        // The receiver side of the typed-member join: a trait-impl owner
+        // answers for the implementing type.
+        assert!(qualifier_matches_path("src::lib::<S as Tr>", "S"));
+        assert!(qualifier_matches_path("src::lib::<S as Tr>", "Tr"));
         assert!(qualifier_matches_path(
             "fmt::<Foo as fmt::Display>",
             "Display"

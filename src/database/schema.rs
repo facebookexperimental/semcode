@@ -59,7 +59,11 @@ pub enum OptimizeOutcome {
 ///    the trait bound of a receiver typed as a generic parameter (`x: T`
 ///    with `T: Display` records `Display`), which the trait join reads. A
 ///    version 13 index has no such column; it backfills as null.
-pub const SCHEMA_VERSION: u32 = 14;
+/// 15: `dispatch_sites` gains a nullable `arity` column carrying how many
+///    arguments the call passes, which the member join reads to prefer the
+///    same-count overload. A version 14 index has no such column, and no
+///    stored row holds the count, so those files are read again.
+pub const SCHEMA_VERSION: u32 = 15;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -119,7 +123,12 @@ impl SchemaManager {
         } else {
             self.recreate_without_columns(
                 "dispatch_sites",
-                &["receiver_base_type", "receiver_field", "receiver_bound"],
+                &[
+                    "receiver_base_type",
+                    "receiver_field",
+                    "receiver_bound",
+                    "arity",
+                ],
             )
             .await?;
         }
@@ -298,6 +307,10 @@ impl SchemaManager {
             // Bound of a generic-parameter receiver. Nullable and off
             // the merge key, so a null keeps its row.
             Field::new("receiver_bound", DataType::Utf8, true),
+            // How many arguments the call passes. Nullable and off the
+            // merge key for the same reason: old rows re-read with a
+            // count merge against the same site.
+            Field::new("arity", DataType::Int64, true),
             Field::new("kind", DataType::Utf8, false),
             // Part of the merge key, so it carries "" rather than null: a
             // null key column matches nothing and the row is dropped.

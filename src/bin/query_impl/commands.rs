@@ -752,15 +752,28 @@ async fn show_callchain_with_limits(
                     println!("   └─ {}", target.yellow());
                 }
                 if site.targets.len() > 3 {
-                    println!(
-                        "   └─ {} more of {} installed in {}::{}, see `implementors {}.{}`",
-                        (site.targets.len() - 3).to_string().yellow(),
-                        site.targets.len(),
-                        site.container_type,
-                        site.member,
-                        site.container_type,
-                        site.member
-                    );
+                    // A typed row names definitions, never installations.
+                    if site.typed_method {
+                        println!(
+                            "   └─ {} more of {} defined as {}::{}, see `func {}::{}`",
+                            (site.targets.len() - 3).to_string().yellow(),
+                            site.targets.len(),
+                            site.container_type,
+                            site.member,
+                            site.container_type,
+                            site.member
+                        );
+                    } else {
+                        println!(
+                            "   └─ {} more of {} installed in {}::{}, see `implementors {}.{}`",
+                            (site.targets.len() - 3).to_string().yellow(),
+                            site.targets.len(),
+                            site.container_type,
+                            site.member,
+                            site.container_type,
+                            site.member
+                        );
+                    }
                 }
             }
         }
@@ -771,10 +784,18 @@ async fn show_callchain_with_limits(
     println!("Total direct callers: {}", callers.len());
     println!("Total direct callees: {}", callees.len());
 
-    if reached_through_pointer.shown > 0 {
+    // Typed rows are direct calls, not dispatches: dispatching sites
+    // and method call sites get their own summary lines.
+    let dispatching = reached_through_pointer
+        .shown
+        .saturating_sub(reached_through_pointer.direct_shown);
+    if dispatching > 0 {
+        println!("Dispatching sites that reach it: {dispatching}");
+    }
+    if reached_through_pointer.direct_shown > 0 {
         println!(
-            "Dispatching sites that reach it: {}",
-            reached_through_pointer.shown
+            "Method call sites that reach it: {}",
+            reached_through_pointer.direct_shown
         );
     }
 
@@ -783,6 +804,7 @@ async fn show_callchain_with_limits(
         && dispatched.is_empty()
         && reached_through_pointer.shown == 0
         && reached_through_pointer.by_name_only == 0
+        && dispatched.is_empty()
     {
         println!(
             "{} This function is isolated (no callers or callees)",

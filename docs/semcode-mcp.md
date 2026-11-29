@@ -67,6 +67,8 @@ function-like macros.
 **find_calls**: find callees (functions or macros) of the named entity
   - name: function or macro to search
   - scope: answer about that scope's definition, e.g. `{"arch": "x86"}`
+  - also lists calls through a typed receiver under Dispatches, naming the
+    owner's member definition the receiver type addresses
 **find_callchain**: complete call chain (forward and reverse)
   - name: function or macro to search
   - scope: start the chain at that scope's definition; every hop is then
