@@ -1,53 +1,273 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use serde_json::{json, Value};
-use std::process::Stdio;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+/// How the client connects to the server's standard streams.
+#[derive(Clone, Copy, Debug)]
+enum Transport {
+    /// Pipes, as Rust and Python clients spawn servers.
+    Pipes,
+    /// Unix socket pairs, as Node clients spawn servers.
+    #[cfg(unix)]
+    Sockets,
+}
+
+/// A `semcode-mcp` process driven through its standard streams.
+struct Server {
+    _dir: tempfile::TempDir,
+    child: Child,
+    stdin: Option<Box<dyn AsyncWrite + Send + Unpin>>,
+    stdout: Option<Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>>,
+}
+
+/// One end of a socket pair for the child, the other for us.
+#[cfg(unix)]
+fn socket_pair() -> (OwnedFd, tokio::net::UnixStream) {
+    let (child, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    (
+        child.into(),
+        tokio::net::UnixStream::from_std(ours).unwrap(),
+    )
+}
+
+impl Server {
+    /// Serve an empty directory over pipes.
+    fn start() -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), Transport::Pipes)
+    }
+
+    /// Serve the repository and `.semcode.db` in `dir`.
+    fn start_in(dir: tempfile::TempDir, transport: Transport) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_semcode-mcp"));
+        command
+            .arg("--database")
+            .arg(dir.path())
+            .arg("--git-repo")
+            .arg(dir.path())
+            .current_dir(dir.path())
+            .kill_on_drop(true);
+        isolated(command.as_std_mut());
+        let (child, stdin, stdout): (
+            Child,
+            Box<dyn AsyncWrite + Send + Unpin>,
+            Box<dyn AsyncRead + Send + Unpin>,
+        ) = match transport {
+            Transport::Pipes => {
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let stdin = child.stdin.take().unwrap();
+                let stdout = child.stdout.take().unwrap();
+                (child, Box::new(stdin), Box::new(stdout))
+            }
+            #[cfg(unix)]
+            Transport::Sockets => {
+                let (child_stdin, stdin) = socket_pair();
+                let (child_stdout, stdout) = socket_pair();
+                let child = command
+                    .stdin(Stdio::from(child_stdin))
+                    .stdout(Stdio::from(child_stdout))
+                    .spawn()
+                    .unwrap();
+                (child, Box::new(stdin), Box::new(stdout))
+            }
+        };
+        Self {
+            _dir: dir,
+            child,
+            stdin: Some(stdin),
+            stdout: Some(BufReader::new(stdout).lines()),
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn receive(&mut self) -> Value {
+        let line = timeout(
+            Duration::from_secs(10),
+            self.stdout.as_mut().unwrap().next_line(),
+        )
+        .await
+        .expect("server did not respond")
+        .unwrap()
+        .expect("server closed its output");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn request(&mut self, id: u32, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        let reply = self.receive().await;
+        assert_eq!(reply["id"], id, "{reply}");
+        reply
+    }
+
+    async fn initialize(&mut self, version: &str) -> Value {
+        let reply = self
+            .request(
+                0,
+                "initialize",
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": {"name": "mcp_stdio", "version": "0"}
+                }),
+            )
+            .await;
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        reply
+    }
+
+    async fn exits(&mut self, why: &str) -> ExitStatus {
+        timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("server hung after {why}"))
+            .unwrap()
+    }
+}
+
+/// Remove every inherited `GIT_*` variable, so a fixture process sees only
+/// the repository and settings the test gives it.
+fn isolated(command: &mut std::process::Command) -> &mut std::process::Command {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+fn run(command: &mut std::process::Command) {
+    let status = command.status().unwrap();
+    assert!(status.success(), "{command:?} failed");
+}
+
+/// A one-commit repository with its `main` branch indexed.
+fn indexed_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        run(isolated(&mut std::process::Command::new("git"))
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Semcode Test")
+            .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
+            .env("GIT_COMMITTER_NAME", "Semcode Test")
+            .env("GIT_COMMITTER_EMAIL", "semcode@example.com"));
+    };
+    std::fs::write(repo.join("main.c"), "int main(void)\n{\n\treturn 0;\n}\n").unwrap();
+    git(&["init", "-q", "--initial-branch=main"]);
+    git(&["add", "main.c"]);
+    git(&["commit", "-q", "-m", "init"]);
+    run(isolated(&mut std::process::Command::new(env!(
+        "CARGO_BIN_EXE_semcode-index"
+    )))
+    .arg("--source")
+    .arg(repo)
+    // The argument Server::start_in passes, so both name the same
+    // database whatever SEMCODE_DB says.
+    .arg("--database")
+    .arg(repo)
+    .args(["--branch", "main", "--update-branches"])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null()));
+    dir
+}
+
+#[tokio::test]
+async fn initialize_negotiates_the_client_version() {
+    for version in ["2024-11-05", "2025-06-18"] {
+        let mut server = Server::start();
+        let reply = server.initialize(version).await;
+        assert_eq!(reply["result"]["protocolVersion"], version, "{reply}");
+        assert_eq!(reply["result"]["serverInfo"]["name"], "semcode-mcp");
+        assert!(reply["result"]["capabilities"]["tools"].is_object());
+        assert!(reply["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("# semcode usage guide"));
+    }
+}
+
+#[tokio::test]
+async fn lists_and_calls_list_branches() {
+    let mut server = Server::start_in(indexed_repo(), Transport::Pipes);
+    server.initialize("2025-06-18").await;
+
+    let tools = server.request(1, "tools/list", json!({})).await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"list_branches"), "{names:?}");
+
+    let reply = server
+        .request(2, "tools/call", json!({"name": "list_branches"}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("main ("),
+        "{reply}"
+    );
+
+    // End of input ends the server.
+    server.stdin = None;
+    assert!(server.exits("its input closed").await.success());
+}
+
+#[tokio::test]
+async fn input_closed_before_initialize_is_a_clean_exit() {
+    let mut server = Server::start();
+    server.stdin = None;
+    assert!(server.exits("its input closed").await.success());
+}
 
 #[tokio::test]
 async fn server_exits_on_broken_stdout_with_stdin_still_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_semcode-mcp"))
-        .arg("--database")
-        .arg(dir.path())
-        .arg("--git-repo")
-        .arg(dir.path())
-        .current_dir(dir.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    for transport in [
+        Transport::Pipes,
+        #[cfg(unix)]
+        Transport::Sockets,
+    ] {
+        let mut server = Server::start_in(tempfile::tempdir().unwrap(), transport);
+        server.initialize("2025-06-18").await;
 
-    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
-    stdin
-        .write_all(format!("{ping}\n").as_bytes())
-        .await
-        .unwrap();
-    let reply = timeout(Duration::from_secs(10), stdout.next_line())
-        .await
-        .expect("server did not respond to ping")
-        .unwrap()
-        .unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 1);
-
-    drop(stdout);
-    let tool = json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "indexing_status"}
-    });
-    stdin
-        .write_all(format!("{tool}\n").as_bytes())
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(10), child.wait())
-        .await
-        .expect("server hung after a tool response hit a broken pipe")
-        .unwrap();
-    drop(stdin);
+        server.stdout = None;
+        server
+            .send(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "indexing_status"}
+            }))
+            .await;
+        let status = server
+            .exits(&format!(
+                "a tool response hit a broken {transport:?} stdout"
+            ))
+            .await;
+        assert!(status.success(), "{transport:?}: {status}");
+    }
 }
