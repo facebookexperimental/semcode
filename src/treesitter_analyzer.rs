@@ -8,8 +8,8 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 use crate::types::{
     bare_use_site_target, AccessKind, ArgumentFunction, CallEdge, DataAccess, DispatchKind,
-    DispatchSite, FieldInfo, FunctionInfo, GlobalTypeRegistry, GlobalVariable, MacroParams,
-    ParameterInfo, Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER,
+    DispatchSite, FieldInfo, FileInclude, FunctionInfo, GlobalTypeRegistry, GlobalVariable,
+    MacroParams, ParameterInfo, Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER,
     STATIC_CALL_MEMBER,
 };
 // TemporaryCallRelationship import removed - call relationships are now embedded in function JSON columns
@@ -52,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 12;
+pub const EXTRACTOR_VERSION: u32 = 13;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -216,6 +216,19 @@ pub struct FileAnalysis {
     pub unresolved_edges: Vec<crate::types::UnresolvedEdge>,
     /// File-scope variables of aggregate type.
     pub globals: Vec<GlobalVariable>,
+    /// `#include` and `#include_next` directives from C/C++ files.
+    pub includes: Vec<FileInclude>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RawInclude {
+    line: u32,
+    target: String,
+    is_system: bool,
+    is_next: bool,
+    is_computed: bool,
+    is_guarded: bool,
+    byte_start: usize,
 }
 
 /// What one `use` names for the head rewrite: the bound name, the
@@ -246,6 +259,7 @@ struct CallExtraction {
     registrations: Vec<RawRegistration>,
     argument_functions: Vec<RawArgumentFunction>,
     globals: Vec<RawGlobal>,
+    includes: Vec<RawInclude>,
 }
 
 /// What one fused preorder over a file yields: every fact the four
@@ -258,6 +272,7 @@ struct WalkBFacts {
     argument_functions: Vec<RawArgumentFunction>,
     pointer_vars: Vec<PointerVar>,
     globals: Vec<RawGlobal>,
+    includes: Vec<RawInclude>,
 }
 
 /// What a macro body yields once parsed.
@@ -1896,6 +1911,7 @@ impl TreeSitterAnalyzer {
                 argument_functions: Vec::new(),
                 unresolved_edges: Vec::new(),
                 globals: Vec::new(),
+                includes: Vec::new(),
             });
         }
 
@@ -1927,6 +1943,7 @@ impl TreeSitterAnalyzer {
             globals,
             // The field-expression walk fills this, not extraction.
             data_accesses: _,
+            includes,
         } = self.extract_all_with_embedded_data(
             &tree,
             source_code,
@@ -1994,6 +2011,7 @@ impl TreeSitterAnalyzer {
             argument_functions,
             unresolved_edges,
             globals,
+            includes,
         })
     }
 
@@ -2546,6 +2564,38 @@ impl TreeSitterAnalyzer {
             Vec::new()
         };
 
+        let includes = if matches!(language, Language::C | Language::Cpp) {
+            let relative_path = self.make_relative_path(file_path, source_root);
+            let mut raw_includes = extraction.includes.clone();
+            raw_includes.sort_by_key(|raw| raw.byte_start);
+            let mut seen = HashSet::new();
+            raw_includes
+                .into_iter()
+                .filter(|raw| {
+                    seen.insert((
+                        raw.line,
+                        raw.target.clone(),
+                        raw.is_system,
+                        raw.is_next,
+                        raw.is_computed,
+                        raw.is_guarded,
+                    ))
+                })
+                .map(|raw| FileInclude {
+                    file_path: relative_path.clone(),
+                    git_file_hash: git_hash.to_string(),
+                    line: raw.line,
+                    target: raw.target,
+                    is_system: raw.is_system,
+                    is_next: raw.is_next,
+                    is_computed: raw.is_computed,
+                    is_guarded: raw.is_guarded,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // A fact inside a body a macro opens is found by two walks; the store
         // keys rows by place, so the pair is one fact and a duplicate.
         let dispatch_sites = Self::keep_innermost(
@@ -2574,6 +2624,7 @@ impl TreeSitterAnalyzer {
             argument_functions,
             unresolved_edges,
             globals,
+            includes,
         })
     }
 
@@ -2893,6 +2944,7 @@ impl TreeSitterAnalyzer {
         extraction.registrations = walk_b.registrations;
         extraction.argument_functions = walk_b.argument_functions;
         extraction.globals = walk_b.globals;
+        extraction.includes = walk_b.includes;
 
         // The shapes a declaration takes differ per language, so each gets
         // the pass that can read it.
@@ -5593,6 +5645,84 @@ impl TreeSitterAnalyzer {
             }
 
             match node.kind() {
+                "preproc_include" if matches!(language, Language::C | Language::Cpp) => {
+                    if let Some(path_node) = node.child_by_field_name("path") {
+                        let is_guarded = Self::guard_of(node, source).is_some();
+                        let line = (node.start_position().row + 1) as u32;
+                        if matches!(path_node.kind(), "string_literal" | "system_lib_string") {
+                            if let Some((target, is_system)) =
+                                Self::parse_include_arg(&source[path_node.byte_range()])
+                            {
+                                facts.includes.push(RawInclude {
+                                    line,
+                                    target,
+                                    is_system,
+                                    is_next: false,
+                                    is_computed: false,
+                                    is_guarded,
+                                    byte_start: node.start_byte(),
+                                });
+                            }
+                        } else {
+                            // Record computed includes so closure expansion knows the closure is incomplete.
+                            let expr = source[path_node.byte_range()].trim();
+                            if !expr.is_empty() {
+                                facts.includes.push(RawInclude {
+                                    line,
+                                    target: expr.to_string(),
+                                    is_system: false,
+                                    is_next: false,
+                                    is_computed: true,
+                                    is_guarded,
+                                    byte_start: node.start_byte(),
+                                });
+                            }
+                        }
+                    }
+                    return false;
+                }
+                "preproc_call" if matches!(language, Language::C | Language::Cpp) => {
+                    if let (Some(directive), Some(arg)) = (
+                        node.child_by_field_name("directive"),
+                        node.child_by_field_name("argument"),
+                    ) {
+                        let is_include_next = source[directive.byte_range()]
+                            .trim()
+                            .strip_prefix('#')
+                            .map(str::trim)
+                            == Some("include_next");
+                        if is_include_next {
+                            let is_guarded = Self::guard_of(node, source).is_some();
+                            let line = (node.start_position().row + 1) as u32;
+                            let raw_arg = &source[arg.byte_range()];
+                            if let Some((target, is_system)) = Self::parse_include_arg(raw_arg) {
+                                facts.includes.push(RawInclude {
+                                    line,
+                                    target,
+                                    is_system,
+                                    is_next: true,
+                                    is_computed: false,
+                                    is_guarded,
+                                    byte_start: node.start_byte(),
+                                });
+                            } else {
+                                let expr = raw_arg.trim();
+                                if !expr.is_empty() {
+                                    facts.includes.push(RawInclude {
+                                        line,
+                                        target: expr.to_string(),
+                                        is_system: false,
+                                        is_next: true,
+                                        is_computed: true,
+                                        is_guarded,
+                                        byte_start: node.start_byte(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
                 "call_expression" => {
                     let Some(callee) = node.child_by_field_name("function") else {
                         return true;
@@ -6254,6 +6384,20 @@ impl TreeSitterAnalyzer {
             calls.extend(tagged);
             calls.sort();
             calls.dedup();
+            let is_static = match ctx.language {
+                Language::C => {
+                    qualifier.is_none()
+                        && defined_at.is_some_and(|node| {
+                            Self::has_static_storage_class_node(node, ctx.source)
+                        })
+                }
+                Language::Cpp => defined_at.is_some_and(|node| {
+                    Self::is_in_anonymous_cpp_namespace(node)
+                        || (!Self::is_in_cpp_record_scope(node)
+                            && Self::has_static_storage_class_node(node, ctx.source))
+                }),
+                _ => false,
+            };
             let func = FunctionInfo {
                 name: name.clone(),
                 file_path: relative_path.clone(),
@@ -6281,6 +6425,7 @@ impl TreeSitterAnalyzer {
                     Language::Zig => Self::zig_guard(node, ctx.source),
                 }),
                 qualifier,
+                is_static,
             };
 
             if name == "btrfs_lookup_inode" {
@@ -6407,6 +6552,7 @@ impl TreeSitterAnalyzer {
                     guard: defined.guard.clone(),
                     // A macro-opened C function has no owner to record.
                     qualifier: None,
+                    is_static: false,
                 });
             }
         }
@@ -9496,6 +9642,155 @@ impl TreeSitterAnalyzer {
             .collect()
     }
 
+    /// Extract the path from an `#include` argument, stopping at the closing `"` or `>`
+    /// to ignore trailing comments.
+    fn parse_include_arg(raw: &str) -> Option<(String, bool)> {
+        let trimmed = raw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            let end = rest.find('"')?;
+            let target = rest[..end].trim();
+            return (!target.is_empty()).then(|| (target.to_string(), false));
+        }
+        if let Some(rest) = trimmed.strip_prefix('<') {
+            let end = rest.find('>')?;
+            let target = rest[..end].trim();
+            return (!target.is_empty()).then(|| (target.to_string(), true));
+        }
+        None
+    }
+
+    /// Checks for a top-level `static` specifier before the declarator, ignoring
+    /// bodies and parameter lists (e.g. `int dst[static 10]`). Also inspects
+    /// adjacent `ERROR` nodes produced when macros like `__init` confuse Tree-sitter.
+    fn has_static_storage_class_node(node: tree_sitter::Node, source: &str) -> bool {
+        fn subtree_has_static(sub: tree_sitter::Node, source: &str) -> bool {
+            if sub.kind() == "comment" || sub.kind() == "string_literal" {
+                return false;
+            }
+            if sub.kind() == "storage_class_specifier"
+                && source[sub.byte_range()].trim() == "static"
+            {
+                return true;
+            }
+            if sub.child_count() == 0 && source[sub.byte_range()].trim() == "static" {
+                return true;
+            }
+            let mut cursor = sub.walk();
+            for child in sub.children(&mut cursor) {
+                if subtree_has_static(child, source) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        // Reject `ERROR` nodes containing statement/block tokens so an earlier syntax
+        // error cannot bleed its `static` onto the next function.
+        let is_plausible_specifier_error = |err: tree_sitter::Node| -> bool {
+            let text = &source[err.byte_range()];
+            !text.contains([';', '{', '}', '=']) && subtree_has_static(err, source)
+        };
+
+        let declarator_start = node
+            .child_by_field_name("declarator")
+            .map(|d| d.start_byte())
+            .unwrap_or(node.end_byte());
+        let mut cursor = node.walk();
+        let mut found_static = false;
+        for child in node.children(&mut cursor) {
+            if child.start_byte() >= declarator_start || child.kind() == "compound_statement" {
+                break;
+            }
+            if child.kind() == "storage_class_specifier"
+                && source[child.byte_range()].trim() == "static"
+            {
+                found_static = true;
+            } else if child.kind() == "ERROR" {
+                if source[child.byte_range()].contains([';', '{', '}', '=']) {
+                    // Earlier broken declaration ended here; discard any `static` seen before it.
+                    found_static = false;
+                } else if subtree_has_static(child, source) {
+                    found_static = true;
+                }
+            }
+        }
+        if found_static {
+            return true;
+        }
+        // Tree-sitter can place `static` in a preceding sibling `ERROR` node when a
+        // macro attribute (e.g. `__init`) sits before the declarator.
+        if let Some(prev) = node.prev_sibling() {
+            if prev.kind() == "ERROR"
+                && prev.end_byte() <= node.start_byte()
+                && Self::is_only_whitespace_or_comments(&source[prev.end_byte()..node.start_byte()])
+                && is_plausible_specifier_error(prev)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_only_whitespace_or_comments(slice: &str) -> bool {
+        let bytes = slice.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_in_anonymous_cpp_namespace(defined_at: tree_sitter::Node) -> bool {
+        let mut parent = defined_at.parent();
+        while let Some(current) = parent {
+            if current.kind() == "namespace_definition"
+                && current.child_by_field_name("name").is_none()
+            {
+                return true;
+            }
+            parent = current.parent();
+        }
+        false
+    }
+
+    /// Class `static` methods have external linkage (unless in an anonymous namespace);
+    /// `friend` declarations inside a class are still free functions.
+    fn is_in_cpp_record_scope(defined_at: tree_sitter::Node) -> bool {
+        let mut parent = defined_at.parent();
+        while let Some(current) = parent {
+            match current.kind() {
+                "friend_declaration" => return false,
+                "class_specifier" | "struct_specifier" | "union_specifier" => return true,
+                _ => {}
+            }
+            parent = current.parent();
+        }
+        false
+    }
+
     /// Deduplicate functions within a single file (no threading issues).
     ///
     /// One row per name per preprocessor arm per owner per line:
@@ -9526,6 +9821,31 @@ impl TreeSitterAnalyzer {
         // announce the definition it folds into; elsewhere the key names
         // the one definition and the prototype folds into it.
         let match_parameters = language == Language::Cpp;
+
+        // Track declarations without `guard` so `static` forward declarations in
+        // `#if`/`#else` arms propagate internal linkage to a later unguarded definition.
+        struct DeclLinkage {
+            line_start: u32,
+            is_static: bool,
+            guard: Option<String>,
+            param_types: Option<Vec<String>>,
+        }
+        let mut all_decls_by_sym: HashMap<(String, Option<String>), Vec<DeclLinkage>> =
+            HashMap::new();
+        for func in &raw_functions {
+            if !crate::types::row_defines_the_function(&func.return_type, &func.body) {
+                all_decls_by_sym
+                    .entry((func.name.clone(), func.qualifier.clone()))
+                    .or_default()
+                    .push(DeclLinkage {
+                        line_start: func.line_start,
+                        is_static: func.is_static,
+                        guard: func.guard.clone(),
+                        param_types: match_parameters
+                            .then(|| Self::normalised_param_types(&func.parameters)),
+                    });
+            }
+        }
 
         let mut groups: HashMap<(String, Option<String>, Option<String>), Vec<FunctionInfo>> =
             HashMap::new();
@@ -9596,13 +9916,50 @@ impl TreeSitterAnalyzer {
                     .or_default()
                     .push(definition);
             }
+            let any_static_decl = !match_parameters && declarations.iter().any(|d| d.is_static);
             let mut surviving_definitions = Vec::new();
             for (_, coinciding) in by_line {
-                if let Some(winner) =
+                if let Some(mut winner) =
                     coinciding
                         .into_iter()
                         .reduce(|a, b| if Self::new_row_wins(&a, &b) { b } else { a })
                 {
+                    if any_static_decl {
+                        winner.is_static = true;
+                    } else if match_parameters {
+                        let winner_params = Self::normalised_param_types(&winner.parameters);
+                        if declarations.iter().any(|d| {
+                            d.is_static
+                                && Self::normalised_param_types(&d.parameters) == winner_params
+                        }) {
+                            winner.is_static = true;
+                        }
+                    }
+                    // Propagate internal linkage from an earlier unguarded `static` prototype,
+                    // or when all earlier prototypes matching this signature are `static`.
+                    if !winner.is_static {
+                        if let Some(decls) =
+                            all_decls_by_sym.get(&(winner.name.clone(), winner.qualifier.clone()))
+                        {
+                            let winner_params = match_parameters
+                                .then(|| Self::normalised_param_types(&winner.parameters));
+                            let matching_prior: Vec<&DeclLinkage> = decls
+                                .iter()
+                                .filter(|d| {
+                                    d.line_start < winner.line_start
+                                        && (!match_parameters || d.param_types == winner_params)
+                                })
+                                .collect();
+                            let unguarded_static = matching_prior
+                                .iter()
+                                .any(|d| d.is_static && d.guard.is_none());
+                            let all_prior_static = !matching_prior.is_empty()
+                                && matching_prior.iter().all(|d| d.is_static);
+                            if unguarded_static || all_prior_static {
+                                winner.is_static = true;
+                            }
+                        }
+                    }
                     surviving_definitions.push(winner);
                 }
             }
@@ -16196,6 +16553,7 @@ mod config_variant_tests {
             types: None,
             guard: guard.map(str::to_string),
             qualifier: None,
+            is_static: false,
         }
     }
 
@@ -16546,6 +16904,166 @@ mod config_variant_tests {
             vec![
                 ("pick".to_string(), Some("!defined(MODE)".to_string())),
                 ("pick".to_string(), Some("defined(MODE)".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_c_and_cpp_static_linkage_accurately() {
+        let c_source = "static int plain_static(void) { return 1; }\n\
+             static inline void inline_static(void) {}\n\
+             static __always_inline int kernel_static(void) { return 2; }\n\
+             __maybe_unused static int leading_attr_static(void) { return 3; }\n\
+             static __attribute__((noinline)) void gnu_attr_static(void) {}\n\
+             static int __init kernel_init_static(void) { return 0; }\n\
+             static void __exit kernel_exit_static(void) {}\n\
+             static noinline_for_stack int kernel_noinline_static(void) { return 4; }\n\
+             static void forward_static(void);\n\
+             void forward_static(void) {}\n\
+             int extern_with_local_static(void) { static int count = 0; return ++count; }\n\
+             /* static */ int commented_extern(void) { return 0; }\n\
+             void array_param_extern(int dst[static 10]) { (void)dst; }\n\
+             static bad_syntax_decl = = ;\n\
+             int after_error_extern(void) { return 5; }\n\
+             #ifdef CONFIG_A\n\
+             static int guarded_decl_static(void);\n\
+             #else\n\
+             static int guarded_decl_static(void);\n\
+             #endif\n\
+             int guarded_decl_static(void) { return 6; }\n\
+             #ifdef CONFIG_A\n\
+             static int mixed_decl(void);\n\
+             #else\n\
+             extern int mixed_decl(void);\n\
+             #endif\n\
+             int mixed_decl(void) { return 7; }\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(c_source, Path::new("sample.c"), "h1", None)
+            .unwrap();
+        let is_static_of = |name: &str| {
+            analysis
+                .functions
+                .iter()
+                .find(|f| {
+                    f.name == name
+                        && crate::types::row_defines_the_function(&f.return_type, &f.body)
+                })
+                .unwrap_or_else(|| panic!("missing definition for {name}"))
+                .is_static
+        };
+        assert!(is_static_of("plain_static"));
+        assert!(is_static_of("inline_static"));
+        assert!(is_static_of("kernel_static"));
+        assert!(is_static_of("leading_attr_static"));
+        assert!(is_static_of("gnu_attr_static"));
+        assert!(is_static_of("kernel_init_static"));
+        assert!(is_static_of("kernel_exit_static"));
+        assert!(is_static_of("kernel_noinline_static"));
+        assert!(is_static_of("forward_static"));
+        assert!(is_static_of("guarded_decl_static"));
+        assert!(!is_static_of("mixed_decl"));
+        assert!(!is_static_of("extern_with_local_static"));
+        assert!(!is_static_of("commented_extern"));
+        assert!(!is_static_of("array_param_extern"));
+        assert!(!is_static_of("after_error_extern"));
+
+        let cpp_source = "class Widget {\n\
+             public:\n\
+                 static int create() { return 1; }\n\
+             };\n\
+             static int file_local() { return 2; }\n\
+             static int cpp_fwd(int x);\n\
+             int cpp_fwd(int x) { return x; }\n\
+             int cpp_fwd(double x) { return (int)x; }\n\
+             namespace detail {\n\
+                 static int ns_local() { return 3; }\n\
+             }\n\
+             namespace {\n\
+                 int anon_ns_fn() { return 4; }\n\
+             }\n";
+        let cpp = analyzer
+            .analyze_source_with_metadata(cpp_source, Path::new("widget.cpp"), "h2", None)
+            .unwrap();
+        let create = cpp.functions.iter().find(|f| f.name == "create").unwrap();
+        assert!(!create.is_static);
+        let file_local = cpp
+            .functions
+            .iter()
+            .find(|f| f.name == "file_local")
+            .unwrap();
+        assert!(file_local.is_static);
+        let cpp_fwd_int = cpp
+            .functions
+            .iter()
+            .find(|f| {
+                f.name == "cpp_fwd" && f.parameters.iter().any(|p| p.type_name.contains("int"))
+            })
+            .unwrap();
+        assert!(cpp_fwd_int.is_static);
+        let cpp_fwd_double = cpp
+            .functions
+            .iter()
+            .find(|f| {
+                f.name == "cpp_fwd" && f.parameters.iter().any(|p| p.type_name.contains("double"))
+            })
+            .unwrap();
+        assert!(!cpp_fwd_double.is_static);
+        let ns_local = cpp.functions.iter().find(|f| f.name == "ns_local").unwrap();
+        assert!(ns_local.is_static);
+        let anon_ns = cpp
+            .functions
+            .iter()
+            .find(|f| f.name == "anon_ns_fn")
+            .unwrap();
+        assert!(anon_ns.is_static);
+    }
+
+    #[test]
+    fn extracts_preproc_includes_and_records_computed_and_guarded_flags() {
+        let source = "#ifndef _XFS_ITEM_H\n\
+             #define _XFS_ITEM_H\n\
+             /* #include \"in_comment.h\" */\n\
+             // #include <in_line_comment.h>\n\
+             #include \"xfs.h\" /* trailing comment */\n\
+             #include <linux/types.h> // trailing line comment\n\
+             #ifdef CONFIG_A\n\
+             #include \"cond_a.h\"\n\
+             #else\n\
+             #include \"cond_b.h\"\n\
+             #endif\n\
+             #  include_next <asm/pgtable.h> /* fallback */\n\
+             #include_next \"local_next.h\"\n\
+             #include COMPUTED_HEADER\n\
+             const char *s = \"#include \\\"in_string.h\\\"\";\n\
+             #endif\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("fs/xfs/item.h"), "h3", None)
+            .unwrap();
+        let got: Vec<(&str, bool, bool, bool, bool)> = analysis
+            .includes
+            .iter()
+            .map(|i| {
+                (
+                    i.target.as_str(),
+                    i.is_system,
+                    i.is_next,
+                    i.is_computed,
+                    i.is_guarded,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("xfs.h", false, false, false, false),
+                ("linux/types.h", true, false, false, false),
+                ("cond_a.h", false, false, false, true),
+                ("cond_b.h", false, false, false, true),
+                ("asm/pgtable.h", true, true, false, false),
+                ("local_next.h", false, true, false, false),
+                ("COMPUTED_HEADER", false, false, true, false),
             ]
         );
     }

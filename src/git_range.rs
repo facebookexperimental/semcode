@@ -42,6 +42,7 @@ struct GitTupleResults {
     argument_functions: Vec<ArgumentFunction>,
     unresolved_edges: Vec<crate::types::UnresolvedEdge>,
     globals: Vec<GlobalVariable>,
+    file_includes: Vec<crate::types::FileInclude>,
     processed_files: Vec<ProcessedFileRecord>,
     files_processed: usize,
 }
@@ -59,6 +60,7 @@ impl GitTupleResults {
             argument_functions,
             unresolved_edges,
             globals,
+            file_includes,
             processed_files,
             files_processed,
         } = other;
@@ -70,6 +72,7 @@ impl GitTupleResults {
         self.argument_functions.extend(argument_functions);
         self.unresolved_edges.extend(unresolved_edges);
         self.globals.extend(globals);
+        self.file_includes.extend(file_includes);
         self.processed_files.extend(processed_files);
         self.files_processed += files_processed;
     }
@@ -480,6 +483,7 @@ fn process_git_file_tuple_with_repo(
         argument_functions,
         unresolved_edges,
         globals,
+        file_includes,
     ) = (
         analysis.functions,
         analysis.types,
@@ -489,6 +493,7 @@ fn process_git_file_tuple_with_repo(
         analysis.argument_functions,
         analysis.unresolved_edges,
         analysis.globals,
+        analysis.includes,
     );
     let macros = analysis.macros;
 
@@ -523,6 +528,7 @@ fn process_git_file_tuple_with_repo(
         argument_functions,
         unresolved_edges,
         globals,
+        file_includes,
         processed_files: vec![processed_file_record],
         files_processed: 1,
     };
@@ -709,6 +715,7 @@ async fn insert_batch_and_mark(
         argument_functions,
         unresolved_edges,
         globals,
+        file_includes,
         processed_files,
         files_processed: _,
     } = batch;
@@ -727,6 +734,7 @@ async fn insert_batch_and_mark(
         argument_function_result,
         unresolved_edge_result,
         global_result,
+        file_include_result,
     ) = tokio::join!(
         async {
             if !functions.is_empty() {
@@ -784,6 +792,13 @@ async fn insert_batch_and_mark(
                 Ok(())
             }
         },
+        async {
+            if !file_includes.is_empty() {
+                db.insert_file_includes(file_includes).await
+            } else {
+                Ok(())
+            }
+        },
     );
 
     // Check results and update counters
@@ -837,6 +852,13 @@ async fn insert_batch_and_mark(
     }
     if let Err(e) = global_result {
         error!("Inserter {} failed to insert globals: {}", inserter_id, e);
+        insertion_successful = false;
+    }
+    if let Err(e) = file_include_result {
+        error!(
+            "Inserter {} failed to insert file includes: {}",
+            inserter_id, e
+        );
         insertion_successful = false;
     }
 
@@ -2088,6 +2110,7 @@ mod tests {
                 types: None,
                 guard: None,
                 qualifier: None,
+                is_static: false,
             }],
             types: vec![TypeInfo {
                 name: "a_struct".to_string(),
@@ -2177,6 +2200,16 @@ mod tests {
                 git_file_hash: "abc123".to_string(),
                 line: 4,
             }],
+            file_includes: vec![crate::types::FileInclude {
+                file_path: "a.c".to_string(),
+                git_file_hash: "abc123".to_string(),
+                line: 1,
+                target: "a.h".to_string(),
+                is_system: false,
+                is_next: false,
+                is_computed: false,
+                is_guarded: false,
+            }],
             processed_files: vec![ProcessedFileRecord {
                 file: "a.c".to_string(),
                 git_sha: None,
@@ -2223,6 +2256,7 @@ mod tests {
             "argument_functions",
             "unresolved_edges",
             "globals",
+            "file_includes",
         ] {
             let (_dir, db) = test_db().await;
             db.connection().drop_table(table, &[]).await.unwrap();

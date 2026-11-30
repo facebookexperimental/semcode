@@ -42,7 +42,8 @@ The database consists of the following tables:
 13. **data_accesses** - Data accesses on structs with how each is touched
 14. **registrations** - Functions installed in a struct member
 15. **unresolved_edges** - Edges that cannot be recorded, and where to look
-16. **schema_meta** - What wrote the index
+16. **file_includes** - Per-file `#include` / `#include_next` directives extracted from C/C++ files
+17. **schema_meta** - What wrote the index
 
 ## Table Schemas
 
@@ -67,6 +68,7 @@ calls               (Utf8, nullable)     - JSON array mixing plain callee spelli
 types               (Utf8, nullable)     - JSON array of type names used by this function
 guard               (Utf8, NOT NULL)     - Preprocessor arm holding the definition, "" at file scope
 qualifier           (Utf8, NOT NULL)     - Owning entity (`module::Type` for a Rust method), "" where the name stands alone
+is_static           (Boolean, NOT NULL)  - True for C/C++ internal-linkage functions (file-scope `static` or C++ anonymous namespace; note: preprocessor-hidden `STATIC` macros are not expanded)
 ```
 
 The `functions` merge key is `(name, file_path, git_file_hash, guard, qualifier, line_start)`.
@@ -588,7 +590,29 @@ line                (Int64, NOT NULL)    - Line of the first location
 **Indices:**
 - BTree on `name` and `kind`
 
-### 16. schema_meta
+### 16. file_includes
+
+Per-file `#include` and `#include_next` directives extracted by Tree-sitter from
+C and C++ source and header files, used for translation-unit callee resolution.
+
+**Schema:**
+```
+file_path           (Utf8, NOT NULL)     - Including file path (repo-relative)
+git_file_hash       (Utf8, NOT NULL)     - SHA-1 hash of file content as hex string
+line                (UInt32, NOT NULL)   - 1-based line number of the directive in `file_path`
+target              (Utf8, NOT NULL)     - Included path inside "..." or <...>, or raw expression when `is_computed` is true
+is_system           (Boolean, NOT NULL)  - True for <...>, false for "..." or computed includes
+is_next             (Boolean, NOT NULL)  - True for `#include_next`, false for `#include`
+is_computed         (Boolean, NOT NULL)  - True for computed `#include MACRO(...)` directives
+is_guarded          (Boolean, NOT NULL)  - True when inside a `#if`/`#ifdef`/`#ifndef` guard (excluding header include guards)
+```
+
+The `file_includes` merge key is `(file_path, git_file_hash, line, target, is_system, is_next, is_computed, is_guarded)`.
+
+**Indices:**
+- BTree on `file_path`
+
+### 17. schema_meta
 
 What wrote the index.
 

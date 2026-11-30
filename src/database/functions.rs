@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::Result;
 use arrow::array::{
-    Array, ArrayRef, Int64Builder, RecordBatch, RecordBatchIterator, StringArray, StringBuilder,
+    Array, ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, RecordBatchIterator, StringArray,
+    StringBuilder,
 };
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
@@ -32,6 +33,8 @@ pub(crate) struct FunctionMetadata {
     /// The entity owning this definition. `None` where the name stands
     /// alone. Stored as `""`, never null, for the same reason as `guard`.
     pub qualifier: Option<String>,
+    /// True for C/C++ functions with internal linkage.
+    pub is_static: bool,
 }
 
 pub struct FunctionStore {
@@ -168,12 +171,14 @@ impl FunctionStore {
         let mut types_builder = StringBuilder::new();
         let mut guard_builder = StringBuilder::new();
         let mut qualifier_builder = StringBuilder::new();
+        let mut is_static_builder = BooleanBuilder::new();
 
         for func in functions {
             name_builder.append_value(&func.name);
             file_path_builder.append_value(&func.file_path);
             guard_builder.append_value(func.guard.as_deref().unwrap_or_default());
             qualifier_builder.append_value(func.qualifier.as_deref().unwrap_or_default());
+            is_static_builder.append_value(func.is_static);
 
             line_start_builder.append_value(func.line_start as i64);
             line_end_builder.append_value(func.line_end as i64);
@@ -240,6 +245,10 @@ impl FunctionStore {
                 "qualifier",
                 Arc::new(qualifier_builder.finish()) as ArrayRef,
             ),
+            (
+                "is_static",
+                Arc::new(is_static_builder.finish()) as ArrayRef,
+            ),
         ])?;
 
         // Use merge_insert to handle duplicates
@@ -277,6 +286,7 @@ impl FunctionStore {
         let mut types_builder = StringBuilder::new();
         let mut guard_builder = StringBuilder::new();
         let mut qualifier_builder = StringBuilder::new();
+        let mut is_static_builder = BooleanBuilder::new();
 
         for func in functions {
             name_builder.append_value(&func.name);
@@ -305,6 +315,7 @@ impl FunctionStore {
             types_builder.append_value(&types_json);
             guard_builder.append_value(func.guard.as_deref().unwrap_or_default());
             qualifier_builder.append_value(func.qualifier.as_deref().unwrap_or_default());
+            is_static_builder.append_value(func.is_static);
         }
 
         // Create body_hash StringArray (non-nullable for metadata-only)
@@ -352,6 +363,10 @@ impl FunctionStore {
             (
                 "qualifier",
                 Arc::new(qualifier_builder.finish()) as ArrayRef,
+            ),
+            (
+                "is_static",
+                Arc::new(is_static_builder.finish()) as ArrayRef,
             ),
         ])?;
 
@@ -528,6 +543,7 @@ impl FunctionStore {
                             types: func_data.types,
                             guard: func_data.guard.clone(),
                             qualifier: func_data.qualifier.clone(),
+                            is_static: func_data.is_static,
                         });
                     }
                 }
@@ -615,6 +631,7 @@ impl FunctionStore {
                 types: func_data.types,
                 guard: func_data.guard.clone(),
                 qualifier: func_data.qualifier.clone(),
+                is_static: func_data.is_static,
             });
         }
 
@@ -649,6 +666,8 @@ impl FunctionStore {
             .and_then(|column| column.as_any().downcast_ref::<StringArray>())
             .map(|array| array.value(row).to_string())
             .filter(|qualifier| !qualifier.is_empty());
+
+        let is_static = crate::database::bool_column(batch, row, "is_static");
 
         let parameters: Vec<ParameterInfo> =
             serde_json::from_str::<Vec<ParameterInfo>>(parameters_array.value(row))?;
@@ -686,6 +705,7 @@ impl FunctionStore {
             types,
             guard,
             qualifier,
+            is_static,
         }))
     }
 
@@ -752,6 +772,7 @@ impl FunctionStore {
                 types: meta.types,
                 guard: meta.guard.clone(),
                 qualifier: meta.qualifier.clone(),
+                is_static: meta.is_static,
             });
         }
 
@@ -897,6 +918,7 @@ impl FunctionStore {
             types: func_data.types,
             guard: func_data.guard.clone(),
             qualifier: func_data.qualifier.clone(),
+            is_static: func_data.is_static,
         }
     }
 }

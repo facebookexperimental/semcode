@@ -230,7 +230,7 @@ async fn tables_written_before_the_key_columns_are_started_again() {
         .await
         .unwrap();
     for (name, missing) in [
-        ("functions", vec!["guard", "qualifier"]),
+        ("functions", vec!["guard", "qualifier", "is_static"]),
         ("object_macros", vec!["guard"]),
     ] {
         let table = db.connection().open_table(name).execute().await.unwrap();
@@ -254,7 +254,7 @@ async fn tables_written_before_the_key_columns_are_started_again() {
 
     let db = manager(dir.path()).await;
     for (name, missing) in [
-        ("functions", vec!["guard", "qualifier"]),
+        ("functions", vec!["guard", "qualifier", "is_static"]),
         ("object_macros", vec!["guard"]),
     ] {
         let table = db.connection().open_table(name).execute().await.unwrap();
@@ -281,6 +281,7 @@ async fn tables_written_before_the_key_columns_are_started_again() {
         types: None,
         guard: Some("defined(CONFIG_A)".to_string()),
         qualifier: None,
+        is_static: false,
     }])
     .await
     .unwrap();
@@ -308,6 +309,7 @@ async fn tables_are_started_again_across_the_v12_bump() {
         types: None,
         guard: None,
         qualifier: Some("ns::Box".to_string()),
+        is_static: false,
     }])
     .await
     .unwrap();
@@ -404,6 +406,7 @@ async fn tables_are_started_again_across_the_v12_bump() {
         types: None,
         guard: None,
         qualifier: Some("ns::Box".to_string()),
+        is_static: false,
     }])
     .await
     .unwrap();
@@ -438,6 +441,7 @@ async fn a_real_v11_index_starts_functions_and_types_again() {
         types: None,
         guard: None,
         qualifier: None,
+        is_static: false,
     }])
     .await
     .unwrap();

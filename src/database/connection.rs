@@ -224,6 +224,7 @@ pub struct DatabaseManager {
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
     call_edge_store: crate::database::call_edges::CallEdgeStore,
     global_store: crate::database::globals::GlobalStore,
+    file_include_store: crate::database::file_includes::FileIncludeStore,
     object_macro_store: crate::database::object_macros::ObjectMacroStore,
     symbol_filename_store: SymbolFilenameStore,
     branch_store: IndexedBranchStore,
@@ -325,6 +326,9 @@ impl DatabaseManager {
             ),
             call_edge_store: crate::database::call_edges::CallEdgeStore::new(connection.clone()),
             global_store: crate::database::globals::GlobalStore::new(connection.clone()),
+            file_include_store: crate::database::file_includes::FileIncludeStore::new(
+                connection.clone(),
+            ),
             symbol_filename_store: SymbolFilenameStore::new(connection.clone()),
             object_macro_store: crate::database::object_macros::ObjectMacroStore::new(
                 connection.clone(),
@@ -651,6 +655,7 @@ impl DatabaseManager {
             "lore",
             "lore_indexed_commits",
             "indexed_branches",
+            "file_includes",
             // Every expansion of a macro counts towards whether it names an
             // attribute, so a row left behind here outlives the definition.
             "object_macros",
@@ -1293,6 +1298,45 @@ impl DatabaseManager {
     /// Record file-scope variables of aggregate type.
     pub async fn insert_globals(&self, globals: Vec<crate::types::GlobalVariable>) -> Result<()> {
         self.global_store.insert_batch(globals).await
+    }
+
+    pub async fn insert_file_includes(
+        &self,
+        includes: Vec<crate::types::FileInclude>,
+    ) -> Result<()> {
+        self.file_include_store.insert_batch(includes).await
+    }
+
+    /// Fetch `#include` directives for a batch of `(file_path, git_file_hash)`
+    /// pairs at `git_sha`, serving dirty files from the working-copy overlay
+    /// and clean files from the indexed `file_includes` table.
+    pub async fn get_file_includes_batch(
+        &self,
+        files: &[(&str, &str)],
+        git_sha: &str,
+    ) -> Result<HashMap<String, Vec<crate::types::FileInclude>>> {
+        let mut out: HashMap<String, Vec<crate::types::FileInclude>> = HashMap::new();
+        let mut clean: Vec<(&str, &str)> = Vec::new();
+
+        self.read_workdir(git_sha, |w, _| {
+            for &(path, hash) in files {
+                if let Some(overlay_includes) = w.includes_for_file(path) {
+                    out.insert(path.to_string(), overlay_includes.to_vec());
+                } else {
+                    clean.push((path, hash));
+                }
+            }
+        });
+        if clean.is_empty() && out.is_empty() && !files.is_empty() {
+            // Workdir overlay not active for this revision; fetch all from DB.
+            clean.extend_from_slice(files);
+        }
+
+        if !clean.is_empty() {
+            let db_rows = self.file_include_store.get_for_files(&clean).await?;
+            out.extend(db_rows);
+        }
+        Ok(out)
     }
 
     /// Record functions named as call arguments.
@@ -9680,6 +9724,7 @@ mod tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         }
     }
 
@@ -10144,6 +10189,7 @@ mod tests {
                 types: Some(vec!["duplicate".to_string()]),
                 guard: None,
                 qualifier: None,
+                is_static: false,
             },
             FunctionInfo {
                 name: "caller_two".to_string(),
@@ -10158,6 +10204,7 @@ mod tests {
                 types: Some(vec!["duplicate".to_string()]),
                 guard: None,
                 qualifier: None,
+                is_static: false,
             },
         ])
         .await
@@ -10236,6 +10283,7 @@ mod tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         }])
         .await
         .unwrap();

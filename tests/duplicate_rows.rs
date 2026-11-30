@@ -142,6 +142,7 @@ async fn two_definitions_at_different_lines_both_insert() {
         types: None,
         guard: None,
         qualifier: Some("ns::Box".into()),
+        is_static: false,
     };
     db.insert_functions(vec![
         definition(5, "int get() { return 1; }"),

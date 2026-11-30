@@ -7247,6 +7247,7 @@ mod tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         };
         assert!(semcode::is_macro_row(&row(
             "kernel/fork.c",
