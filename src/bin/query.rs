@@ -59,6 +59,20 @@ struct Args {
     /// indexing it did, and writes to the database.
     #[arg(long)]
     reindex_if_stale: bool,
+
+    /// Additional repo-relative `#include` search root(s) for callgraph
+    /// disambiguation (repeatable, e.g. `--include-path include --include-path include/uapi`)
+    #[arg(long = "include-path", value_name = "DIR")]
+    include_paths: Vec<String>,
+
+    /// Explicit `#include` search profile (`default` = quoted relative only;
+    /// `linux` = Linux Kbuild `arch/<arch>/include`, `include`, `include/uapi`)
+    #[arg(
+        long = "include-profile",
+        value_name = "PROFILE",
+        default_value = "default"
+    )]
+    include_profile: semcode::IncludeProfile,
 }
 
 /// What to do about an index written before this build.
@@ -296,6 +310,10 @@ async fn main() -> Result<()> {
     // Connect to database
     let db_manager = Arc::new(DatabaseManager::new(&database_path, args.git_repo.clone()).await?);
     db_manager.set_git_only(args.git_only);
+    db_manager.set_include_search_paths(semcode::IncludeSearchConfig {
+        extra_roots: args.include_paths.clone(),
+        profile: args.include_profile,
+    });
 
     // Ensure tables exist
     db_manager.create_tables().await?;

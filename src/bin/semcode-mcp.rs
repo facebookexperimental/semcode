@@ -756,21 +756,15 @@ async fn mcp_show_calls(
             let is_macro = semcode::is_macro_row(&entity);
             let entity_type = if is_macro { "Macro" } else { "Function" };
 
-            // What this definition calls is answered within its own build:
-            // generic code reaches whichever definition its build selects.
+            // What this definition calls is answered within its own build and
+            // translation unit.
             let subject_context = Context::In(domain_of(&entity.file_path));
-
-            // The callees of the definition named above. Reading them off the
-            // row for macros took them from whichever definition the resolver
-            // returned, which is the same silent choice one step earlier.
-            let calls = db
-                .get_function_callees_in(function_name, git_sha, subject_context)
-                .await?;
+            let root_arms = db.get_definition_arms(&entity, git_sha).await?;
+            let call_edges = semcode::callchain::callees_from_arms(&root_arms);
 
             // A call through a typed receiver reaches a definition no
             // direct edge names. Fetch those rows before deciding the
-            // direct section is the whole answer: the info line below is
-            // only true when both come back empty.
+            // direct section is the whole answer.
             let dispatched = db
                 .resolve_dispatches_in(&[function_name.to_string()], git_sha)
                 .await
@@ -804,68 +798,49 @@ async fn mcp_show_calls(
             } else {
                 false
             };
-            if calls.is_empty() && typed.is_empty() && !handover_shown {
+            if call_edges.is_empty() && typed.is_empty() && !handover_shown {
                 writeln!(
                     buffer,
                     "Info: {entity_type} '{function_name}' doesn't call any other functions{}",
                     scope_suffix(subject_context)
                 )?;
-            } else if calls.len() > 1000 {
+            } else if call_edges.len() > 1000 {
                 // Just show count when there are too many
                 writeln!(
                     buffer,
                     "{entity_type} '{}' calls {} functions{} (too many to display)",
                     function_name,
-                    calls.len(),
+                    call_edges.len(),
                     scope_suffix(subject_context)
                 )?;
-            } else if !calls.is_empty() {
+            } else if !call_edges.is_empty() {
                 writeln!(buffer, "\n=== Direct Calls ===")?;
                 writeln!(
                     buffer,
                     "{entity_type} '{}' directly calls {} functions{}:",
                     function_name,
-                    calls.len(),
+                    call_edges.len(),
                     scope_suffix(subject_context)
                 )?;
 
-                for (i, callee) in calls.iter().enumerate() {
+                let mut cache = semcode::ForwardResolutionCache::new();
+                for (i, edge) in call_edges.iter().enumerate() {
+                    let callee = edge.callee();
                     writeln!(buffer, "  {}. {}", i + 1, callee)?;
 
-                    // Resolved within the caller's build: the sparc
-                    // definition of a name an x86 function calls is a
-                    // different function that shares a spelling.
-                    match db
-                        .find_function_git_aware_reporting(callee, git_sha, subject_context)
-                        .await
-                    {
-                        Ok(Resolution::Chosen(callee_chosen)) => {
-                            let callee_entity = callee_chosen.function;
-                            if semcode::is_macro_row(&callee_entity) {
-                                writeln!(
-                                    buffer,
-                                    "     macro ({}:{})",
-                                    callee_entity.file_path, callee_entity.line_start
-                                )?;
-                            } else {
-                                writeln!(
-                                    buffer,
-                                    "     {} ({}:{})",
-                                    callee_entity.return_type,
-                                    callee_entity.file_path,
-                                    callee_entity.line_start
-                                )?;
-                            }
-                        }
-                        Ok(Resolution::NoneAdmitted { candidates }) => {
-                            writeln!(
-                                buffer,
-                                "     {}",
-                                semcode::callchain::elsewhere_note(&candidates, subject_context)
-                            )?;
-                        }
-                        _ => {}
-                    }
+                    semcode::callchain::write_callee_details_for_arms(
+                        db,
+                        edge,
+                        &entity,
+                        &root_arms,
+                        pin,
+                        git_sha,
+                        &mut cache,
+                        false,
+                        false,
+                        &mut buffer,
+                    )
+                    .await?;
                 }
             }
 
@@ -2282,16 +2257,9 @@ async fn mcp_show_callchain_with_limits(
         let func = chosen.function;
         // What every arm of the root asserts: the root's callees are the union
         // over those arms, so only these facts hold on all of their paths.
-        let root_facts = semcode::guard::shared_facts(
-            db.get_callee_arms_in(
-                function_name,
-                git_sha,
-                semcode::domain::Context::In(semcode::domain::domain_of(&func.file_path)),
-            )
-            .await?
-            .iter()
-            .map(|arm| arm.guard.as_deref()),
-        );
+        let root_arms = db.get_definition_arms(&func, git_sha).await?;
+        let root_facts =
+            semcode::guard::shared_facts(root_arms.iter().map(|arm| arm.function.guard.as_deref()));
         // Every hop of this chain is about the definition the root resolved
         // to, so it is answered within that definition's build. Sticky: a hop
         // into generic code keeps the architecture, because generic code
@@ -2318,9 +2286,7 @@ async fn mcp_show_callchain_with_limits(
         let callers = db
             .get_function_callers_in(function_name, git_sha, chain_context)
             .await?;
-        let callees = db
-            .get_function_callees_in(function_name, git_sha, chain_context)
-            .await?;
+        let callees = semcode::callchain::callees_from_arms(&root_arms);
 
         // A function reached only through a pointer has no direct callers, so
         // without this the reverse side of the chain is silent about it while
@@ -2481,158 +2447,29 @@ async fn mcp_show_callchain_with_limits(
             }
         }
 
-        // Show callees with depth and limit control
         if !callees.is_empty() && down_levels > 0 {
-            writeln!(
-                buffer,
-                "\n=== Forward Chain (Callees, {down_levels} levels) ==="
-            )?;
-
-            let limited_callees: Vec<_> = if calls_limit == 0 {
-                callees.clone()
-            } else {
-                callees.iter().take(calls_limit).cloned().collect()
-            };
-
-            for (i, callee) in limited_callees.iter().enumerate() {
-                writeln!(buffer, "{}. {}", i + 1, callee)?;
-
-                // A callee its file defines once per configuration: every
-                // arm, under its guard, with what that arm calls.
-                let arms = db
-                    .get_callee_arms_in(callee, git_sha, chain_context)
-                    .await
-                    .unwrap_or_default();
-                if arms.len() > 1 {
-                    semcode::callchain::write_callee_arms(
-                        &mut buffer,
-                        &arms,
-                        &root_facts,
-                        down_levels,
-                        false,
-                    )?;
-                    continue;
-                }
-
-                // Show callee details if available
-                if let Ok(Resolution::Chosen(callee_chosen)) = db
-                    .find_function_git_aware_reporting(callee, git_sha, chain_context)
-                    .await
-                {
-                    let callee_func = callee_chosen.function;
-                    writeln!(
-                        buffer,
-                        "   └─ {} ({}:{})",
-                        callee_func.return_type, callee_func.file_path, callee_func.line_start
-                    )?;
-                }
-
-                // For multi-level depth, show second-level callees
-                if down_levels > 1 {
-                    if let Ok(second_level_callees) = db
-                        .get_function_callees_in(callee, git_sha, chain_context)
-                        .await
-                    {
-                        let limited_second: Vec<_> = if calls_limit == 0 {
-                            second_level_callees
-                        } else {
-                            second_level_callees
-                                .iter()
-                                .take(calls_limit)
-                                .cloned()
-                                .collect()
-                        };
-
-                        for second_callee in limited_second.iter().take(3) {
-                            // Show up to 3 second-level callees
-                            writeln!(buffer, "      └─ {second_callee}")?;
-                            // Macro callees invoke their parameters: legs
-                            // at the live sites, same as the first level.
-                            if let Ok((legs, total, truncated)) =
-                                semcode::callchain::forward_handover_display(
-                                    db,
-                                    git_sha,
-                                    second_callee,
-                                )
-                                .await
-                            {
-                                for (actual, site_file, site_line, via, guard) in &legs {
-                                    let guard_text = if guard.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" [{guard}]")
-                                    };
-                                    writeln!(
-                                        buffer,
-                                        "        └─ {actual} ({site_file}:{site_line}) {via}{guard_text}"
-                                    )?;
-                                }
-                                let more = total.saturating_sub(legs.len());
-                                // A trip shortens the total itself: the
-                                // count is a lower bound, so it prints
-                                // with its marker, never alone.
-                                if more > 0 {
-                                    writeln!(buffer, "        └─ ... and {more} more")?;
-                                }
-                                if truncated {
-                                    writeln!(
-                                        buffer,
-                                        "        └─ ... (forward legs truncated by work limit)"
-                                    )?;
-                                }
-                            }
-                        }
-                        if limited_second.len() > 3 {
-                            writeln!(buffer, "      └─ ... and {} more", limited_second.len() - 3)?;
-                        }
-                    }
-                }
-
-                // A macro callee invokes its parameters: the handover legs
-                // at its live sites, with their call-site evidence.
-                if let Ok((legs, total, truncated)) =
-                    semcode::callchain::forward_handover_display(db, git_sha, callee).await
-                {
-                    for (actual, site_file, site_line, via, guard) in &legs {
-                        let guard_text = if guard.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" [{guard}]")
-                        };
-                        writeln!(
-                            buffer,
-                            "      └─ {actual} ({site_file}:{site_line}) {via}{guard_text}"
-                        )?;
-                    }
-                    let more = total.saturating_sub(legs.len());
-                    // As above: the count is a lower bound under a cut.
-                    if more > 0 {
-                        writeln!(buffer, "      └─ ... and {more} more")?;
-                    }
-                    if truncated {
-                        writeln!(
-                            buffer,
-                            "      └─ ... (forward legs truncated by work limit)"
-                        )?;
-                    }
-                }
-            }
-
-            if calls_limit > 0 && callees.len() > calls_limit {
-                writeln!(
-                    buffer,
-                    "... and {} more callees (limited by calls_limit={})",
-                    callees.len() - calls_limit,
-                    calls_limit
-                )?;
-            }
+            semcode::callchain::write_forward_callchain_with_limits(
+                db,
+                &func,
+                &root_arms,
+                &root_facts,
+                git_sha,
+                semcode::callchain::ForwardChainOptions {
+                    down_levels,
+                    calls_limit,
+                    pin,
+                    colored: false,
+                },
+                &mut buffer,
+            )
+            .await?;
         }
 
         // Where the chain leaves by a member rather than by name, the same as
         // the callchain command prints. A chain that stops at a dispatch and
         // says nothing reads as a chain that ended.
         let mut reachable: Vec<String> = vec![function_name.to_string()];
-        reachable.extend(callees.iter().cloned());
+        reachable.extend(callees.iter().map(|edge| edge.callee().to_string()));
         let outgoing_dispatches = db.resolve_dispatches_in(&reachable, git_sha).await;
         let has_outgoing_dispatches = outgoing_dispatches
             .as_ref()
@@ -2746,6 +2583,20 @@ struct Args {
     /// Maximum number of tool calls that can run concurrently
     #[arg(long, default_value_t = 2, value_parser = parse_request_limit)]
     max_concurrent_requests: usize,
+
+    /// Additional repo-relative `#include` search root(s) for callgraph
+    /// disambiguation (repeatable, e.g. `--include-path include --include-path include/uapi`)
+    #[arg(long = "include-path", value_name = "DIR")]
+    include_paths: Vec<String>,
+
+    /// Explicit `#include` search profile (`default` = quoted relative only;
+    /// `linux` = Linux Kbuild `arch/<arch>/include`, `include`, `include/uapi`)
+    #[arg(
+        long = "include-profile",
+        value_name = "PROFILE",
+        default_value = "default"
+    )]
+    include_profile: semcode::IncludeProfile,
 }
 
 // Tool workers wait on I/O that also uses Tokio's blocking pool. Leave
@@ -6859,6 +6710,12 @@ async fn run() -> Result<()> {
     // Create MCP server
     let server =
         Arc::new(McpServer::new(&database_path, &args.git_repo, args.model_path, args.lazy).await?);
+    server
+        .db
+        .set_include_search_paths(semcode::IncludeSearchConfig {
+            extra_roots: args.include_paths.clone(),
+            profile: args.include_profile,
+        });
 
     // Spawn background task to index current commit if needed
     eprintln!("[Background] Spawning background indexing task");

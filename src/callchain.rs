@@ -13,6 +13,10 @@ pub struct CallNode {
     pub name: String,
     pub file: String,
     pub line: u32,
+    pub return_type: String,
+    pub is_macro: bool,
+    /// When true, `children` holds one node per `#if`/`#else` arm instead of callees.
+    pub is_arm_group: bool,
     /// The preprocessor arm this definition sits under, if any.
     pub guard: Option<String>,
     /// A Kconfig term asserted higher up this path that this definition's
@@ -21,6 +25,14 @@ pub struct CallNode {
     /// The macro this node is reached through, where the hop into it passes
     /// through a macro body: `via pr_info`. `None` on ordinary hops.
     pub via: Option<String>,
+    pub ambiguous_candidates: Vec<crate::types::DefinitionSite>,
+    pub not_visible_candidates: Vec<crate::types::DefinitionSite>,
+    pub not_visible_from: Option<String>,
+    pub caveats: Vec<crate::database::callee_resolution::ResolutionCaveat>,
+    /// Set only when a multi-arm root resolved this edge differently across arms.
+    pub caller_arm_guard: Option<String>,
+    pub budget_truncated: bool,
+    pub truncated_children: usize,
     pub children: Vec<CallNode>,
 }
 
@@ -30,12 +42,30 @@ impl CallNode {
             name: name.to_string(),
             file: String::new(),
             line: 0,
+            return_type: String::new(),
+            is_macro: false,
+            is_arm_group: false,
             guard: None,
             contradicts: None,
             via: None,
+            ambiguous_candidates: Vec::new(),
+            not_visible_candidates: Vec::new(),
+            not_visible_from: None,
+            caveats: Vec::new(),
+            caller_arm_guard: None,
+            budget_truncated: false,
+            truncated_children: 0,
             children: Vec::new(),
         }
     }
+
+    fn is_stopped(&self) -> bool {
+        !self.ambiguous_candidates.is_empty() || !self.not_visible_candidates.is_empty()
+    }
+}
+
+fn tree_hit_budget(node: &CallNode) -> bool {
+    node.budget_truncated || node.children.iter().any(tree_hit_budget)
 }
 
 /// Helper structure to hold call relationships for functions and macros
@@ -117,34 +147,1091 @@ pub async fn find_all_paths(db: &DatabaseManager, target_name: &str, git_sha: &s
     find_all_paths_to_writer(db, target_name, &mut stdout(), git_sha).await
 }
 
-async fn build_forward_callchain_with_git(
-    db: &DatabaseManager,
-    func_name: &str,
-    max_depth: usize,
-    git_sha: Option<&str>,
-) -> Result<CallNode> {
-    // Efficiently collect only the functions we need for this call chain
-    let chain_functions = db
-        .collect_callchain_functions(func_name, max_depth, true, false, git_sha)
-        .await?;
-    let function_names: Vec<String> = chain_functions.iter().cloned().collect();
-    let function_map = db.get_functions_by_names(&function_names).await?;
-    let call_relationships =
-        CallRelationships::new_with_git(db, &function_names, git_sha, true).await?;
+pub const DEFAULT_FORWARD_CALLS_LIMIT: usize = 15;
 
-    let walk = Walk {
-        function_map: &function_map,
-        call_relationships: &call_relationships,
-        forward: true,
-    };
-    Ok(build_callchain_recursive_sync(
-        &walk,
-        func_name,
+/// Hard node cap per forward walk to bound exponential DAG blowup.
+pub const MAX_FORWARD_TREE_NODES: usize = 2000;
+
+pub const FORWARD_BUDGET_TRUNCATED_NOTE: &str =
+    "[forward callchain node budget reached; traversal truncated]";
+
+pub fn callees_from_arms(
+    arms: &[crate::database::callee_resolution::CalleeArm],
+) -> Vec<crate::types::CallEdge> {
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut edges = Vec::new();
+    for arm in arms {
+        for edge in &arm.callees {
+            let key = (
+                edge.callee().to_string(),
+                edge.owner().map(ToString::to_string),
+            );
+            if seen.insert(key) {
+                edges.push(edge.clone());
+            }
+        }
+    }
+    edges
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolutionIdentity {
+    Unresolved,
+    Ambiguous(Vec<crate::types::DefinitionSite>),
+    NotVisible(Vec<crate::types::DefinitionSite>),
+    Resolved {
+        primary: crate::database::callee_resolution::DefinitionId,
+        arm_ids: Vec<crate::database::callee_resolution::DefinitionId>,
+        caveats: Vec<crate::database::callee_resolution::ResolutionCaveat>,
+    },
+}
+
+fn resolution_identity(
+    res: &crate::database::callee_resolution::CalleeResolution,
+) -> ResolutionIdentity {
+    use crate::database::callee_resolution::{CalleeResolution, DefinitionId};
+    match res {
+        CalleeResolution::Unresolved => ResolutionIdentity::Unresolved,
+        CalleeResolution::Ambiguous { candidates } => {
+            ResolutionIdentity::Ambiguous(candidates.clone())
+        }
+        CalleeResolution::NotVisible { candidates } => {
+            ResolutionIdentity::NotVisible(candidates.clone())
+        }
+        CalleeResolution::Resolved {
+            primary,
+            arms,
+            caveats,
+            ..
+        } => ResolutionIdentity::Resolved {
+            primary: DefinitionId::from_function(primary),
+            arm_ids: arms
+                .iter()
+                .map(|a| DefinitionId::from_function(&a.function))
+                .collect(),
+            caveats: caveats.clone(),
+        },
+    }
+}
+
+fn edge_matches(a: &crate::types::CallEdge, b: &crate::types::CallEdge) -> bool {
+    a.callee() == b.callee() && a.owner() == b.owner()
+}
+
+fn caller_arm_label(func: &FunctionInfo) -> String {
+    func.guard
+        .clone()
+        .unwrap_or_else(|| format!("line {}", func.line_start))
+}
+
+struct ArmEdgeResolution {
+    caller_ctx: crate::database::callee_resolution::CallerContext,
+    arm_guard: Option<String>,
+    resolution: crate::database::callee_resolution::CalleeResolution,
+}
+
+/// Resolve `edge` under each matching root arm's context, deduplicating
+/// identical outcomes and labeling arms only when they disagree.
+async fn resolve_edge_across_root_arms(
+    db: &DatabaseManager,
+    edge: &crate::types::CallEdge,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    pin: crate::domain::Context,
+    git_sha: &str,
+    cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+) -> Result<Vec<ArmEdgeResolution>> {
+    use crate::database::callee_resolution::CallerContext;
+
+    let matching_arms: Vec<&crate::database::callee_resolution::CalleeArm> = root_arms
+        .iter()
+        .filter(|arm| arm.callees.iter().any(|e| edge_matches(e, edge)))
+        .collect();
+
+    if matching_arms.is_empty() {
+        let ctx = CallerContext::from_root(root, pin);
+        let res = db
+            .resolve_direct_callee_cached(edge, &ctx, git_sha, cache)
+            .await?;
+        return Ok(vec![ArmEdgeResolution {
+            caller_ctx: ctx,
+            arm_guard: None,
+            resolution: res,
+        }]);
+    }
+
+    let mut distinct: Vec<(ResolutionIdentity, ArmEdgeResolution)> = Vec::new();
+    for arm in &matching_arms {
+        let ctx = CallerContext::from_root(&arm.function, pin);
+        let res = db
+            .resolve_direct_callee_cached(edge, &ctx, git_sha, cache)
+            .await?;
+        let id = resolution_identity(&res);
+        if !distinct.iter().any(|(existing, _)| existing == &id) {
+            distinct.push((
+                id,
+                ArmEdgeResolution {
+                    caller_ctx: ctx,
+                    arm_guard: Some(caller_arm_label(&arm.function)),
+                    resolution: res,
+                },
+            ));
+        }
+    }
+
+    let disagreed = distinct.len() > 1;
+    Ok(distinct
+        .into_iter()
+        .map(|(_, mut entry)| {
+            if !disagreed {
+                entry.arm_guard = None;
+            }
+            entry
+        })
+        .collect())
+}
+
+pub async fn build_forward_callchain_for_root(
+    db: &DatabaseManager,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    max_depth: usize,
+    git_sha: &str,
+    pin: crate::domain::Context,
+) -> Result<CallNode> {
+    build_forward_callchain_for_root_with_limit(
+        db,
+        root,
+        root_arms,
         max_depth,
-        &mut HashSet::new(),
-        crate::domain::Context::Any,
+        DEFAULT_FORWARD_CALLS_LIMIT,
+        git_sha,
+        pin,
+    )
+    .await
+}
+
+/// `calls_limit == 0` means unlimited.
+pub async fn build_forward_callchain_for_root_with_limit(
+    db: &DatabaseManager,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    max_depth: usize,
+    calls_limit: usize,
+    git_sha: &str,
+    pin: crate::domain::Context,
+) -> Result<CallNode> {
+    build_forward_tree_internal(
+        db,
+        root,
+        root_arms,
         &[],
-    ))
+        ForwardBuildConfig {
+            max_depth,
+            top_limit: calls_limit,
+            sublevel_limit: calls_limit,
+            split_root_arms: true,
+            pin,
+        },
+        git_sha,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct ForwardBuildConfig {
+    max_depth: usize,
+    top_limit: usize,
+    sublevel_limit: usize,
+    split_root_arms: bool,
+    pin: crate::domain::Context,
+}
+
+async fn build_forward_tree_internal(
+    db: &DatabaseManager,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    root_facts: &[String],
+    cfg: ForwardBuildConfig,
+    git_sha: &str,
+) -> Result<CallNode> {
+    use crate::database::callee_resolution::{CallerContext, DefinitionId, ForwardResolutionCache};
+
+    let mut node = CallNode::named(&root.name);
+    node.file = root.file_path.clone();
+    node.line = root.line_start;
+    node.return_type = root.return_type.clone();
+    node.is_macro = crate::database::macro_via::is_macro_row(root);
+
+    if cfg.max_depth == 0 {
+        return Ok(node);
+    }
+
+    let root_ctx = CallerContext::from_root(root, cfg.pin);
+    // Key cycles by `(DefinitionId, tu_file)` so re-entering a shared header
+    // from a different TU is still explored.
+    let mut visited: HashSet<(DefinitionId, Option<String>)> = root_arms
+        .iter()
+        .map(|arm| {
+            (
+                DefinitionId::from_function(&arm.function),
+                CallerContext::from_root(&arm.function, cfg.pin).tu_file,
+            )
+        })
+        .collect();
+    let mut cache = ForwardResolutionCache::new();
+    let mut budget = MAX_FORWARD_TREE_NODES;
+
+    if cfg.split_root_arms && root_arms.len() > 1 {
+        node.is_arm_group = true;
+        for arm in root_arms {
+            if budget == 0 {
+                node.budget_truncated = true;
+                break;
+            }
+            budget -= 1;
+            let mut arm_node = CallNode::named(&arm.function.name);
+            arm_node.file = arm.function.file_path.clone();
+            arm_node.line = arm.function.line_start;
+            arm_node.return_type = arm.function.return_type.clone();
+            arm_node.is_macro = crate::database::macro_via::is_macro_row(&arm.function);
+            arm_node.guard = arm.function.guard.clone();
+            if let Some(arm_facts) =
+                facts_below(root_facts, arm.function.guard.as_deref(), &mut arm_node)
+            {
+                let arm_ctx = CallerContext::from_root(&arm.function, cfg.pin);
+                expand_edge_list(
+                    db,
+                    &arm.callees,
+                    &arm_ctx,
+                    cfg.max_depth - 1,
+                    cfg.top_limit,
+                    cfg.sublevel_limit,
+                    &mut visited,
+                    &arm_facts,
+                    git_sha,
+                    &mut cache,
+                    &mut budget,
+                    &mut arm_node,
+                )
+                .await?;
+            }
+            node.children.push(arm_node);
+        }
+    } else if !cfg.split_root_arms {
+        let edges = callees_from_arms(root_arms);
+        if root_arms.len() > 1 {
+            let cap = if cfg.top_limit == 0 {
+                edges.len()
+            } else {
+                cfg.top_limit.min(edges.len())
+            };
+            node.truncated_children = edges.len().saturating_sub(cap);
+            for edge in &edges[..cap] {
+                if budget == 0 {
+                    node.budget_truncated = true;
+                    break;
+                }
+                let resolved_arms = resolve_edge_across_root_arms(
+                    db, edge, root, root_arms, cfg.pin, git_sha, &mut cache,
+                )
+                .await?;
+                for arm_entry in resolved_arms {
+                    if budget == 0 {
+                        node.budget_truncated = true;
+                        break;
+                    }
+                    budget -= 1;
+                    let mut child = expand_resolved_callee(
+                        db,
+                        edge,
+                        &arm_entry.caller_ctx,
+                        arm_entry.resolution,
+                        cfg.max_depth - 1,
+                        cfg.sublevel_limit,
+                        &mut visited,
+                        root_facts,
+                        git_sha,
+                        &mut cache,
+                        &mut budget,
+                    )
+                    .await?;
+                    child.caller_arm_guard = arm_entry.arm_guard;
+                    node.children.push(child);
+                }
+            }
+        } else {
+            let arm_ctx = root_arms
+                .first()
+                .map(|arm| CallerContext::from_root(&arm.function, cfg.pin))
+                .unwrap_or(root_ctx);
+            expand_edge_list(
+                db,
+                &edges,
+                &arm_ctx,
+                cfg.max_depth - 1,
+                cfg.top_limit,
+                cfg.sublevel_limit,
+                &mut visited,
+                root_facts,
+                git_sha,
+                &mut cache,
+                &mut budget,
+                &mut node,
+            )
+            .await?;
+        }
+    } else if let Some(arm) = root_arms.first() {
+        node.guard = arm.function.guard.clone();
+        if let Some(child_facts) = facts_below(root_facts, arm.function.guard.as_deref(), &mut node)
+        {
+            let arm_ctx = CallerContext::from_root(&arm.function, cfg.pin);
+            expand_edge_list(
+                db,
+                &arm.callees,
+                &arm_ctx,
+                cfg.max_depth - 1,
+                cfg.top_limit,
+                cfg.sublevel_limit,
+                &mut visited,
+                &child_facts,
+                git_sha,
+                &mut cache,
+                &mut budget,
+                &mut node,
+            )
+            .await?;
+        }
+    }
+
+    Ok(node)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn expand_edge_list(
+    db: &DatabaseManager,
+    edges: &[crate::types::CallEdge],
+    caller: &crate::database::callee_resolution::CallerContext,
+    remaining_depth: usize,
+    limit: usize,
+    sublevel_limit: usize,
+    visited: &mut HashSet<(
+        crate::database::callee_resolution::DefinitionId,
+        Option<String>,
+    )>,
+    facts: &[String],
+    git_sha: &str,
+    cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    budget: &mut usize,
+    parent: &mut CallNode,
+) -> Result<()> {
+    let cap = if limit == 0 {
+        edges.len()
+    } else {
+        limit.min(edges.len())
+    };
+    parent.truncated_children = edges.len().saturating_sub(cap);
+    for edge in &edges[..cap] {
+        if *budget == 0 {
+            parent.budget_truncated = true;
+            break;
+        }
+        *budget -= 1;
+        let child = build_forward_callee_recursive(
+            db,
+            edge,
+            caller,
+            remaining_depth,
+            sublevel_limit,
+            visited,
+            facts,
+            git_sha,
+            cache,
+            budget,
+        )
+        .await?;
+        parent.children.push(child);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_forward_callee_recursive<'a>(
+    db: &'a DatabaseManager,
+    edge: &'a crate::types::CallEdge,
+    caller: &'a crate::database::callee_resolution::CallerContext,
+    remaining_depth: usize,
+    sublevel_limit: usize,
+    visited: &'a mut HashSet<(
+        crate::database::callee_resolution::DefinitionId,
+        Option<String>,
+    )>,
+    facts: &'a [String],
+    git_sha: &'a str,
+    cache: &'a mut crate::database::callee_resolution::ForwardResolutionCache,
+    budget: &'a mut usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallNode>> + 'a>> {
+    Box::pin(async move {
+        let resolution = db
+            .resolve_direct_callee_cached(edge, caller, git_sha, cache)
+            .await?;
+        expand_resolved_callee(
+            db,
+            edge,
+            caller,
+            resolution,
+            remaining_depth,
+            sublevel_limit,
+            visited,
+            facts,
+            git_sha,
+            cache,
+            budget,
+        )
+        .await
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_resolved_callee<'a>(
+    db: &'a DatabaseManager,
+    edge: &'a crate::types::CallEdge,
+    caller: &'a crate::database::callee_resolution::CallerContext,
+    resolution: crate::database::callee_resolution::CalleeResolution,
+    remaining_depth: usize,
+    sublevel_limit: usize,
+    visited: &'a mut HashSet<(
+        crate::database::callee_resolution::DefinitionId,
+        Option<String>,
+    )>,
+    facts: &'a [String],
+    git_sha: &'a str,
+    cache: &'a mut crate::database::callee_resolution::ForwardResolutionCache,
+    budget: &'a mut usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<CallNode>> + 'a>> {
+    Box::pin(async move {
+        use crate::database::callee_resolution::{CalleeResolution, DefinitionId};
+
+        let mut node = CallNode::named(edge.callee());
+        match resolution {
+            CalleeResolution::Unresolved => Ok(node),
+            CalleeResolution::Ambiguous { candidates } => {
+                node.ambiguous_candidates = candidates;
+                Ok(node)
+            }
+            CalleeResolution::NotVisible { candidates } => {
+                node.not_visible_candidates = candidates;
+                node.not_visible_from = Some(caller.caller_file.clone());
+                Ok(node)
+            }
+            CalleeResolution::Resolved {
+                primary,
+                arms,
+                caveats,
+                included_in_caller_tu,
+            } => {
+                node.file = primary.file_path.clone();
+                node.line = primary.line_start;
+                node.return_type = primary.return_type.clone();
+                node.is_macro = crate::database::macro_via::is_macro_row(&primary);
+                node.caveats = caveats.clone();
+
+                if arms.len() > 1 {
+                    node.is_arm_group = true;
+                    for arm in &arms {
+                        if *budget == 0 {
+                            node.budget_truncated = true;
+                            break;
+                        }
+                        *budget -= 1;
+                        let mut arm_node = CallNode::named(edge.callee());
+                        arm_node.file = arm.function.file_path.clone();
+                        arm_node.line = arm.function.line_start;
+                        arm_node.return_type = arm.function.return_type.clone();
+                        arm_node.is_macro = crate::database::macro_via::is_macro_row(&arm.function);
+                        arm_node.guard = arm.function.guard.clone();
+                        arm_node.caveats = caveats.clone();
+                        if let Some(arm_facts) =
+                            facts_below(facts, arm.function.guard.as_deref(), &mut arm_node)
+                        {
+                            if remaining_depth > 0 {
+                                let next_ctx =
+                                    caller.step_into(&arm.function, included_in_caller_tu);
+                                let visit_key = (
+                                    DefinitionId::from_function(&arm.function),
+                                    next_ctx.tu_file.clone(),
+                                );
+                                if !visited.contains(&visit_key) {
+                                    visited.insert(visit_key.clone());
+                                    expand_edge_list(
+                                        db,
+                                        &arm.callees,
+                                        &next_ctx,
+                                        remaining_depth - 1,
+                                        sublevel_limit,
+                                        sublevel_limit,
+                                        visited,
+                                        &arm_facts,
+                                        git_sha,
+                                        cache,
+                                        budget,
+                                        &mut arm_node,
+                                    )
+                                    .await?;
+                                    visited.remove(&visit_key);
+                                }
+                            }
+                        }
+                        node.children.push(arm_node);
+                    }
+                } else if let Some(arm) = arms.first() {
+                    node.guard = arm.function.guard.clone();
+                    if let Some(child_facts) =
+                        facts_below(facts, arm.function.guard.as_deref(), &mut node)
+                    {
+                        if remaining_depth > 0 {
+                            let next_ctx = caller.step_into(&arm.function, included_in_caller_tu);
+                            let visit_key = (
+                                DefinitionId::from_function(&arm.function),
+                                next_ctx.tu_file.clone(),
+                            );
+                            if !visited.contains(&visit_key) {
+                                visited.insert(visit_key.clone());
+                                expand_edge_list(
+                                    db,
+                                    &arm.callees,
+                                    &next_ctx,
+                                    remaining_depth - 1,
+                                    sublevel_limit,
+                                    sublevel_limit,
+                                    visited,
+                                    &child_facts,
+                                    git_sha,
+                                    cache,
+                                    budget,
+                                    &mut node,
+                                )
+                                .await?;
+                                visited.remove(&visit_key);
+                            }
+                        }
+                    }
+                }
+                Ok(node)
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ForwardChainOptions {
+    pub down_levels: usize,
+    pub calls_limit: usize,
+    pub pin: crate::domain::Context,
+    pub colored: bool,
+}
+
+fn resolved_node_note(node: &CallNode) -> String {
+    let mut note = crate::types::under(node.guard.as_deref());
+    if let Some(arm_guard) = &node.caller_arm_guard {
+        note.push_str(&format!(" [from caller arm: {arm_guard}]"));
+    }
+    note.push_str(&crate::database::callee_resolution::format_resolution_caveats(&node.caveats));
+    if let Some(fact) = &node.contradicts {
+        note.push_str(&format!(" [cannot run here: {fact} holds above]"));
+    }
+    note
+}
+
+fn stopped_node_note(node: &CallNode) -> Option<String> {
+    use crate::database::callee_resolution::format_candidate_sites;
+
+    let arm_suffix = node
+        .caller_arm_guard
+        .as_deref()
+        .map(|g| format!(" [from caller arm: {g}]"))
+        .unwrap_or_default();
+
+    if !node.ambiguous_candidates.is_empty() {
+        let sites = format_candidate_sites(&node.ambiguous_candidates, 4);
+        Some(format!(
+            "[ambiguous: {sites}] (traversal stopped){arm_suffix}"
+        ))
+    } else if !node.not_visible_candidates.is_empty() {
+        let sites = format_candidate_sites(&node.not_visible_candidates, 4);
+        let from = node.not_visible_from.as_deref().unwrap_or("caller");
+        Some(format!(
+            "[not visible from {from}; defined at {sites}] (traversal stopped){arm_suffix}"
+        ))
+    } else {
+        None
+    }
+}
+
+pub async fn write_forward_callchain_with_limits(
+    db: &DatabaseManager,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    root_facts: &[String],
+    git_sha: &str,
+    options: ForwardChainOptions,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let sublevel_limit = if options.calls_limit == 0 {
+        3
+    } else {
+        options.calls_limit.min(3)
+    };
+    let tree = build_forward_tree_internal(
+        db,
+        root,
+        root_arms,
+        root_facts,
+        ForwardBuildConfig {
+            max_depth: options.down_levels,
+            top_limit: options.calls_limit,
+            sublevel_limit,
+            split_root_arms: false,
+            pin: options.pin,
+        },
+        git_sha,
+    )
+    .await?;
+
+    if tree.children.is_empty() || options.down_levels == 0 {
+        return Ok(());
+    }
+
+    render_numbered_forward_tree(db, &tree, git_sha, options, writer).await
+}
+
+async fn render_numbered_forward_tree(
+    db: &DatabaseManager,
+    root: &CallNode,
+    git_sha: &str,
+    options: ForwardChainOptions,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if options.colored {
+        writeln!(
+            writer,
+            "\n{} ({} levels)",
+            "=== Forward Chain (Callees) ===".bold().blue(),
+            options.down_levels
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "\n=== Forward Chain (Callees, {} levels) ===",
+            options.down_levels
+        )?;
+    }
+
+    for (i, child) in root.children.iter().enumerate() {
+        if options.colored {
+            writeln!(
+                writer,
+                "{}. {}",
+                (i + 1).to_string().yellow(),
+                child.name.cyan()
+            )?;
+        } else {
+            writeln!(writer, "{}. {}", i + 1, child.name)?;
+        }
+
+        if let Some(note) = stopped_node_note(child) {
+            if options.colored {
+                writeln!(writer, "   └─ {}", note.yellow())?;
+            } else {
+                writeln!(writer, "   └─ {note}")?;
+            }
+        } else if child.file.is_empty() {
+            // Unresolved external/builtin symbol.
+        } else if child.is_arm_group {
+            for arm in &child.children {
+                let place = format!("{}:{}", arm.file, arm.line);
+                let note = resolved_node_note(arm);
+                if options.colored {
+                    writeln!(writer, "   └─ ({}){}", place.bright_black(), note.yellow())?;
+                } else {
+                    writeln!(writer, "   └─ ({place}){note}")?;
+                }
+                render_numbered_sublevel(
+                    db,
+                    git_sha,
+                    &arm.children,
+                    arm.truncated_children,
+                    2,
+                    options.colored,
+                    writer,
+                )
+                .await?;
+            }
+        } else {
+            let kind_or_ret = if child.return_type.is_empty() && child.is_macro {
+                "macro"
+            } else {
+                child.return_type.as_str()
+            };
+            let note = resolved_node_note(child);
+            if options.colored {
+                writeln!(
+                    writer,
+                    "   └─ {} ({}:{}){}",
+                    kind_or_ret.bright_black(),
+                    child.file.bright_black(),
+                    child.line.to_string().bright_black(),
+                    note.yellow()
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "   └─ {} ({}:{}){}",
+                    kind_or_ret, child.file, child.line, note
+                )?;
+            }
+            render_numbered_sublevel(
+                db,
+                git_sha,
+                &child.children,
+                child.truncated_children,
+                2,
+                options.colored,
+                writer,
+            )
+            .await?;
+            if child.is_macro {
+                write_handover_legs_for_file(
+                    db,
+                    git_sha,
+                    &child.name,
+                    &child.file,
+                    "      ",
+                    options.colored,
+                    writer,
+                )
+                .await?;
+            }
+        }
+    }
+
+    if root.truncated_children > 0 {
+        writeln!(
+            writer,
+            "... and {} more callees (limited by calls_limit={})",
+            root.truncated_children, options.calls_limit
+        )?;
+    }
+
+    if tree_hit_budget(root) {
+        if options.colored {
+            writeln!(writer, "{}", FORWARD_BUDGET_TRUNCATED_NOTE.yellow())?;
+        } else {
+            writeln!(writer, "{FORWARD_BUDGET_TRUNCATED_NOTE}")?;
+        }
+    }
+
+    Ok(())
+}
+
+fn render_numbered_sublevel<'a>(
+    db: &'a DatabaseManager,
+    git_sha: &'a str,
+    children: &'a [CallNode],
+    truncated_children: usize,
+    indent_level: usize,
+    colored: bool,
+    writer: &'a mut dyn Write,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+    Box::pin(async move {
+        let pad = "  ".repeat(indent_level + 1);
+        let child_pad = "  ".repeat(indent_level + 2);
+
+        for child in children {
+            if let Some(note) = stopped_node_note(child) {
+                if colored {
+                    writeln!(
+                        writer,
+                        "{pad}└─ {} {}",
+                        child.name.bright_black(),
+                        note.yellow()
+                    )?;
+                } else {
+                    writeln!(writer, "{pad}└─ {} {note}", child.name)?;
+                }
+            } else if child.file.is_empty() {
+                if colored {
+                    writeln!(writer, "{pad}└─ {}", child.name.bright_black())?;
+                } else {
+                    writeln!(writer, "{pad}└─ {}", child.name)?;
+                }
+            } else if child.is_arm_group {
+                if colored {
+                    writeln!(writer, "{pad}└─ {}", child.name.bright_black())?;
+                } else {
+                    writeln!(writer, "{pad}└─ {}", child.name)?;
+                }
+                for arm in &child.children {
+                    let place = format!("{}:{}", arm.file, arm.line);
+                    let note = resolved_node_note(arm);
+                    if colored {
+                        writeln!(
+                            writer,
+                            "{child_pad}└─ ({}){}",
+                            place.bright_black(),
+                            note.yellow()
+                        )?;
+                    } else {
+                        writeln!(writer, "{child_pad}└─ ({place}){note}")?;
+                    }
+                    // Multi-arm entries print name then arm, so arm children nest two levels deeper.
+                    render_numbered_sublevel(
+                        db,
+                        git_sha,
+                        &arm.children,
+                        arm.truncated_children,
+                        indent_level + 2,
+                        colored,
+                        writer,
+                    )
+                    .await?;
+                }
+            } else {
+                let note = resolved_node_note(child);
+                if colored {
+                    writeln!(
+                        writer,
+                        "{pad}└─ {} ({}:{}){}",
+                        child.name.bright_black(),
+                        child.file.bright_black(),
+                        child.line,
+                        note.yellow()
+                    )?;
+                } else {
+                    writeln!(
+                        writer,
+                        "{pad}└─ {} ({}:{}){note}",
+                        child.name, child.file, child.line
+                    )?;
+                }
+                // Single-definition entries sit on one line, so children nest one level deeper.
+                render_numbered_sublevel(
+                    db,
+                    git_sha,
+                    &child.children,
+                    child.truncated_children,
+                    indent_level + 1,
+                    colored,
+                    writer,
+                )
+                .await?;
+                if child.is_macro {
+                    write_handover_legs_for_file(
+                        db,
+                        git_sha,
+                        &child.name,
+                        &child.file,
+                        &child_pad,
+                        colored,
+                        writer,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if truncated_children > 0 {
+            writeln!(writer, "{pad}└─ ... and {truncated_children} more")?;
+        }
+
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_callee_details_for_arms(
+    db: &DatabaseManager,
+    edge: &crate::types::CallEdge,
+    root: &FunctionInfo,
+    root_arms: &[crate::database::callee_resolution::CalleeArm],
+    pin: crate::domain::Context,
+    git_sha: &str,
+    cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    colored: bool,
+    show_file_sha: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let entries =
+        resolve_edge_across_root_arms(db, edge, root, root_arms, pin, git_sha, cache).await?;
+    for entry in entries {
+        write_resolution_detail_line(
+            &entry.resolution,
+            &entry.caller_ctx.caller_file,
+            entry.arm_guard.as_deref(),
+            colored,
+            show_file_sha,
+            writer,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_direct_callee_details(
+    db: &DatabaseManager,
+    edge: &crate::types::CallEdge,
+    caller_ctx: &crate::database::callee_resolution::CallerContext,
+    git_sha: &str,
+    cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    colored: bool,
+    show_file_sha: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let resolution = db
+        .resolve_direct_callee_cached(edge, caller_ctx, git_sha, cache)
+        .await?;
+    write_resolution_detail_line(
+        &resolution,
+        &caller_ctx.caller_file,
+        None,
+        colored,
+        show_file_sha,
+        writer,
+    )
+}
+
+fn write_resolution_detail_line(
+    resolution: &crate::database::callee_resolution::CalleeResolution,
+    caller_file: &str,
+    arm_guard: Option<&str>,
+    colored: bool,
+    show_file_sha: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    use crate::database::callee_resolution::{
+        format_candidate_sites, format_resolution_caveats, CalleeResolution,
+    };
+
+    let arm_suffix = arm_guard
+        .map(|g| format!(" [from caller arm: {g}]"))
+        .unwrap_or_default();
+
+    match resolution {
+        CalleeResolution::Resolved {
+            primary, caveats, ..
+        } => {
+            let label = if crate::database::macro_via::is_macro_row(primary) {
+                "macro"
+            } else {
+                primary.return_type.as_str()
+            };
+            let caveat_note = format!("{}{}", format_resolution_caveats(caveats), arm_suffix);
+            if colored {
+                if show_file_sha {
+                    writeln!(
+                        writer,
+                        "     {} ({}:{}) [file SHA: {}]{}",
+                        label.bright_black(),
+                        primary.file_path.bright_black(),
+                        primary.line_start,
+                        primary.git_file_hash.bright_black(),
+                        caveat_note.yellow(),
+                    )?;
+                } else {
+                    writeln!(
+                        writer,
+                        "     {} ({}:{}){}",
+                        label.bright_black(),
+                        primary.file_path.bright_black(),
+                        primary.line_start,
+                        caveat_note.yellow(),
+                    )?;
+                }
+            } else if show_file_sha {
+                writeln!(
+                    writer,
+                    "     {} ({}:{}) [file SHA: {}]{caveat_note}",
+                    label, primary.file_path, primary.line_start, primary.git_file_hash,
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "     {} ({}:{}){caveat_note}",
+                    label, primary.file_path, primary.line_start,
+                )?;
+            }
+        }
+        CalleeResolution::Ambiguous { candidates } => {
+            let note = format!(
+                "[ambiguous: {}]{arm_suffix}",
+                format_candidate_sites(candidates, 4)
+            );
+            if colored {
+                writeln!(writer, "     {}", note.yellow())?;
+            } else {
+                writeln!(writer, "     {note}")?;
+            }
+        }
+        CalleeResolution::NotVisible { candidates } => {
+            let note = format!(
+                "[not visible from {caller_file}; defined at {}]{arm_suffix}",
+                format_candidate_sites(candidates, 4)
+            );
+            if colored {
+                writeln!(writer, "     {}", note.yellow())?;
+            } else {
+                writeln!(writer, "     {note}")?;
+            }
+        }
+        CalleeResolution::Unresolved => {}
+    }
+    Ok(())
+}
+
+async fn write_handover_legs_for_file(
+    db: &DatabaseManager,
+    git_sha: &str,
+    callee_name: &str,
+    file_path: &str,
+    pad: &str,
+    colored: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if let Ok((legs, total, truncated)) =
+        forward_handover_display_for_file(db, git_sha, callee_name, Some(file_path)).await
+    {
+        for (actual, site_file, site_line, via, guard) in &legs {
+            let guard_text = if guard.is_empty() {
+                String::new()
+            } else {
+                format!(" [{guard}]")
+            };
+            if colored {
+                writeln!(
+                    writer,
+                    "{pad}└─ {} ({}:{}) {}{}",
+                    actual.bright_black(),
+                    site_file.bright_black(),
+                    site_line,
+                    via.yellow(),
+                    guard_text.yellow()
+                )?;
+            } else {
+                writeln!(
+                    writer,
+                    "{pad}└─ {actual} ({site_file}:{site_line}) {via}{guard_text}"
+                )?;
+            }
+        }
+        let more = total.saturating_sub(legs.len());
+        if more > 0 {
+            writeln!(writer, "{pad}└─ ... and {more} more")?;
+        }
+        if truncated {
+            writeln!(writer, "{pad}└─ ... (forward legs truncated by work limit)")?;
+        }
+    }
+    Ok(())
 }
 
 async fn build_reverse_callchain_with_git(
@@ -323,93 +1410,22 @@ fn facts_below(facts: &[String], guard: Option<&str>, node: &mut CallNode) -> Op
     Some(below)
 }
 
-/// The arms of a callee its file defines more than once, as a chain lists
-/// them under the callee: each arm's location and guard, and what it calls.
-///
-/// An arm whose guard negates a Kconfig term every arm of the chain's root
-/// asserts (see [`crate::guard::shared_facts`]) cannot run on this chain: it
-/// is listed with the term, and what it calls is not. The root's callees
-/// are the union over its arms, so a fact only one root arm asserts would
-/// hide a callee another root arm reaches. `colored` is false for a reader
-/// that is not a terminal.
-pub fn write_callee_arms(
-    writer: &mut dyn Write,
-    arms: &[crate::types::CalleeDefinition],
-    root_facts: &[String],
-    down_levels: usize,
-    colored: bool,
-) -> Result<()> {
-    let held: Vec<&str> = root_facts.iter().map(String::as_str).collect();
-    for arm in arms {
-        let place = format!("{}:{}", arm.file_path, arm.line_start);
-        let mut note = crate::types::under(arm.guard.as_deref());
-        let contradicted = arm
-            .guard
-            .as_deref()
-            .and_then(|guard| crate::guard::contradiction(&held, guard));
-        if let Some(fact) = contradicted {
-            note.push_str(&format!(" [cannot run here: {fact} holds above]"));
-        }
-        if colored {
-            writeln!(writer, "   └─ ({}){}", place.bright_black(), note.yellow())?;
-        } else {
-            writeln!(writer, "   └─ ({place}){note}")?;
-        }
-        if contradicted.is_some() || down_levels < 2 {
-            continue;
-        }
-        for next in arm.callees.iter().take(3) {
-            if colored {
-                writeln!(writer, "      └─ {}", next.bright_black())?;
-            } else {
-                writeln!(writer, "      └─ {next}")?;
-            }
-        }
-        if arm.callees.len() > 3 {
-            writeln!(writer, "      └─ ... and {} more", arm.callees.len() - 3)?;
-        }
-    }
-    Ok(())
-}
-
 /// What a node prints after its location: the arm it sits under, and why
 /// the walk stopped there if it did.
 fn node_annotation(node: &CallNode) -> String {
-    let mut text = crate::types::under(node.guard.as_deref());
-    if let Some(fact) = &node.contradicts {
-        text.push_str(&format!(" [cannot run here: {fact} holds above]"));
-    }
+    let mut text = resolved_node_note(node);
     if let Some(via) = &node.via {
         text.push_str(&format!(" [via {via}]"));
+    }
+    if let Some(stopped) = stopped_node_note(node) {
+        text.push(' ');
+        text.push_str(&stopped);
     }
     text
 }
 
 pub fn print_callchain_tree(node: &CallNode, indent: usize) {
-    let indent_str = "  ".repeat(indent);
-    let marker = if indent == 0 { "" } else { "└─ " };
-
-    if node.file.is_empty() {
-        println!("{}{}{}", indent_str, marker, node.name.yellow());
-    } else {
-        println!(
-            "{}{}{} ({}:{}){}",
-            indent_str,
-            marker,
-            node.name.yellow(),
-            node.file.bright_black(),
-            node.line,
-            node_annotation(node).yellow()
-        );
-    }
-
-    for child in &node.children {
-        print_callchain_tree(child, indent + 1);
-    }
-
-    if indent > 0 && node.children.is_empty() && node.file.is_empty() {
-        println!("{}  {}", indent_str, "(...)".bright_black());
-    }
+    let _ = print_callchain_tree_to_writer(node, indent, &mut stdout());
 }
 
 fn find_paths_bfs(
@@ -1420,10 +2436,15 @@ fn describe_locations(locations: &[crate::types::EdgeLocation]) -> String {
 ///
 /// The workdir overlay is not consulted here: it answers for one file, and this
 /// reports every file that defines the name.
-fn write_callees_per_definition(
+#[allow(clippy::too_many_arguments)]
+async fn write_callees_per_definition(
+    db: &DatabaseManager,
     name: &str,
     total: usize,
     answering: &[crate::types::CalleeDefinition],
+    verbose: bool,
+    git_sha: &str,
+    pin: crate::domain::Context,
     writer: &mut dyn Write,
 ) -> Result<()> {
     // Owners share nothing: which one a call reaches depends on the path
@@ -1456,6 +2477,12 @@ fn write_callees_per_definition(
             answering.len()
         )?;
     }
+    let all_rows = if verbose {
+        db.find_all_functions_git_aware(name, git_sha).await?
+    } else {
+        Vec::new()
+    };
+    let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
     for definition in answering {
         // The owner first where there is one; an unqualified row reads as
         // it always has.
@@ -1481,13 +2508,38 @@ fn write_callees_per_definition(
             writeln!(writer, "    calls nothing")?;
             continue;
         }
-        for (i, callee) in definition.callees.iter().enumerate() {
+        let matching_row = verbose.then(|| {
+            all_rows.iter().find(|r| {
+                r.file_path == definition.file_path
+                    && r.line_start == definition.line_start
+                    && r.guard == definition.guard
+                    && r.qualifier == definition.qualifier
+            })
+        });
+        let arm_edges: Vec<crate::types::CallEdge> = matching_row
+            .flatten()
+            .and_then(|r| r.calls.clone())
+            .unwrap_or_else(|| {
+                definition
+                    .callees
+                    .iter()
+                    .map(|c| crate::types::CallEdge::Plain(c.clone()))
+                    .collect()
+            });
+        let caller_ctx = matching_row
+            .flatten()
+            .map(|r| crate::database::callee_resolution::CallerContext::from_root(r, pin));
+        for (i, edge) in arm_edges.iter().enumerate() {
             writeln!(
                 writer,
                 "    {}. {}",
                 (i + 1).to_string().yellow(),
-                callee.cyan()
+                edge.callee().cyan()
             )?;
+            if let Some(ref ctx) = caller_ctx {
+                write_direct_callee_details(db, edge, ctx, git_sha, &mut cache, true, true, writer)
+                    .await?;
+            }
         }
     }
     Ok(())
@@ -1596,19 +2648,36 @@ pub async fn show_callees_to_writer(
     verbose: bool,
     git_sha: &str,
 ) -> Result<()> {
+    show_callees_to_writer_in(
+        db,
+        name,
+        writer,
+        verbose,
+        git_sha,
+        crate::domain::Context::Any,
+    )
+    .await
+}
+
+pub async fn show_callees_to_writer_in(
+    db: &DatabaseManager,
+    name: &str,
+    writer: &mut dyn Write,
+    verbose: bool,
+    git_sha: &str,
+    pin: crate::domain::Context,
+) -> Result<()> {
     let search_msg = format!("Finding all functions called by: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
-    // Search for function - macros are now stored as functions
-    // The silent resolver is what this wants: where the name has more than one
-    // definition the answer below is every definition and this returns before
-    // reaching anything that names a single file, so nothing here picks one on
-    // a reader's behalf. Moving that early return above this line would change
-    // that.
-    let func_opt = db.find_function_git_aware(name, git_sha).await?;
-
-    match func_opt {
-        Some(func) => {
+    // Use the reporting resolver to anchor on a definition (not a prototype) and honor `--arch`.
+    match db
+        .find_function_git_aware_reporting(name, git_sha, pin)
+        .await?
+    {
+        crate::types::Resolution::Chosen(chosen) => {
+            let ambiguity_note = chosen.ambiguity_note(crate::types::Surface::Repl);
+            let func = chosen.function;
             // An edge the index cannot record is still an edge. Printing the
             // callees it does have and stopping there says the rest is not
             // there; naming the mechanism and where to look says it is
@@ -1625,49 +2694,53 @@ pub async fn show_callees_to_writer(
             }
 
             // A macro's answer includes the functions its sites hand it;
-            // the CLI answers every definition, so a function sharing
-            // the spelling answers alongside.
-            let handover_shown =
-                write_macro_handover(db, git_sha, name, crate::domain::Context::Any, writer, true)
+            // a function sharing the spelling can also supply direct calls.
+            let handover_shown = write_macro_handover(db, git_sha, name, pin, writer, true).await?;
+
+            // When unpinned and multiple definitions exist, list all rather than picking one.
+            if matches!(pin, crate::domain::Context::Any) {
+                let definitions = db
+                    .get_function_callees_by_definition_git_aware(name, git_sha)
                     .await?;
-            // Every definition, not the one a heuristic prefers: a name with
-            // more than one definition has more than one answer, and picking
-            // silently reports a caller nobody asked about.
-            let definitions = db
-                .get_function_callees_by_definition_git_aware(name, git_sha)
-                .await?;
-            // A prototype answers nothing about what a name calls, and nearly
-            // every exported function has one. A definition that calls nothing
-            // is a different matter: it is a second answer, and reporting only
-            // the other one hides that the tree disagrees with itself.
-            let answering: Vec<crate::types::CalleeDefinition> = definitions
-                .iter()
-                .filter(|definition| definition.is_definition)
-                .cloned()
-                .collect();
-            if answering.len() > 1 {
-                write_callees_per_definition(name, definitions.len(), &answering, writer)?;
-                return Ok(());
+                let answering: Vec<crate::types::CalleeDefinition> = definitions
+                    .iter()
+                    .filter(|definition| definition.is_definition)
+                    .cloned()
+                    .collect();
+                if answering.len() > 1 {
+                    write_callees_per_definition(
+                        db,
+                        name,
+                        definitions.len(),
+                        &answering,
+                        verbose,
+                        git_sha,
+                        pin,
+                        writer,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if definitions.len() > answering.len() {
+                    writeln!(
+                        writer,
+                        "{} {} of the {} rows for '{}' declare it without defining it.",
+                        "Note:".yellow(),
+                        definitions.len() - answering.len(),
+                        definitions.len(),
+                        name
+                    )?;
+                }
+            } else if let Some(note) = ambiguity_note {
+                writeln!(writer, "{} {}", "Ambiguous:".bold().yellow(), note)?;
             }
-            if definitions.len() > answering.len() {
-                writeln!(
-                    writer,
-                    "{} {} of the {} rows for '{}' declare it without defining it.",
-                    "Note:".yellow(),
-                    definitions.len() - answering.len(),
-                    definitions.len(),
-                    name
-                )?;
-            }
-            let callees = answering
-                .into_iter()
-                .next()
-                .map(|definition| definition.callees)
-                .unwrap_or_default();
+
+            let root_arms = db.get_definition_arms(&func, git_sha).await?;
+            let call_edges = callees_from_arms(&root_arms);
+
             // A call through a typed receiver reaches a definition no
             // direct edge names. Fetch those rows before deciding the
-            // direct section is the whole answer: the info line below is
-            // only true when both come back empty.
+            // direct section is the whole answer.
             let dispatched = db
                 .resolve_dispatches_in(&[name.to_string()], git_sha)
                 .await?;
@@ -1675,14 +2748,14 @@ pub async fn show_callees_to_writer(
                 .get(name)
                 .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
                 .unwrap_or_default();
-            if callees.is_empty() && typed.is_empty() && !handover_shown {
+            if call_edges.is_empty() && typed.is_empty() && !handover_shown {
                 let info_msg = format!(
                     "{} Function '{}' doesn't call any other functions",
                     "Info:".yellow(),
                     name
                 );
                 writeln!(writer, "{info_msg}")?;
-            } else if !callees.is_empty() {
+            } else if !call_edges.is_empty() {
                 let header = format!("\n{}", "=== Direct Callees ===".bold().green());
                 writeln!(writer, "{header}")?;
 
@@ -1704,37 +2777,25 @@ pub async fn show_callees_to_writer(
                     writer,
                     "'{}' directly calls {} functions:",
                     name,
-                    callees.len()
+                    call_edges.len()
                 )?;
 
-                for (i, callee) in callees.iter().enumerate() {
-                    let line = format!("  {}. {}", (i + 1).to_string().yellow(), callee.cyan());
+                let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
+                for (i, edge) in call_edges.iter().enumerate() {
+                    let line = format!(
+                        "  {}. {}",
+                        (i + 1).to_string().yellow(),
+                        edge.callee().cyan()
+                    );
                     writeln!(writer, "{line}")?;
 
                     // Only perform extra lookups in verbose mode
                     if verbose {
-                        // Get more info about the callee
-                        if let Ok(Some(chosen)) = db
-                            .find_function_git_aware_reporting(
-                                callee,
-                                git_sha,
-                                crate::domain::Context::Any,
-                            )
-                            .await
-                            .map(|resolution| resolution.chosen())
-                        {
-                            let marker = definition_marker(&chosen);
-                            let callee_func = chosen.function;
-                            let info = format!(
-                                "     {} ({}:{}) [file SHA: {}]{}",
-                                callee_func.return_type.bright_black(),
-                                callee_func.file_path.bright_black(),
-                                callee_func.line_start,
-                                callee_func.git_file_hash.bright_black(),
-                                marker.yellow()
-                            );
-                            writeln!(writer, "{info}")?;
-                        }
+                        write_callee_details_for_arms(
+                            db, edge, &func, &root_arms, pin, git_sha, &mut cache, true, true,
+                            writer,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -1772,7 +2833,15 @@ pub async fn show_callees_to_writer(
                 }
             }
         }
-        None => {
+        crate::types::Resolution::NoneAdmitted { candidates } => {
+            writeln!(
+                writer,
+                "{} {}",
+                "Info:".yellow(),
+                elsewhere_note(&candidates, pin)
+            )?;
+        }
+        crate::types::Resolution::NotFound => {
             let error_msg = format!(
                 "{} No function '{}' found in database",
                 "Error:".red(),
@@ -2119,7 +3188,8 @@ pub async fn show_callchain_to_writer(
 
             // Always use git-aware queries for callers and callees
             let callers = db.get_function_callers_git_aware(name, git_sha).await?;
-            let callees = db.get_function_callees_git_aware(name, git_sha).await?;
+            let root_arms = db.get_definition_arms(&func, git_sha).await?;
+            let callees = callees_from_arms(&root_arms);
 
             // Show reverse callchain (callers)
             if !callers.is_empty() {
@@ -2141,8 +3211,15 @@ pub async fn show_callchain_to_writer(
                     format!("\n{}", "=== Forward Chain (Callees) ===".bold().blue());
                 writeln!(writer, "{callees_header}")?;
 
-                let mut forward_chain =
-                    build_forward_callchain_with_git(db, name, 3, Some(git_sha)).await?;
+                let mut forward_chain = build_forward_callchain_for_root(
+                    db,
+                    &func,
+                    &root_arms,
+                    3,
+                    git_sha,
+                    crate::domain::Context::Any,
+                )
+                .await?;
                 annotate_tree_with_via(db, git_sha, &mut forward_chain, true).await?;
                 print_callchain_tree_to_writer(&forward_chain, 0, writer)?;
             }
@@ -2296,9 +3373,21 @@ pub fn print_callchain_tree_to_writer(
 ) -> Result<()> {
     let indent_str = "  ".repeat(indent);
     let marker = if indent == 0 { "" } else { "└─ " };
+    let annotation = node_annotation(node);
 
     if node.file.is_empty() {
-        writeln!(writer, "{}{}{}", indent_str, marker, node.name.yellow())?;
+        if annotation.is_empty() {
+            writeln!(writer, "{}{}{}", indent_str, marker, node.name.yellow())?;
+        } else {
+            writeln!(
+                writer,
+                "{}{}{}{}",
+                indent_str,
+                marker,
+                node.name.yellow(),
+                annotation.yellow()
+            )?;
+        }
     } else {
         writeln!(
             writer,
@@ -2308,7 +3397,7 @@ pub fn print_callchain_tree_to_writer(
             node.name.yellow(),
             node.file.bright_black(),
             node.line,
-            node_annotation(node).yellow()
+            annotation.yellow()
         )?;
     }
 
@@ -2316,8 +3405,27 @@ pub fn print_callchain_tree_to_writer(
         print_callchain_tree_to_writer(child, indent + 1, writer)?;
     }
 
-    if indent > 0 && node.children.is_empty() && node.file.is_empty() {
+    if node.truncated_children > 0 {
+        let child_indent = "  ".repeat(indent + 1);
+        writeln!(
+            writer,
+            "{child_indent}└─ {}",
+            format!("... and {} more", node.truncated_children).bright_black()
+        )?;
+    }
+
+    if indent > 0
+        && node.children.is_empty()
+        && node.truncated_children == 0
+        && !node.budget_truncated
+        && node.file.is_empty()
+        && !node.is_stopped()
+    {
         writeln!(writer, "{}  {}", indent_str, "(...)".bright_black())?;
+    }
+
+    if indent == 0 && tree_hit_budget(node) {
+        writeln!(writer, "{}", FORWARD_BUDGET_TRUNCATED_NOTE.yellow())?;
     }
 
     Ok(())
@@ -2356,6 +3464,16 @@ pub async fn show_callees(
     git_sha: &str,
 ) -> Result<()> {
     show_callees_to_writer(db, name, &mut stdout(), verbose, git_sha).await
+}
+
+pub async fn show_callees_in(
+    db: &DatabaseManager,
+    name: &str,
+    verbose: bool,
+    git_sha: &str,
+    pin: crate::domain::Context,
+) -> Result<()> {
+    show_callees_to_writer_in(db, name, &mut stdout(), verbose, git_sha, pin).await
 }
 
 /// The macro-via section for `callers`, shared by the REPL and MCP paths so
@@ -2617,8 +3735,14 @@ async fn annotate_node_with_via(
     forward: bool,
 ) -> Result<()> {
     use crate::database::macro_via;
-    // Is this node itself a macro? Its children are body callees.
-    let macros = macro_via::macro_rows_for(db, snapshot, &node.name).await?;
+    if node.is_stopped() {
+        return Ok(());
+    }
+    // Restrict macro rows to the resolved file so other files' macros do not leak in.
+    let mut macros = macro_via::macro_rows_for(db, snapshot, &node.name).await?;
+    if !node.file.is_empty() {
+        macros.retain(|m| m.file_path == node.file);
+    }
     let is_macro = forward && !macros.is_empty();
     // A rebound callee ends the stored subtree: where the parent is a
     // macro, a macro child renders only where it still expands at some
@@ -3064,12 +4188,26 @@ pub async fn forward_handover_display(
     git_sha: &str,
     callee_name: &str,
 ) -> Result<(Vec<ForwardLegDisplay>, usize, bool)> {
+    forward_handover_display_for_file(db, git_sha, callee_name, None).await
+}
+
+/// Optionally restricts macro rows to `file_path` so other files' macros do not leak in.
+pub async fn forward_handover_display_for_file(
+    db: &DatabaseManager,
+    git_sha: &str,
+    callee_name: &str,
+    file_path: Option<&str>,
+) -> Result<(Vec<ForwardLegDisplay>, usize, bool)> {
     use crate::database::macro_via;
     let snapshot = macro_via::snapshot_for(db, git_sha).await?;
     let mut legs = Vec::new();
     let mut total = 0usize;
     let mut causes = Vec::new();
-    for m in macro_via::macro_rows_for(db, &snapshot, callee_name).await? {
+    let mut rows = macro_via::macro_rows_for(db, &snapshot, callee_name).await?;
+    if let Some(target_file) = file_path {
+        rows.retain(|m| m.file_path == target_file);
+    }
+    for m in rows {
         let mut visited = std::collections::HashSet::new();
         let subst = std::collections::HashMap::new();
         let closure = macro_via::forward_closure(
@@ -3155,33 +4293,57 @@ mod tests {
 
     #[test]
     fn a_callee_arm_the_root_contradicts_is_listed_but_not_followed() {
-        // The REPL and MCP callchain list a callee's arms under it; one whose
-        // guard negates a Kconfig term the root sits under cannot run there.
-        let arm = |line: u32, guard: &str, calls: &[&str]| crate::types::CalleeDefinition {
-            file_path: "preempt.h".to_string(),
-            line_start: line,
-            line_end: line,
-            callees: calls.iter().map(|c| c.to_string()).collect(),
-            is_definition: true,
-            guard: Some(guard.to_string()),
-            qualifier: None,
-        };
-        let arms = vec![
-            arm(7, "defined(CONFIG_PREEMPTION)", &["preemptible_side"]),
-            arm(12, "!defined(CONFIG_PREEMPTION)", &["voluntary_side"]),
-        ];
-        let mut out = Vec::new();
-        super::write_callee_arms(
-            &mut out,
-            &arms,
-            &["defined(CONFIG_PREEMPTION)".to_string()],
-            2,
-            false,
+        let root_facts = vec!["defined(CONFIG_PREEMPTION)".to_string()];
+
+        let mut matching_arm = super::CallNode::named("which_side");
+        matching_arm.file = "preempt.h".to_string();
+        matching_arm.line = 7;
+        matching_arm.guard = Some("defined(CONFIG_PREEMPTION)".to_string());
+        assert!(super::facts_below(
+            &root_facts,
+            Some("defined(CONFIG_PREEMPTION)"),
+            &mut matching_arm
         )
-        .unwrap();
-        let text = String::from_utf8(out).unwrap();
+        .is_some());
+        matching_arm
+            .children
+            .push(super::CallNode::named("preemptible_side"));
+
+        let mut contradicted_arm = super::CallNode::named("which_side");
+        contradicted_arm.file = "preempt.h".to_string();
+        contradicted_arm.line = 12;
+        contradicted_arm.guard = Some("!defined(CONFIG_PREEMPTION)".to_string());
+        assert!(super::facts_below(
+            &root_facts,
+            Some("!defined(CONFIG_PREEMPTION)"),
+            &mut contradicted_arm
+        )
+        .is_none());
+
+        let mut group = super::CallNode::named("which_side");
+        group.file = "preempt.h".to_string();
+        group.line = 7;
+        group.is_arm_group = true;
+        group.children = vec![matching_arm, contradicted_arm];
+
+        let mut out = Vec::new();
+        super::print_callchain_tree_to_writer(&group, 0, &mut out).unwrap();
+        let raw = String::from_utf8(out).unwrap();
+        let mut text = String::new();
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                text.push(c);
+            }
+        }
         assert!(
-            text.contains("(preempt.h:7) under defined(CONFIG_PREEMPTION)\n"),
+            text.contains("(preempt.h:7) under defined(CONFIG_PREEMPTION)"),
             "{text}"
         );
         assert!(text.contains("preemptible_side"), "{text}");
