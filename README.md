@@ -28,7 +28,9 @@ you'll need to reindex your database.
 
 - **Fast indexing** of C/C++, Rust, Python, and Zig codebases using Tree-sitter
 - **Interactive query interface** with comprehensive command set
+- **Semantic search** of source code and lore email archives using an embed model
 - **Call graph analysis** with forward/reverse traversal
+- **Data access analysis** showing which functions access certain data
 - **Type and macro discovery** with detailed structural information
 - **Diff analysis** for understanding code changes and their impact
 - **Pattern matching**
@@ -57,10 +59,6 @@ find context about the kernel, and generally makes them more effective.
 
 The MCP server can also be used by
 [Kernel AI Review Prompts](https://github.com/masoncl/review-prompts)
-
-## Future features
-
-- **lore.kernel.org index** via git for searching mailing list archives
 
 ## Quick Start
 
@@ -150,8 +148,14 @@ These functions all have -v to show you paths and git file shas
 
 ```
 semcode> callers mutex_lock               # Show what calls mutex_lock
-semcode> calls schedule                 # Show what schedule calls
+semcode> calls schedule                   # Show what schedule calls
 semcode> callchain kmalloc                # Show complete call graph
+```
+
+**Data access search:**
+```
+semcode> accesses stack_vm                # Show what accesses stack_vm
+semcode> accesses page flags              # Show what accesses page.flags
 ```
 
 **Commit searching**:
