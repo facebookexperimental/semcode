@@ -14,6 +14,7 @@ use semcode::{
     Resolution, Surface,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -3549,7 +3550,29 @@ fn get_tool_schema(name: &str) -> Option<Value> {
             "description": "List all indexed branches with their status (up-to-date or outdated)",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {},
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "version": { "type": "integer", "const": 1 },
+                    "branches": {
+                        "type": "array",
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "minLength": 1 },
+                                "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+                            },
+                            "required": ["name", "commit"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["version", "branches"],
+                "additionalProperties": false
             }
         })),
         "compare_branches" => Some(json!({
@@ -4919,12 +4942,22 @@ impl McpServer {
         match self.db.list_indexed_branches().await {
             Ok(branches) => {
                 let mut output = "=== Indexed Branches ===\n\n".to_string();
+                let mut names = HashSet::with_capacity(branches.len());
+                let mut structured_branches = Vec::with_capacity(branches.len());
 
                 if branches.is_empty() {
                     output.push_str("No branches have been indexed yet.\n");
                     output.push_str("Use 'semcode-index --branch <name>' to index a branch.\n");
                 } else {
                     for branch in &branches {
+                        if !names.insert(branch.branch_name.as_str()) {
+                            return tool_error("Indexed branch data contains duplicate names");
+                        }
+                        structured_branches.push(json!({
+                            "name": branch.branch_name,
+                            "commit": branch.tip_commit
+                        }));
+
                         // Check if branch is up-to-date
                         let status =
                             match git::resolve_branch(&self.git_repo_path, &branch.branch_name) {
@@ -4957,7 +4990,11 @@ impl McpServer {
                 }
 
                 json!({
-                    "content": [{"type": "text", "text": output}]
+                    "content": [{"type": "text", "text": output}],
+                    "structuredContent": {
+                        "version": 1,
+                        "branches": structured_branches
+                    }
                 })
             }
             Err(e) => tool_error(format!("Failed to list branches: {}", e)),

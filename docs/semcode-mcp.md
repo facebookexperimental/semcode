@@ -181,7 +181,9 @@ All `*_patterns` arrays below are OR'd within the array.
 
 **list_branches**: list indexed branches with indexed SHA and
   freshness (up-to-date vs. outdated against current tip).  No
-  parameters.
+  parameters. The tool also returns `structuredContent` with `version: 1`
+  and a `branches` array of `{name, commit}` objects. Each `commit` is the
+  full SHA recorded in the index.
 **compare_branches**: compare two branches; shows merge base,
   ahead/behind status, and indexing status for both
   - branch1, branch2: branch names
