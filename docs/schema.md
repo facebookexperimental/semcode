@@ -484,6 +484,9 @@ a name alone does not name its struct, so resolution joins
 `container_type` against the `types` table at query time, the
 dispatch-sites pattern.
 
+**Coverage:** C `field_expression` nodes with a receiver,
+outside `sizeof`.
+
 **Schema:**
 ```
 caller_name         (Utf8, NOT NULL)     - Function containing the access, empty when there is none
@@ -505,9 +508,9 @@ receiver_expr       (Utf8, nullable)     - Receiver as written
 - `container_base_type` and `container_field` are set together, and only
   when the receiver is one field step from a declared name
 - `access` is a closed vocabulary of three. A write through a compound
-  assignment (`+=`) or pre/post increment is a write; an increment as a
-  larger expression's operand (`x = i++ + f(i)`) is silent, kept out by
-  the same shape exclusion as writes
+  assignment (`+=`) or pre/post increment is a write. Only
+  `field_expression` nodes are visited, so increments of plain
+  variables contribute no rows
 
 **Indices:**
 - BTree on `name`, `container_type` and `caller_name`
