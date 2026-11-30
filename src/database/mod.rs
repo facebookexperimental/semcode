@@ -5,6 +5,7 @@ pub mod call_edges;
 pub mod calls;
 mod connection;
 pub mod content;
+pub mod data_accesses;
 pub mod dispatch_sites;
 mod functions;
 pub mod globals;

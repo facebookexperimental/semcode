@@ -1271,6 +1271,76 @@ pub struct DispatchSite {
     pub target: Option<String>,
 }
 
+/// How a struct's data is touched at one site. Read+write at one site
+/// (`x.f += 1`, `x.f++`) files as write: one row per site, and the
+/// reclassification merges instead of duplicating.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AccessKind {
+    /// The value is used: call argument, condition, RHS, return.
+    Read,
+    /// The value is stored: assignment LHS (plain or compound),
+    /// `++`/`--` operand.
+    Write,
+    /// The address is taken: operand of unary `&`.
+    Addr,
+}
+
+impl AccessKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessKind::Read => "read",
+            AccessKind::Write => "write",
+            AccessKind::Addr => "addr",
+        }
+    }
+
+    /// Parse a stored `access`. An unknown value is an error for the caller
+    /// rather than a silent default: a newer writer must not read as a
+    /// data access.
+    pub fn from_column_value(text: &str) -> Option<Self> {
+        match text {
+            "read" => Some(AccessKind::Read),
+            "write" => Some(AccessKind::Write),
+            "addr" => Some(AccessKind::Addr),
+            _ => None,
+        }
+    }
+}
+
+/// One data access on a struct: `s->tag`, `dev->priv->flags`.
+///
+/// The struct holding the data is not known when the site is recorded --
+/// only what the containing file proves (see `container_base_type` /
+/// `container_field`, the dispatch pair convention). Resolution finishes
+/// the job against the types table at query time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DataAccess {
+    /// Function containing the site, empty at file scope (static
+    /// initializers) and the macro name inside macro bodies. The column
+    /// is not nullable.
+    pub caller_name: String,
+    pub file_path: String,
+    pub git_file_hash: String,
+    /// Byte offset of the accessed name within the file: unique per
+    /// access, and stable across a reindex of unchanged content. Two
+    /// accesses of one name on one line still differ here.
+    pub byte_start: u64,
+    pub line: u32,
+    /// The name accessed, never empty: empty names are skipped.
+    pub name: String,
+    /// The receiver's type when the containing file proves it
+    /// (a plain-name receiver declared in scope).
+    pub container_type: Option<String>,
+    /// For a receiver that is itself a data access, `dev->priv->tag`,
+    /// the type of the base and the name read from it: `dev` and
+    /// `priv`. Both are set together or not at all.
+    pub container_base_type: Option<String>,
+    pub container_field: Option<String>,
+    pub access: AccessKind,
+    /// Receiver text as written, for display and for later type resolution.
+    pub receiver_expr: Option<String>,
+}
+
 /// A dispatch site with the functions it can reach, which is what a call
 /// chain needs to continue through it.
 #[derive(Debug, Clone, PartialEq, Eq)]

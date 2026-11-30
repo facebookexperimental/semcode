@@ -7,7 +7,9 @@ use regex;
 use semcode::{git, DatabaseManager, LoreEmailFilters};
 
 use owo_colors::OwoColorize as _;
-use semcode::callchain::{find_all_paths, show_callees, show_implementors, show_registrations};
+use semcode::callchain::{
+    find_all_paths, show_callees, show_data_accesses, show_implementors, show_registrations,
+};
 use semcode::display::print_help;
 use semcode::file_survey::survey_file_json_with_references;
 use semcode::lore_writers::{
@@ -1575,6 +1577,18 @@ pub async fn handle_command(
             } else {
                 let name = parsed_parts[1..].join(" ");
                 show_registrations(db, &name, &git_sha).await?;
+            }
+        }
+        "data-accesses" => {
+            let (parsed_parts, _verbose) = parse_verbose_flag(&parts);
+
+            if parsed_parts.len() < 2 {
+                println!("{}", "Usage: data-accesses [--git <sha>] <name>".red());
+                println!("  Show every recorded access of named data");
+                println!("  Example: data-accesses ki_complete");
+            } else {
+                let name = parsed_parts[1..].join(" ");
+                show_data_accesses(db, &name, &git_sha).await?;
             }
         }
         "calls" => {

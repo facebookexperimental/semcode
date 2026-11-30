@@ -218,6 +218,7 @@ pub struct DatabaseManager {
     processed_file_store: ProcessedFileStore,
     content_store: ContentStore,
     dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore,
+    data_access_store: crate::database::data_accesses::DataAccessStore,
     registration_store: crate::database::registrations::RegistrationStore,
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
@@ -309,6 +310,9 @@ impl DatabaseManager {
             processed_file_store: ProcessedFileStore::new(connection.clone()),
             content_store: ContentStore::new(connection.clone()),
             dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore::new(
+                connection.clone(),
+            ),
+            data_access_store: crate::database::data_accesses::DataAccessStore::new(
                 connection.clone(),
             ),
             registration_store: crate::database::registrations::RegistrationStore::new(
@@ -1229,6 +1233,55 @@ impl DatabaseManager {
         self.dispatch_site_store.insert_batch(sites).await
     }
 
+    /// Record data accesses on structs.
+    pub async fn insert_data_accesses(
+        &self,
+        accesses: Vec<crate::types::DataAccess>,
+    ) -> Result<()> {
+        self.data_access_store.insert_batch(accesses).await
+    }
+
+    /// Every access of the named data, however the receiver is typed.
+    pub async fn find_data_accesses_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_name(name).await
+    }
+
+    /// Every access of the named data at a revision: rows whose file at
+    /// its recorded hash is not in the revision's manifest are from another
+    /// version of the tree. No chained resolution: the row carries its
+    /// own receiver proof, so its own (file, hash) decides.
+    pub async fn find_data_accesses_by_name_git_aware(
+        &self,
+        name: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        Ok(crate::database::resolution::at_revision(
+            self.data_access_store.find_by_name(name).await?,
+            &manifest,
+            |a| (a.file_path.as_str(), a.git_file_hash.as_str()),
+        ))
+    }
+
+    /// Every access through a receiver typed as the named struct.
+    pub async fn find_data_accesses_by_container(
+        &self,
+        container: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_container(container).await
+    }
+
+    /// Every access inside the named function.
+    pub async fn find_data_accesses_by_caller(
+        &self,
+        caller_name: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_caller(caller_name).await
+    }
+
     /// Record functions installed in struct members.
     pub async fn insert_registrations(
         &self,
@@ -1634,7 +1687,7 @@ impl DatabaseManager {
         // that have yet to name theirs, resolve, then filter.
         let mut registrations = crate::database::resolution::at_revision(
             self.registration_store
-                .find_by_member_for_container(container_type, member)
+                .find_by_data_for_container(container_type, member)
                 .await?,
             &manifest,
             |r| (r.file_path.as_str(), r.git_file_hash.as_str()),
@@ -1977,12 +2030,12 @@ impl DatabaseManager {
         self.registration_store.find_by_target(target).await
     }
 
-    /// Everything installed in a member of this name, whatever the type.
-    pub async fn find_registrations_by_member(
+    /// Everything installed under this data name, whatever the type.
+    pub async fn find_registrations_by_data(
         &self,
-        member: &str,
+        name: &str,
     ) -> Result<Vec<crate::types::Registration>> {
-        self.registration_store.find_by_member(member).await
+        self.registration_store.find_by_data(name).await
     }
 
     /// Call sites that can reach this function without naming it: a member
@@ -1997,7 +2050,7 @@ impl DatabaseManager {
         target: &str,
         git_sha: &str,
     ) -> Result<Vec<crate::database::resolution::IndirectCaller>> {
-        use crate::database::resolution::{at_revision, group_by_member, indirect_callers};
+        use crate::database::resolution::{at_revision, group_by_data, indirect_callers};
 
         let manifest = self.git_manifest_cached(git_sha).await?;
 
@@ -2063,7 +2116,7 @@ impl DatabaseManager {
             }
             sites.extend(at_revision(
                 self.dispatch_site_store
-                    .find_by_member(&registration.member)
+                    .find_by_data(&registration.member)
                     .await?,
                 &manifest,
                 |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
@@ -2073,7 +2126,7 @@ impl DatabaseManager {
         self.type_chained_receivers(&mut sites, &manifest).await?;
         self.type_global_receivers(&mut sites, &manifest).await?;
 
-        let mut found = indirect_callers(&registrations, &group_by_member(sites), &stated);
+        let mut found = indirect_callers(&registrations, &group_by_data(sites), &stated);
         found.extend(
             self.typed_member_callers(member, target, &manifest, &found, git_sha)
                 .await?,
@@ -2164,7 +2217,7 @@ impl DatabaseManager {
         }
 
         let mut sites = at_revision(
-            self.dispatch_site_store.find_by_member(member).await?,
+            self.dispatch_site_store.find_by_data(member).await?,
             manifest,
             |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
         );
@@ -2412,12 +2465,12 @@ impl DatabaseManager {
         Ok(())
     }
 
-    /// Dispatch sites that go through the named member.
-    pub async fn find_dispatch_sites_by_member(
+    /// Dispatch sites that go through the named data.
+    pub async fn find_dispatch_sites_by_data(
         &self,
-        member: &str,
+        name: &str,
     ) -> Result<Vec<crate::types::DispatchSite>> {
-        self.dispatch_site_store.find_by_member(member).await
+        self.dispatch_site_store.find_by_data(name).await
     }
 
     /// Dispatch sites inside the named function.
@@ -9970,7 +10023,7 @@ mod tests {
         db.insert_dispatch_sites(vec![site.clone()]).await.unwrap();
         db.insert_dispatch_sites(vec![site.clone()]).await.unwrap();
 
-        let stored = db.find_dispatch_sites_by_member("read").await.unwrap();
+        let stored = db.find_dispatch_sites_by_data("read").await.unwrap();
         assert_eq!(
             stored,
             vec![site],

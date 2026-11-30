@@ -7,9 +7,10 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 use crate::types::{
-    bare_use_site_target, ArgumentFunction, CallEdge, DispatchKind, DispatchSite, FieldInfo,
-    FunctionInfo, GlobalTypeRegistry, GlobalVariable, MacroParams, ParameterInfo, Registration,
-    RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
+    bare_use_site_target, AccessKind, ArgumentFunction, CallEdge, DataAccess, DispatchKind,
+    DispatchSite, FieldInfo, FunctionInfo, GlobalTypeRegistry, GlobalVariable, MacroParams,
+    ParameterInfo, Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER,
+    STATIC_CALL_MEMBER,
 };
 // TemporaryCallRelationship import removed - call relationships are now embedded in function JSON columns
 use crate::hash::compute_file_hash;
@@ -51,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 11;
+pub const EXTRACTOR_VERSION: u32 = 12;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -204,6 +205,9 @@ pub struct FileAnalysis {
     pub macros: Vec<FunctionInfo>,
     /// Calls that dispatch through a value; their targets are resolved later.
     pub dispatch_sites: Vec<DispatchSite>,
+    /// Data accesses on structs (`s->tag`): the struct each
+    /// selects from resolves later.
+    pub data_accesses: Vec<DataAccess>,
     /// Functions installed in struct members: what those sites can reach.
     pub registrations: Vec<Registration>,
     /// Functions named as call arguments: what a callee was handed.
@@ -473,6 +477,44 @@ type RustScope = (
     HashMap<String, String>,
     HashMap<String, String>,
 );
+
+/// A data access on a struct before it is attributed to the
+/// function containing it.
+#[derive(Debug, Clone)]
+struct RawDataAccess {
+    name: String,
+    access: AccessKind,
+    receiver_expr: Option<String>,
+    /// The receiver's declared type, when the file says so. Filled in
+    /// after extraction, once the declarations are in scope.
+    container_type: Option<String>,
+    /// For `dev->priv->tag`, what the file proves about `dev` and which
+    /// name the receiver reads from it.
+    container_base_type: Option<String>,
+    container_field: Option<String>,
+    /// Byte offset of the accessed name, not the expression: two
+    /// accesses of one name on one line still differ here.
+    byte_start: usize,
+    line: u32,
+}
+
+impl RawDataAccess {
+    fn attribute(&self, caller_name: &str, file_path: &str, git_hash: &str) -> DataAccess {
+        DataAccess {
+            caller_name: caller_name.to_string(),
+            file_path: file_path.to_string(),
+            git_file_hash: git_hash.to_string(),
+            byte_start: self.byte_start as u64,
+            line: self.line,
+            name: self.name.clone(),
+            container_type: self.container_type.clone(),
+            container_base_type: self.container_base_type.clone(),
+            container_field: self.container_field.clone(),
+            access: self.access,
+            receiver_expr: self.receiver_expr.clone(),
+        }
+    }
+}
 
 /// An identifier and nothing else: `ops`, but not `ops->fn` or `get()`.
 fn is_plain_name(text: &str) -> bool {
@@ -1849,6 +1891,7 @@ impl TreeSitterAnalyzer {
                 types: Vec::new(),
                 macros: Vec::new(),
                 dispatch_sites: Vec::new(),
+                data_accesses: Vec::new(),
                 registrations: Vec::new(),
                 argument_functions: Vec::new(),
                 unresolved_edges: Vec::new(),
@@ -1882,6 +1925,8 @@ impl TreeSitterAnalyzer {
             mut argument_functions,
             mut unresolved_edges,
             globals,
+            // The field-expression walk fills this, not extraction.
+            data_accesses: _,
         } = self.extract_all_with_embedded_data(
             &tree,
             source_code,
@@ -1929,11 +1974,22 @@ impl TreeSitterAnalyzer {
 
         // Call relationships are now embedded in function/macro JSON columns
 
+        // Field reads/writes need their own walk (C only): the call-query
+        // extraction visits only call contexts, never assignments.
+        let data_accesses = if language == Language::C {
+            let mut raw = Self::collect_data_accesses(tree.root_node(), source_code);
+            Self::type_containers(tree.root_node(), source_code, &mut raw);
+            self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
+        } else {
+            Vec::new()
+        };
+
         Ok(FileAnalysis {
             functions,
             types,
             macros,
             dispatch_sites,
+            data_accesses,
             registrations,
             argument_functions,
             unresolved_edges,
@@ -2513,6 +2569,7 @@ impl TreeSitterAnalyzer {
             types,
             macros,
             dispatch_sites,
+            data_accesses: Vec::new(),
             registrations,
             argument_functions,
             unresolved_edges,
@@ -3477,10 +3534,10 @@ impl TreeSitterAnalyzer {
     /// ```
     ///
     /// `ops` is declared here, so the site can say it dispatches through
-    /// `file_operations::read` rather than through some member named `read`.
+    /// `file_operations::read` rather than through the data named `read`.
     /// Only names a scope declares are used: a receiver whose type comes from
     /// a header this file does not contain stays untyped, and a receiver that
-    /// is itself a member access (`inode->i_fop->read()`) needs the field's
+    /// is itself a data access (`inode->i_fop->read()`) needs the name's
     /// type, which is a query-time lookup in the types table.
     ///
     /// A name declared twice with different types in one function is left
@@ -3561,6 +3618,207 @@ impl TreeSitterAnalyzer {
                         site.receiver_base_type = Some(base_type);
                         site.receiver_field = Some(fields);
                     }
+                }
+            }
+        }
+    }
+
+    /// Every data access on a struct in the file: one row per
+    /// `field_expression` node, classified by syntactic position.
+    /// Unevaluated contexts (`sizeof`) contribute nothing;
+    /// designators (`.f = x`) are `field_designator` nodes and
+    /// never visit here; `offsetof`'s name is a bare
+    /// identifier, not a data access. (This grammar has no
+    /// `typeof` node.)
+    fn collect_data_accesses(root: tree_sitter::Node, source: &str) -> Vec<RawDataAccess> {
+        let mut accesses = Vec::new();
+        Self::walk_field_expressions(root, source, false, &mut accesses);
+        // Keywords and receiver-less nodes are never data: anything
+        // named after a keyword, or reached from nothing, came from a
+        // misread, not from the code.
+        accesses.retain(|access| {
+            !Self::is_c_keyword(&access.name)
+                && access
+                    .receiver_expr
+                    .as_deref()
+                    .is_some_and(|receiver| !receiver.trim().is_empty())
+        });
+        accesses
+    }
+
+    fn walk_field_expressions(
+        node: tree_sitter::Node,
+        source: &str,
+        in_sizeof: bool,
+        out: &mut Vec<RawDataAccess>,
+    ) {
+        let in_sizeof = in_sizeof || node.kind() == "sizeof_expression";
+        if node.kind() == "field_expression" && !in_sizeof {
+            if let Some(raw) = Self::classify_data_access(node, source) {
+                out.push(raw);
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            Self::walk_field_expressions(child, source, in_sizeof, out);
+        }
+    }
+
+    fn classify_data_access(node: tree_sitter::Node, source: &str) -> Option<RawDataAccess> {
+        let field_node = node.child_by_field_name("field")?;
+        let name = source[field_node.byte_range()].to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let argument = node.child_by_field_name("argument")?;
+        let access = Self::classify_data_position(node, source);
+        let mut receiver = collapse_whitespace(&source[argument.byte_range()]);
+        if receiver.chars().count() > 120 {
+            receiver = format!("{}...", receiver.chars().take(120).collect::<String>());
+        }
+        if receiver.trim().is_empty() {
+            return None;
+        }
+        Some(RawDataAccess {
+            name,
+            access,
+            receiver_expr: Some(receiver),
+            container_type: None,
+            container_base_type: None,
+            container_field: None,
+            byte_start: field_node.start_byte(),
+            line: field_node.start_position().row as u32 + 1,
+        })
+    }
+
+    /// How one `field_expression` is touched: read, written, or
+    /// address-taken, from the exact parent position. `s.f.g = x`
+    /// writes only `g` (the outermost node is the assignment-left;
+    /// inner `s.f` is a read); `&s->f` is `addr` only at the node
+    /// that is the `&` operand (parens transparent).
+    /// Read+write at one site (`x.f += 1`, `x.f++`) files as write.
+    fn classify_data_position(node: tree_sitter::Node, source: &str) -> AccessKind {
+        let mut current = node;
+        loop {
+            let Some(parent) = current.parent() else {
+                return AccessKind::Read;
+            };
+            match parent.kind() {
+                "parenthesized_expression" => {
+                    current = parent;
+                }
+                "assignment_expression" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        AccessKind::Write
+                    } else {
+                        AccessKind::Read
+                    };
+                }
+                "update_expression" => return AccessKind::Write,
+                "pointer_expression" => {
+                    let is_addr = parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| &source[op.byte_range()] == "&");
+                    // `*p->f` dereferences the field's value: a read.
+                    return if is_addr
+                        && parent
+                            .child_by_field_name("argument")
+                            .is_some_and(|argument| argument == current)
+                    {
+                        AccessKind::Addr
+                    } else {
+                        AccessKind::Read
+                    };
+                }
+                _ => return AccessKind::Read,
+            }
+        }
+    }
+
+    /// Attribute collected data accesses to their functions: the
+    /// innermost function whose line range holds the site, `""` at
+    /// file scope (static initializers) and inside macro bodies the
+    /// macro-defined function by name (both are already in the final
+    /// function list, so no tree walk is needed here).
+    fn attribute_data_accesses(
+        &self,
+        raw: Vec<RawDataAccess>,
+        functions: &[FunctionInfo],
+        file_path: &Path,
+        git_hash: &str,
+        source_root: Option<&Path>,
+    ) -> Vec<DataAccess> {
+        let relative_path = self.make_relative_path(file_path, source_root);
+        raw.into_iter()
+            .map(|site| {
+                let caller = functions
+                    .iter()
+                    .filter(|f| site.line >= f.line_start && site.line <= f.line_end)
+                    .min_by_key(|f| f.line_end.saturating_sub(f.line_start))
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default();
+                site.attribute(&caller, &relative_path, git_hash)
+            })
+            .collect()
+    }
+
+    /// What each accessed receiver was declared as, mirroring
+    /// `type_receivers` for dispatch sites: a plain-name receiver
+    /// takes its in-scope declaration; a chained receiver records
+    /// the proven base type and the field path, and query time
+    /// walks it against the types table.
+    fn type_containers(root: tree_sitter::Node, source: &str, sites: &mut [RawDataAccess]) {
+        if sites.is_empty() {
+            return;
+        }
+
+        let file_scope = Self::declared_types_in(root, source, true);
+
+        let mut scopes: Vec<(usize, usize, HashMap<String, Option<String>>)> = Vec::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "function_definition" {
+                return true;
+            }
+            scopes.push((
+                node.start_byte(),
+                node.end_byte(),
+                Self::declared_types_in(node, source, false),
+            ));
+            true
+        };
+        preorder_prune(root, &mut visit);
+
+        for site in sites.iter_mut() {
+            let Some(receiver) = site.receiver_expr.as_deref() else {
+                continue;
+            };
+
+            let scope = scopes
+                .iter()
+                .find(|(start, end, _)| site.byte_start >= *start && site.byte_start < *end)
+                .map(|(_, _, declared)| declared);
+            let declared_type = |name: &str| -> Option<String> {
+                match scope
+                    .and_then(|declared| declared.get(name))
+                    .or_else(|| file_scope.get(name))
+                {
+                    Some(Some(type_name)) => Some(type_name.clone()),
+                    _ => None,
+                }
+            };
+
+            if is_plain_name(receiver) {
+                site.container_type = declared_type(receiver);
+                continue;
+            }
+
+            if let Some((base, fields)) = field_path(receiver) {
+                if let Some(base_type) = declared_type(base) {
+                    site.container_base_type = Some(base_type);
+                    site.container_field = Some(fields);
                 }
             }
         }
@@ -16313,5 +16571,213 @@ mod config_variant_tests {
                 ("outside".to_string(), None),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod data_access_tests {
+    use super::*;
+    use crate::types::AccessKind;
+
+    fn accesses_of(source: &str) -> Vec<DataAccess> {
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("test.c"), "testhash", None)
+            .unwrap();
+        analysis.data_accesses
+    }
+
+    fn by_name(accesses: &[DataAccess], name: &str) -> Vec<(AccessKind, u32, String)> {
+        accesses
+            .iter()
+            .filter(|a| a.name == name)
+            .map(|a| (a.access, a.line, a.caller_name.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn read_write_addr_classify() {
+        let accesses = accesses_of(
+            "struct s { int f; int g; int h; };\n\
+             int go(struct s *s) {\n\
+             \tint x = s->f;\n\
+             \ts->g = x + 1;\n\
+             \ttake(&s->h);\n\
+             \treturn x;\n\
+             }\n",
+        );
+        assert_eq!(
+            by_name(&accesses, "f"),
+            vec![(AccessKind::Read, 3, "go".to_string())]
+        );
+        assert_eq!(
+            by_name(&accesses, "g"),
+            vec![(AccessKind::Write, 4, "go".to_string())]
+        );
+        assert_eq!(
+            by_name(&accesses, "h"),
+            vec![(AccessKind::Addr, 5, "go".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_chain_writes_only_the_outermost() {
+        // `s.f.g = x`: g is the assignment-left (write), f is read.
+        let accesses = accesses_of(
+            "struct in { int f; };\n\
+             struct out { struct in s; int g; };\n\
+             void go(struct out *o, int x) { o->s.f = x; o->s.f += x; }\n",
+        );
+        let writes: Vec<&str> = accesses
+            .iter()
+            .filter(|a| a.access == AccessKind::Write)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(writes, vec!["f", "f"], "accesses: {accesses:?}");
+        let reads: Vec<&str> = accesses
+            .iter()
+            .filter(|a| a.access == AccessKind::Read)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(reads, vec!["s", "s"], "accesses: {accesses:?}");
+    }
+
+    #[test]
+    fn same_field_twice_on_one_line_is_two_rows() {
+        let accesses = accesses_of(
+            "struct s { int x; };\n\
+             void go(struct s *s) { s->x = s->x + 1; }\n",
+        );
+        assert_eq!(accesses.len(), 2, "accesses: {accesses:?}");
+        assert_eq!(accesses[0].access, AccessKind::Write);
+        assert_eq!(accesses[1].access, AccessKind::Read);
+        assert_ne!(accesses[0].byte_start, accesses[1].byte_start);
+    }
+
+    #[test]
+    fn same_name_nested_keeps_both_rows() {
+        // `a->b->b`: inner and outer expressions share a start byte,
+        // but the field identifiers do not -- expression-start keying
+        // would merge these, identifier keying keeps both.
+        let accesses = accesses_of(
+            "struct in { int b; };\n\
+             struct out { struct in b; };\n\
+             int go(struct out *a) { return a->b.b; }\n",
+        );
+        assert_eq!(accesses.len(), 2, "accesses: {accesses:?}");
+        assert_ne!(accesses[0].byte_start, accesses[1].byte_start);
+        assert!(accesses.iter().all(|a| a.name == "b"));
+    }
+
+    #[test]
+    fn address_taken_through_parens_is_addr() {
+        let accesses = accesses_of(
+            "struct s { int f; int g; };\n\
+             void go(struct s *s) { take(&(s->f)); take(&s->g); }\n",
+        );
+        assert_eq!(
+            by_name(&accesses, "f"),
+            vec![(AccessKind::Addr, 2, "go".to_string())]
+        );
+        assert_eq!(
+            by_name(&accesses, "g"),
+            vec![(AccessKind::Addr, 2, "go".to_string())]
+        );
+    }
+
+    #[test]
+    fn dereference_of_field_value_is_read() {
+        let accesses = accesses_of(
+            "struct s { int *p; };\n\
+             int go(struct s *s) { return *s->p; }\n",
+        );
+        assert_eq!(
+            by_name(&accesses, "p"),
+            vec![(AccessKind::Read, 2, "go".to_string())]
+        );
+    }
+
+    #[test]
+    fn increment_and_compound_assign_are_writes() {
+        let accesses = accesses_of(
+            "struct s { int f; int g; };\n\
+             void go(struct s *s) { s->f++; ++s->g; }\n",
+        );
+        assert_eq!(
+            by_name(&accesses, "f"),
+            vec![(AccessKind::Write, 2, "go".to_string())]
+        );
+        assert_eq!(
+            by_name(&accesses, "g"),
+            vec![(AccessKind::Write, 2, "go".to_string())]
+        );
+    }
+
+    #[test]
+    fn sizeof_and_designator_and_offsetof_contribute_nothing() {
+        let accesses = accesses_of(
+            "#include <stddef.h>\n\
+             struct s { int f; int g; int h; };\n\
+             struct t { int f; };\n\
+             static struct t zero = { .f = 1 };\n\
+             int go(struct s *s) { return sizeof(s->g) + __builtin_offsetof(struct s, h); }\n",
+        );
+        assert!(accesses.is_empty(), "accesses: {accesses:?}");
+    }
+
+    #[test]
+    fn member_call_records_a_read_overlap() {
+        // `ops->read()` dispatches AND reads the member: both tables
+        // record it, answering different questions.
+        let accesses = accesses_of(
+            "struct file;\n\
+             struct ops { int (*read)(struct file *); };\n\
+             int go(struct ops *o, struct file *f) { return o->read(f); }\n",
+        );
+        assert_eq!(
+            by_name(&accesses, "read"),
+            vec![(AccessKind::Read, 3, "go".to_string())]
+        );
+    }
+
+    #[test]
+    fn file_scope_access_belongs_to_no_function() {
+        let accesses = accesses_of(
+            "struct s { int f; };\n\
+             struct s *saved;\n\
+             struct s zero = { 0 };\n\
+             void keep(struct s *s) { saved = s; }\n\
+             int read_saved(void) { return saved->f; }\n",
+        );
+        // `saved = s` has no member access; `saved->f` belongs to read_saved.
+        assert_eq!(
+            by_name(&accesses, "f"),
+            vec![(AccessKind::Read, 5, "read_saved".to_string())]
+        );
+    }
+
+    #[test]
+    fn plain_name_receiver_resolves_its_declaration() {
+        let accesses = accesses_of(
+            "struct s { int tag; };\n\
+             int go(struct s *dev) { return dev->tag; }\n",
+        );
+        assert_eq!(accesses.len(), 1);
+        // Bare struct name, the `declared_types_in` convention shared
+        // with dispatch receiver types (no `struct`/pointer decoration).
+        assert_eq!(accesses[0].container_type.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn chained_receiver_records_base_and_path() {
+        let accesses = accesses_of(
+            "struct in { int tag; };\n\
+             struct out { struct in *priv; };\n\
+             int go(struct out *dev) { return dev->priv->tag; }\n",
+        );
+        let tag: Vec<&DataAccess> = accesses.iter().filter(|a| a.name == "tag").collect();
+        assert_eq!(tag.len(), 1);
+        assert_eq!(tag[0].container_base_type.as_deref(), Some("out"));
+        assert_eq!(tag[0].container_field.as_deref(), Some("priv"));
     }
 }

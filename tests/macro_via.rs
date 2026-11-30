@@ -1079,7 +1079,7 @@ async fn forward_cycle_marks_truncation() {
     .await
     .unwrap();
     assert!(
-        closure.truncated,
+        closure.truncated(),
         "legs: {:?}",
         closure
             .legs

@@ -22,6 +22,7 @@ enum Transport {
 /// A `semcode-mcp` process driven through its standard streams.
 struct Server {
     _dir: tempfile::TempDir,
+    _cwd: Option<tempfile::TempDir>,
     child: Child,
     stdin: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     stdout: Option<Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>>,
@@ -46,13 +47,23 @@ impl Server {
 
     /// Serve the repository and `.semcode.db` in `dir`.
     fn start_in(dir: tempfile::TempDir, transport: Transport) -> Self {
+        Self::spawn(dir, None, transport)
+    }
+
+    /// Serve the repository and `.semcode.db` in `dir` from a working
+    /// directory that is not a git repository.
+    fn start_outside(dir: tempfile::TempDir) -> Self {
+        Self::spawn(dir, Some(tempfile::tempdir().unwrap()), Transport::Pipes)
+    }
+
+    fn spawn(dir: tempfile::TempDir, cwd: Option<tempfile::TempDir>, transport: Transport) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_semcode-mcp"));
         command
             .arg("--database")
             .arg(dir.path())
             .arg("--git-repo")
             .arg(dir.path())
-            .current_dir(dir.path())
+            .current_dir(cwd.as_ref().map_or(dir.path(), |cwd| cwd.path()))
             .kill_on_drop(true);
         isolated(command.as_std_mut());
         let (child, stdin, stdout): (
@@ -84,6 +95,7 @@ impl Server {
         };
         Self {
             _dir: dir,
+            _cwd: cwd,
             child,
             stdin: Some(stdin),
             stdout: Some(BufReader::new(stdout).lines()),
@@ -159,8 +171,55 @@ fn run(command: &mut std::process::Command) {
     assert!(status.success(), "{command:?} failed");
 }
 
-/// A one-commit repository with its `main` branch indexed.
-fn indexed_repo() -> tempfile::TempDir {
+/// Index `main`, then advance it while leaving the checkout at the indexed commit.
+fn indexed_repo() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        isolated(&mut command)
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Semcode Test")
+            .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
+            .env("GIT_COMMITTER_NAME", "Semcode Test")
+            .env("GIT_COMMITTER_EMAIL", "semcode@example.com");
+        command
+    };
+    std::fs::write(repo.join("main.c"), "int main(void)\n{\n\treturn 0;\n}\n").unwrap();
+    run(&mut git(&["init", "-q", "--initial-branch=main"]));
+    run(&mut git(&["add", "main.c"]));
+    run(&mut git(&["commit", "-q", "-m", "init"]));
+    let head = git(&["rev-parse", "HEAD"]).output().unwrap();
+    assert!(head.status.success(), "git rev-parse HEAD failed");
+    let indexed_commit = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+    run(isolated(&mut std::process::Command::new(env!(
+        "CARGO_BIN_EXE_semcode-index"
+    )))
+    .arg("--source")
+    .arg(repo)
+    // The argument Server::start_in passes, so both name the same
+    // database whatever SEMCODE_DB says.
+    .arg("--database")
+    .arg(repo)
+    .args(["--branch", "main", "--update-branches"])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null()));
+    run(&mut git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "advance main",
+    ]));
+    run(&mut git(&["switch", "-q", "--detach", &indexed_commit]));
+    (dir, indexed_commit)
+}
+
+/// A repository with one commit per subject, each changing `main.c`.
+fn repo_with_commits(subjects: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -174,10 +233,21 @@ fn indexed_repo() -> tempfile::TempDir {
             .env("GIT_COMMITTER_NAME", "Semcode Test")
             .env("GIT_COMMITTER_EMAIL", "semcode@example.com"));
     };
-    std::fs::write(repo.join("main.c"), "int main(void)\n{\n\treturn 0;\n}\n").unwrap();
     git(&["init", "-q", "--initial-branch=main"]);
-    git(&["add", "main.c"]);
-    git(&["commit", "-q", "-m", "init"]);
+    for (i, subject) in subjects.iter().enumerate() {
+        std::fs::write(
+            repo.join("main.c"),
+            format!("int main(void)\n{{\n\treturn {i};\n}}\n"),
+        )
+        .unwrap();
+        git(&["add", "main.c"]);
+        git(&["commit", "-q", "-m", subject]);
+    }
+    dir
+}
+
+/// Run `semcode-index` on `repo` with `args`.
+fn index(repo: &std::path::Path, args: &[&str]) {
     run(isolated(&mut std::process::Command::new(env!(
         "CARGO_BIN_EXE_semcode-index"
     )))
@@ -187,10 +257,26 @@ fn indexed_repo() -> tempfile::TempDir {
     // database whatever SEMCODE_DB says.
     .arg("--database")
     .arg(repo)
-    .args(["--branch", "main", "--update-branches"])
+    .args(args)
     .stdout(Stdio::null())
     .stderr(Stdio::null()));
-    dir
+}
+
+/// Call `tool` and return the text of its successful result.
+async fn call_text(server: &mut Server, id: u32, tool: &str, arguments: Value) -> String {
+    let reply = server
+        .request(
+            id,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        )
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[tokio::test]
@@ -210,28 +296,35 @@ async fn initialize_negotiates_the_client_version() {
 
 #[tokio::test]
 async fn lists_and_calls_list_branches() {
-    let mut server = Server::start_in(indexed_repo(), Transport::Pipes);
+    let (repo, indexed_commit) = indexed_repo();
+    let mut server = Server::start_in(repo, Transport::Pipes);
     server.initialize("2025-06-18").await;
 
     let tools = server.request(1, "tools/list", json!({})).await;
-    let names: Vec<&str> = tools["result"]["tools"]
+    let list_branches = tools["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    assert!(names.contains(&"list_branches"), "{names:?}");
+        .find(|tool| tool["name"] == "list_branches")
+        .expect("list_branches is missing from tools/list");
+    let output_schema = &list_branches["outputSchema"];
+    assert_eq!(output_schema["required"], json!(["version", "branches"]));
+    assert_eq!(output_schema["properties"]["version"]["const"], 1);
+    assert_eq!(
+        output_schema["properties"]["branches"]["items"]["required"],
+        json!(["name", "commit"])
+    );
 
     let reply = server
         .request(2, "tools/call", json!({"name": "list_branches"}))
         .await;
     assert!(reply.get("error").is_none(), "{reply}");
-    assert!(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("main ("),
-        "{reply}"
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("main ("), "{reply}");
+    assert!(text.contains("Status: outdated"), "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"version": 1, "branches": [{"name": "main", "commit": indexed_commit}]})
     );
 
     // End of input ends the server.
@@ -270,4 +363,35 @@ async fn server_exits_on_broken_stdout_with_stdin_still_open() {
             .await;
         assert!(status.success(), "{transport:?}: {status}");
     }
+}
+
+#[tokio::test]
+async fn find_commit_uses_git_repo_from_another_directory() {
+    let repo = repo_with_commits(&["first change", "second change"]);
+    index(repo.path(), &[]);
+    let mut server = Server::start_outside(repo);
+    server.initialize("2025-06-18").await;
+
+    let text = call_text(&mut server, 1, "find_commit", json!({"git_ref": "HEAD"})).await;
+    assert!(text.contains("second change"), "{text}");
+}
+
+#[tokio::test]
+async fn find_commit_lists_range_commits_that_were_not_indexed() {
+    let repo = repo_with_commits(&["first change", "second change", "third change"]);
+    // Index the working tree only, not the commit range.
+    index(repo.path(), &[]);
+    let mut server = Server::start_in(repo, Transport::Pipes);
+    server.initialize("2025-06-18").await;
+
+    let text = call_text(
+        &mut server,
+        1,
+        "find_commit",
+        json!({"git_range": "HEAD~2..HEAD"}),
+    )
+    .await;
+    assert!(text.contains("second change"), "{text}");
+    assert!(text.contains("third change"), "{text}");
+    assert!(!text.contains("first change"), "{text}");
 }

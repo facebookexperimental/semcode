@@ -14,6 +14,7 @@ use semcode::{
     Resolution, Surface,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -322,7 +323,12 @@ fn tool_error(message: impl Into<String>) -> Value {
     })
 }
 
-const SCOPED_TOOLS: &[&str] = &["find_callers", "find_calls", "find_callchain"];
+const SCOPED_TOOLS: &[&str] = &[
+    "find_callers",
+    "find_calls",
+    "find_callchain",
+    "find_data_accesses",
+];
 
 /// Refuse a scope handed to a tool that would ignore it.
 ///
@@ -773,7 +779,32 @@ async fn mcp_show_calls(
                 .get(function_name)
                 .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
                 .unwrap_or_default();
-            if calls.is_empty() && typed.is_empty() {
+            // Handed functions count as callees: resolve them before the
+            // info line below, which is only true when every list,
+            // including this one, comes back empty. Only the macro
+            // meaning of the name resolves here: a function sharing the
+            // spelling keeps its own answer. The handover walks the
+            // requested scope where pinned, so its roots, sites, and
+            // proofs all answer about one build; unscoped it walks the
+            // picked definition's build, like the direct list above.
+            let handover_pin = match pin {
+                Context::Any => subject_context,
+                pinned => pinned,
+            };
+            let handover_shown = if is_macro {
+                semcode::callchain::write_macro_handover(
+                    db,
+                    git_sha,
+                    function_name,
+                    handover_pin,
+                    &mut buffer,
+                    false,
+                )
+                .await?
+            } else {
+                false
+            };
+            if calls.is_empty() && typed.is_empty() && !handover_shown {
                 writeln!(
                     buffer,
                     "Info: {entity_type} '{function_name}' doesn't call any other functions{}",
@@ -1484,30 +1515,78 @@ async fn mcp_show_commit_range(
 
     // Step 3: Process commits in chunks of 256 with database-level filtering
     const CHUNK_SIZE: usize = 256;
-
-    // Convert regex and symbol patterns to strings for database filtering
-    let regex_filter_patterns: Vec<String> = regex_filters
-        .iter()
-        .map(|re| re.as_str().to_string())
-        .collect();
-    let symbol_filter_patterns: Vec<String> = symbol_filters
-        .iter()
-        .map(|re| re.as_str().to_string())
-        .collect();
+    // Upper bound on commits read from git when they are not indexed
+    const MAX_GIT_FALLBACK_COMMITS: usize = 1_000;
 
     // Collect all filtered commits from all chunks first
     let mut all_filtered_commits = Vec::new();
+    let mut git_fallback_count = 0usize;
+    let mut git_fallback_skipped = 0usize;
     for chunk_start in (0..range_commits.len()).step_by(CHUNK_SIZE) {
         let chunk_end = (chunk_start + CHUNK_SIZE).min(range_commits.len());
         let chunk = &range_commits[chunk_start..chunk_end];
 
-        // Query this chunk with database-level filtering
-        let chunk_results = db
-            .query_commits_chunk_filtered(chunk, &regex_filter_patterns, &symbol_filter_patterns)
-            .await?;
+        // Fetch this chunk unfiltered so commits missing from the index can
+        // be told apart from commits the filters reject; the regex and symbol
+        // filters are applied below.
+        let mut chunk_results = db.query_commits_chunk_filtered(chunk, &[], &[]).await?;
 
-        // Apply author, subject, and path filtering to chunk results
+        // Read commits missing from the index from git, up to a bound, as
+        // the single-commit path does.
+        let indexed: std::collections::HashSet<&str> =
+            chunk_results.iter().map(|c| c.git_sha.as_str()).collect();
+        let missing: Vec<String> = chunk
+            .iter()
+            .filter(|sha| !indexed.contains(sha.as_str()))
+            .cloned()
+            .collect();
+        for sha in missing {
+            if git_fallback_count >= MAX_GIT_FALLBACK_COMMITS {
+                git_fallback_skipped += 1;
+                continue;
+            }
+            match git::get_commit_info_from_git(params.git_repo_path, &sha) {
+                Ok(c) => {
+                    git_fallback_count += 1;
+                    chunk_results.push(semcode::GitCommitInfo {
+                        git_sha: c.git_sha,
+                        parent_sha: c.parent_sha,
+                        author: c.author,
+                        subject: c.subject,
+                        message: c.message,
+                        tags: std::collections::HashMap::new(),
+                        diff: c.diff,
+                        symbols: c.symbols,
+                        files: c.files,
+                    });
+                }
+                Err(e) => {
+                    writeln!(
+                        buffer,
+                        "Warning: Failed to read commit {} from git: {}",
+                        sha, e
+                    )?;
+                }
+            }
+        }
+
         for commit in chunk_results {
+            // Apply regex filters (ALL must match, in message OR diff)
+            if !regex_filters
+                .iter()
+                .all(|re| re.is_match(&commit.message) || re.is_match(&commit.diff))
+            {
+                continue;
+            }
+
+            // Apply symbol filters (ALL must match)
+            if !symbol_filters
+                .iter()
+                .all(|re| commit.symbols.iter().any(|symbol| re.is_match(symbol)))
+            {
+                continue;
+            }
+
             // Apply author filters (ANY must match - OR logic)
             if !author_filters.is_empty() {
                 let matches_any = author_filters.iter().any(|re| re.is_match(&commit.author));
@@ -1537,6 +1616,26 @@ async fn mcp_show_commit_range(
             }
             all_filtered_commits.push(commit);
         }
+    }
+
+    if git_fallback_count > 0 {
+        writeln!(
+            buffer,
+            "⚠️ Warning: {} commit(s) not found in index - read from git",
+            git_fallback_count
+        )?;
+    }
+    if git_fallback_skipped > 0 {
+        writeln!(
+            buffer,
+            "⚠️ Warning: {} more commit(s) not found in index were skipped (git fallback is limited to {} commits)",
+            git_fallback_skipped, MAX_GIT_FALLBACK_COMMITS
+        )?;
+        writeln!(
+            buffer,
+            "Hint: Run 'semcode-index --git {}' to index this range",
+            range
+        )?;
     }
 
     // Step 4: Build reachable commits set if needed (for > 10 filtered commits)
@@ -2829,6 +2928,7 @@ const TOOL_CATEGORIES: &[ToolCategory] = &[
             "find_callchain",
             "find_implementors",
             "find_registrations",
+            "find_data_accesses",
         ],
     },
     ToolCategory {
@@ -3001,6 +3101,39 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                     "branch": {
                         "type": "string",
                         "description": "Optional branch name to search at. Takes precedence over git_sha if both are provided."
+                    }
+                },
+                "required": ["name"]
+            }
+        })),
+        "find_data_accesses" => Some(json!({
+            "name": "find_data_accesses",
+            "description": "Find every recorded access of a data name at a revision, optionally scoped to one architecture. The scope is validated and names the build the answer is read in; data rows are syntactic facts that read the same in every build.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The data name to find accesses of"
+                    },
+                    "scope": {
+                        "type": "object",
+                        "description": "Optional constraint validated like the call-graph tools'. One key per axis; the only axis today is 'arch'. An axis this index cannot honour, or an architecture no indexed file belongs to, is refused rather than ignored, and the refusal says what the index does have.",
+                        "properties": {
+                            "arch": {
+                                "type": "string",
+                                "description": "Kernel architecture to ask from, e.g. 'x86' or 'arm64'. Only on an index whose tree has architectures."
+                            }
+                        },
+                        "additionalProperties": false
+                    },
+                    "git_sha": {
+                        "type": "string",
+                        "description": "Optional git commit SHA to search at (defaults to current HEAD)"
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Optional branch name to search at (e.g., 'main', 'develop'). Takes precedence over git_sha if both are provided."
                     }
                 },
                 "required": ["name"]
@@ -3485,7 +3618,29 @@ fn get_tool_schema(name: &str) -> Option<Value> {
             "description": "List all indexed branches with their status (up-to-date or outdated)",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {},
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "version": { "type": "integer", "const": 1 },
+                    "branches": {
+                        "type": "array",
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "minLength": 1 },
+                                "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+                            },
+                            "required": ["name", "commit"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["version", "branches"],
+                "additionalProperties": false
             }
         })),
         "compare_branches" => Some(json!({
@@ -3521,6 +3676,7 @@ fn get_all_tool_schemas() -> Vec<Value> {
         "find_callchain",
         "find_implementors",
         "find_registrations",
+        "find_data_accesses",
         "diff_functions",
         "grep_functions",
         "vgrep_functions",
@@ -3772,6 +3928,7 @@ impl McpServer {
             "find_calls" => self.handle_find_calls(args).await,
             "find_implementors" => self.handle_find_implementors(args).await,
             "find_registrations" => self.handle_find_registrations(args).await,
+            "find_data_accesses" => self.handle_find_data_accesses(args).await,
             "find_callchain" => self.handle_find_callchain(args).await,
             "diff_functions" => self.handle_diff_functions(args).await,
             "grep_functions" => self.handle_grep_functions(args).await,
@@ -4063,6 +4220,38 @@ impl McpServer {
         }
     }
 
+    async fn handle_find_data_accesses(&self, args: &Value) -> Value {
+        if let Some(refusal) = self.refuse_stale_index().await {
+            return refusal;
+        }
+        if let Some(status_msg) = self.check_database_status().await {
+            return json!({
+                "content": [{"type": "text", "text": status_msg}]
+            });
+        }
+
+        let name = args["name"].as_str().unwrap_or("");
+        let git_sha =
+            self.resolve_git_sha_or_branch(args["git_sha"].as_str(), args["branch"].as_str());
+        // Data rows are syntactic facts: the scope is validated, and names
+        // the build the answer is read in, but selects no rows out of it.
+        if let Err(refusal) = context_for_scope(&self.db, args.get("scope")).await {
+            return tool_error(refusal);
+        }
+
+        match self
+            .db
+            .find_data_accesses_by_name_git_aware(name, &git_sha)
+            .await
+        {
+            Ok(found) => {
+                let output = semcode::callchain::render_data_accesses(&found, name, false);
+                json!({"content": [{"type": "text", "text": truncate_output(output)}]})
+            }
+            Err(e) => tool_error(format!("Failed to find data accesses: {e}")),
+        }
+    }
+
     async fn handle_find_calls(&self, args: &Value) -> Value {
         // Check if database is empty and return helpful message
         if let Some(refusal) = self.refuse_stale_index().await {
@@ -4286,9 +4475,7 @@ impl McpServer {
             verbose
         );
 
-        // Note: We need git_repo_path for reachability checks
-        // Get it from the database manager or discover from current directory
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         // Check if git_range is provided
         if let Some(range) = git_range {
@@ -4429,9 +4616,7 @@ impl McpServer {
             limit
         );
 
-        // Note: We need git_repo_path for git range resolution and reachability checks
-        // Get it from the database manager or discover from current directory
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         let params = VCommitParams {
             query_text,
@@ -4635,7 +4820,7 @@ impl McpServer {
             until_date.as_deref().unwrap_or("")
         );
 
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         let params = DigLoreParams {
             commit_ish: commit,
@@ -4821,12 +5006,22 @@ impl McpServer {
         match self.db.list_indexed_branches().await {
             Ok(branches) => {
                 let mut output = "=== Indexed Branches ===\n\n".to_string();
+                let mut names = HashSet::with_capacity(branches.len());
+                let mut structured_branches = Vec::with_capacity(branches.len());
 
                 if branches.is_empty() {
                     output.push_str("No branches have been indexed yet.\n");
                     output.push_str("Use 'semcode-index --branch <name>' to index a branch.\n");
                 } else {
                     for branch in &branches {
+                        if !names.insert(branch.branch_name.as_str()) {
+                            return tool_error("Indexed branch data contains duplicate names");
+                        }
+                        structured_branches.push(json!({
+                            "name": branch.branch_name,
+                            "commit": branch.tip_commit
+                        }));
+
                         // Check if branch is up-to-date
                         let status =
                             match git::resolve_branch(&self.git_repo_path, &branch.branch_name) {
@@ -4859,7 +5054,11 @@ impl McpServer {
                 }
 
                 json!({
-                    "content": [{"type": "text", "text": output}]
+                    "content": [{"type": "text", "text": output}],
+                    "structuredContent": {
+                        "version": 1,
+                        "branches": structured_branches
+                    }
                 })
             }
             Err(e) => tool_error(format!("Failed to list branches: {}", e)),
@@ -7156,7 +7355,12 @@ mod tests {
         // A tool that resolves a definition but does not accept the
         // constraint answers from whichever definition was chosen, with
         // nothing in its schema to say so.
-        for tool in ["find_callers", "find_calls", "find_callchain"] {
+        for tool in [
+            "find_callers",
+            "find_calls",
+            "find_callchain",
+            "find_data_accesses",
+        ] {
             let schema = get_tool_schema(tool).unwrap();
             let scope = &schema["inputSchema"]["properties"]["scope"];
             assert!(scope.is_object(), "{tool} has no scope parameter");
@@ -7558,6 +7762,7 @@ mod tests {
             "find_callchain",
             "find_implementors",
             "find_registrations",
+            "find_data_accesses",
             "diff_functions",
             "grep_functions",
             "vgrep_functions",
@@ -7604,9 +7809,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_all_tool_schemas_returns_19_tools() {
+    fn test_get_all_tool_schemas_returns_20_tools() {
         let schemas = get_all_tool_schemas();
-        assert_eq!(schemas.len(), 19, "Should return all 19 tool schemas");
+        assert_eq!(schemas.len(), 20, "Should return all 20 tool schemas");
     }
 
     #[test]
@@ -7904,11 +8109,11 @@ mod tests {
         );
         let handler = McpHandler::new(Arc::new(test_server(db)), 1).unwrap();
 
-        // Should return all 19 tools
+        // Should return all 20 tools
         assert_eq!(
             handler.tools.len(),
-            19,
-            "Non-lazy mode should return all 19 tools"
+            20,
+            "Non-lazy mode should return all 20 tools"
         );
     }
 
