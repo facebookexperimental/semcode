@@ -1579,13 +1579,13 @@ pub async fn handle_command(
                 show_registrations(db, &name, &git_sha).await?;
             }
         }
-        "data-accesses" => {
+        "accesses" => {
             let (parsed_parts, _verbose) = parse_verbose_flag(&parts);
 
             if parsed_parts.len() < 2 {
-                println!("{}", "Usage: data-accesses [--git <sha>] <name>".red());
+                println!("{}", "Usage: accesses [--git <sha>] <name>".red());
                 println!("  Show every recorded access of named data");
-                println!("  Example: data-accesses ki_complete");
+                println!("  Example: accesses ki_complete");
             } else {
                 let name = parsed_parts[1..].join(" ");
                 show_data_accesses(db, &name, &git_sha).await?;
