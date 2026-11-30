@@ -758,6 +758,11 @@ impl SchemaManager {
         };
         let headers_as_cpp = self.recorded_headers_as_cpp().await?.unwrap_or(false);
         let expected_versions = crate::extractor_versions();
+        let asm_version = format!(
+            "{}+asm-{}",
+            crate::EXTRACTOR_VERSION,
+            crate::asm::ASM_VERSION
+        );
         let shared_version = crate::EXTRACTOR_VERSION.to_string();
         loop {
             let files = batch
@@ -770,11 +775,15 @@ impl SchemaManager {
                 .context("processed_files.extractor_version must be a string column")?;
             for (file, version) in files.iter().zip(versions.iter()) {
                 let file = file.context("processed_files.file must be non-null")?;
-                let expected =
-                    crate::Language::from_path_with_headers(Path::new(file), headers_as_cpp)
+                let path = Path::new(file);
+                let expected = if crate::asm::is_asm_path(path) {
+                    asm_version.as_str()
+                } else {
+                    crate::Language::from_path_with_headers(path, headers_as_cpp)
                         .map_or(shared_version.as_str(), |language| {
                             expected_versions[&language].as_str()
-                        });
+                        })
+                };
                 if version != Some(expected) {
                     return Ok(Some(true));
                 }

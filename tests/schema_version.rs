@@ -894,3 +894,41 @@ async fn an_old_dispatch_table_is_refilled_by_reindex() {
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
 }
+
+#[tokio::test]
+async fn a_fresh_index_with_assembly_files_is_current() {
+    // `.S` assembly files record `{EXTRACTOR_VERSION}+asm-{ASM_VERSION}` in
+    // `processed_files.extractor_version`. `processed_file_staleness` must
+    // recognize that version instead of flagging every kernel index stale.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir_all(repo.join("arch/x86/entry")).unwrap();
+    std::fs::write(
+        repo.join("arch/x86/entry/entry.S"),
+        "#include <linux/linkage.h>\nSYM_FUNC_START(asm_entry)\n\tret\nSYM_FUNC_END(asm_entry)\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("main.c"), "int main_fn(void) { return 0; }\n").unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "asm fixture"]);
+
+    let git_sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(manager(repo).await);
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["c".to_string(), "S".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !db.index_predates_reader().await.unwrap(),
+        "a freshly indexed repo containing a .S assembly file must not be reported stale"
+    );
+}
