@@ -31,6 +31,9 @@ pub mod pages;
 pub mod search;
 
 // Re-export the main types and structs
+pub use database::include_graph::{
+    IncludeClosure, IncludeProfile, IncludeSearchConfig, IncludeSearchPaths, UnresolvedInclude,
+};
 pub use database::macro_via::{
     call_actuals, call_arities, forward_closure, is_macro_row, macro_rows_for, reverse_closure,
     snapshot_for, CallerEdge, ResolvedActual, ReverseClosure, ViaBudget, ViaHop, ViaNode,

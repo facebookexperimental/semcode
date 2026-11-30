@@ -148,6 +148,57 @@ fn log_absence(kind: &str, name: &str, git_sha: &str, why: Absent, elsewhere: &s
 /// Queried name, revision, and the manifest's overlay stamp.
 type CallerMemoKey = (String, String, Option<u64>);
 
+const MAX_INCLUDE_CLOSURE_CACHE_ENTRIES: usize = 256;
+const MAX_FILE_INCLUDES_CACHE_ENTRIES: usize = 8192;
+
+type IncludeClosureKey = (String, Option<String>, Option<&'static str>);
+
+#[derive(Default)]
+struct IncludeClosureCache {
+    revision: String,
+    overlay_stamp: Option<u64>,
+    entries:
+        HashMap<IncludeClosureKey, std::sync::Arc<crate::database::include_graph::IncludeClosure>>,
+}
+
+impl IncludeClosureCache {
+    fn clear(&mut self) {
+        self.revision.clear();
+        self.overlay_stamp = None;
+        self.entries.clear();
+    }
+
+    fn get(
+        &self,
+        revision: &str,
+        overlay_stamp: Option<u64>,
+        key: &IncludeClosureKey,
+    ) -> Option<std::sync::Arc<crate::database::include_graph::IncludeClosure>> {
+        if self.revision == revision && self.overlay_stamp == overlay_stamp {
+            self.entries.get(key).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        revision: &str,
+        overlay_stamp: Option<u64>,
+        key: IncludeClosureKey,
+        value: std::sync::Arc<crate::database::include_graph::IncludeClosure>,
+    ) {
+        if self.revision != revision || self.overlay_stamp != overlay_stamp {
+            self.revision = revision.to_string();
+            self.overlay_stamp = overlay_stamp;
+            self.entries.clear();
+        } else if self.entries.len() >= MAX_INCLUDE_CLOSURE_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(key, value);
+    }
+}
+
 fn memo_key(name: &str, manifest: &crate::database::resolution::RevisionPaths) -> CallerMemoKey {
     (
         name.to_string(),
@@ -260,6 +311,11 @@ pub struct DatabaseManager {
     /// by `note_repl_command`.
     callers_memo: std::sync::RwLock<HashMap<CallerMemoKey, Vec<(String, String)>>>,
     callees_memo: std::sync::RwLock<HashMap<CallerMemoKey, Vec<String>>>,
+    include_closure_memo: std::sync::RwLock<IncludeClosureCache>,
+    /// Content-addressed `(file_path, git_file_hash)` cache for shared headers.
+    file_includes_cache:
+        std::sync::RwLock<HashMap<(String, String), Vec<crate::types::FileInclude>>>,
+    include_search_config: std::sync::RwLock<crate::database::include_graph::IncludeSearchConfig>,
     /// The git repo, opened once: `is_checked_out` below runs per file
     /// (every overlay read gates on it), and a fresh discover per call
     /// revalidates the pack index every time — minutes on caller
@@ -343,6 +399,11 @@ impl DatabaseManager {
             workdir_command_generation: AtomicU64::new(0),
             callers_memo: std::sync::RwLock::new(HashMap::new()),
             callees_memo: std::sync::RwLock::new(HashMap::new()),
+            include_closure_memo: std::sync::RwLock::new(IncludeClosureCache::default()),
+            file_includes_cache: std::sync::RwLock::new(HashMap::new()),
+            include_search_config: std::sync::RwLock::new(
+                crate::database::include_graph::IncludeSearchConfig::default(),
+            ),
             git_repo: std::sync::RwLock::new(None),
         })
     }
@@ -361,6 +422,17 @@ impl DatabaseManager {
             .fetch_add(1, Ordering::Relaxed);
         self.callers_memo.write().unwrap().clear();
         self.callees_memo.write().unwrap().clear();
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
+    }
+
+    pub fn set_include_search_paths(
+        &self,
+        config: crate::database::include_graph::IncludeSearchConfig,
+    ) {
+        *self.include_search_config.write().unwrap() = config;
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
     }
 
     /// Say the caller will not be editing: candidate files are trusted
@@ -686,6 +758,11 @@ impl DatabaseManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("clearing {table_name}: {e}"))?;
         }
+
+        self.callers_memo.write().unwrap().clear();
+        self.callees_memo.write().unwrap().clear();
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
 
         Ok(())
     }
@@ -1304,39 +1381,120 @@ impl DatabaseManager {
         &self,
         includes: Vec<crate::types::FileInclude>,
     ) -> Result<()> {
-        self.file_include_store.insert_batch(includes).await
+        if includes.is_empty() {
+            return Ok(());
+        }
+        self.file_include_store.insert_batch(includes).await?;
+        self.include_closure_memo.write().unwrap().clear();
+        Ok(())
     }
 
-    /// Fetch `#include` directives for a batch of `(file_path, git_file_hash)`
-    /// pairs at `git_sha`, serving dirty files from the working-copy overlay
-    /// and clean files from the indexed `file_includes` table.
     pub async fn get_file_includes_batch(
         &self,
         files: &[(&str, &str)],
         git_sha: &str,
     ) -> Result<HashMap<String, Vec<crate::types::FileInclude>>> {
-        let mut out: HashMap<String, Vec<crate::types::FileInclude>> = HashMap::new();
-        let mut clean: Vec<(&str, &str)> = Vec::new();
+        Ok(self
+            .get_file_includes_with_coverage(files, git_sha)
+            .await?
+            .includes)
+    }
 
-        self.read_workdir(git_sha, |w, _| {
+    /// Fetch includes for `(file_path, git_file_hash)` pairs. Clean files with zero
+    /// rows are checked against `processed_files` so unindexed files are marked in
+    /// `unindexed` rather than treated as empty.
+    async fn get_file_includes_with_coverage(
+        &self,
+        files: &[(&str, &str)],
+        git_sha: &str,
+    ) -> Result<crate::database::include_graph::FileIncludesBatch> {
+        let mut out: HashMap<String, Vec<crate::types::FileInclude>> = HashMap::new();
+        let mut unindexed: HashSet<String> = HashSet::new();
+        let mut clean_candidates: Vec<(&str, &str)> = Vec::new();
+
+        let overlay_active = self.read_workdir(git_sha, |w, _| {
             for &(path, hash) in files {
-                if let Some(overlay_includes) = w.includes_for_file(path) {
+                if w.deleted_file_paths().contains(path) {
+                    out.insert(path.to_string(), Vec::new());
+                } else if let Some(overlay_includes) = w.includes_for_file(path) {
                     out.insert(path.to_string(), overlay_includes.to_vec());
                 } else {
-                    clean.push((path, hash));
+                    clean_candidates.push((path, hash));
                 }
             }
+            true
         });
-        if clean.is_empty() && out.is_empty() && !files.is_empty() {
-            // Workdir overlay not active for this revision; fetch all from DB.
-            clean.extend_from_slice(files);
+
+        if !overlay_active {
+            for &(path, hash) in files {
+                match self.candidate_state(path, hash, git_sha) {
+                    CandidateFile::Deleted => {
+                        out.insert(path.to_string(), Vec::new());
+                    }
+                    CandidateFile::Edited => {
+                        if let Some(analysis) = self.reparse_file(path) {
+                            out.insert(path.to_string(), analysis.includes);
+                        } else {
+                            // Fall back to committed rows if reparsing the edited file fails.
+                            clean_candidates.push((path, hash));
+                        }
+                    }
+                    CandidateFile::Indexed => {
+                        clean_candidates.push((path, hash));
+                    }
+                }
+            }
         }
 
-        if !clean.is_empty() {
-            let db_rows = self.file_include_store.get_for_files(&clean).await?;
-            out.extend(db_rows);
+        let mut cache_misses: Vec<(&str, &str)> = Vec::new();
+        if !clean_candidates.is_empty() {
+            let cache = self.file_includes_cache.read().unwrap();
+            for &(path, hash) in &clean_candidates {
+                let key = (path.to_string(), hash.to_string());
+                if let Some(cached) = cache.get(&key) {
+                    out.insert(path.to_string(), cached.clone());
+                } else {
+                    cache_misses.push((path, hash));
+                }
+            }
         }
-        Ok(out)
+
+        if !cache_misses.is_empty() {
+            let db_rows = self.file_include_store.get_for_files(&cache_misses).await?;
+            let mut empty_misses: Vec<(&str, &str)> = Vec::new();
+            {
+                let mut cache = self.file_includes_cache.write().unwrap();
+                if cache.len() + cache_misses.len() > MAX_FILE_INCLUDES_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                for &(path, hash) in &cache_misses {
+                    let list = db_rows.get(path).cloned().unwrap_or_default();
+                    if !list.is_empty() {
+                        cache.insert((path.to_string(), hash.to_string()), list.clone());
+                    } else {
+                        empty_misses.push((path, hash));
+                    }
+                    out.insert(path.to_string(), list);
+                }
+            }
+
+            if !empty_misses.is_empty() {
+                let indexed = self
+                    .processed_file_store
+                    .get_indexed_paths(&empty_misses)
+                    .await?;
+                for &(path, _) in &empty_misses {
+                    if !indexed.contains(path) {
+                        unindexed.insert(path.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(crate::database::include_graph::FileIncludesBatch {
+            includes: out,
+            unindexed,
+        })
     }
 
     /// Record functions named as call arguments.
@@ -5117,6 +5275,104 @@ impl DatabaseManager {
             ),
             None => Vec::new(),
         })
+    }
+
+    /// Compute or return the cached transitive `#include` closure for
+    /// `primary_root` (and optional `caller_file`) at `git_sha`.
+    pub async fn include_closure_for(
+        &self,
+        primary_root: &str,
+        caller_file: &str,
+        arch: Option<&'static str>,
+        partial_header_root: bool,
+        git_sha: &str,
+    ) -> Result<Option<std::sync::Arc<crate::database::include_graph::IncludeClosure>>> {
+        use crate::database::include_graph::compute_include_closure_async;
+
+        if primary_root.is_empty() {
+            return Ok(None);
+        }
+
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let revision = manifest.revision();
+        let overlay_stamp = manifest.overlay_stamp;
+        let tu_key: IncludeClosureKey = (primary_root.to_string(), None, arch);
+
+        // Reuse the TU closure across hops when `caller_file` is already inside it.
+        if let Some(cached) =
+            self.include_closure_memo
+                .read()
+                .unwrap()
+                .get(revision, overlay_stamp, &tu_key)
+        {
+            if cached.contains(caller_file) {
+                return Ok(Some(cached));
+            }
+        }
+
+        let cache_key: IncludeClosureKey = if caller_file == primary_root {
+            tu_key
+        } else {
+            (
+                primary_root.to_string(),
+                Some(caller_file.to_string()),
+                arch,
+            )
+        };
+        if let Some(cached) =
+            self.include_closure_memo
+                .read()
+                .unwrap()
+                .get(revision, overlay_stamp, &cache_key)
+        {
+            return Ok(Some(cached));
+        }
+
+        let mut roots: Vec<String> = vec![primary_root.to_string()];
+        if !caller_file.is_empty() && caller_file != primary_root {
+            roots.push(caller_file.to_string());
+        }
+        if !roots.iter().any(|r| manifest.hash_of(r).is_some()) {
+            return Ok(None);
+        }
+
+        let search_paths = self
+            .include_search_config
+            .read()
+            .unwrap()
+            .resolve_for_arch(arch);
+
+        let manifest_ref = manifest.clone();
+        let mut closure = compute_include_closure_async(
+            &roots,
+            &search_paths,
+            |frontier| {
+                let owned_pairs: Vec<(String, String)> = frontier
+                    .iter()
+                    .filter_map(|path| manifest_ref.hash_of(path).map(|hash| (path.clone(), hash)))
+                    .collect();
+                async move {
+                    let borrowed_pairs: Vec<(&str, &str)> = owned_pairs
+                        .iter()
+                        .map(|(p, h)| (p.as_str(), h.as_str()))
+                        .collect();
+                    self.get_file_includes_with_coverage(&borrowed_pairs, git_sha)
+                        .await
+                }
+            },
+            |p| manifest.hash_of(p).is_some(),
+        )
+        .await?;
+        closure.partial_header_root = partial_header_root;
+
+        let arc = std::sync::Arc::new(closure);
+        self.include_closure_memo.write().unwrap().insert(
+            revision,
+            overlay_stamp,
+            cache_key,
+            arc.clone(),
+        );
+        Ok(Some(arc))
     }
 
     /// Every definition of the name at this commit, with what each calls.

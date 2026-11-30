@@ -10,6 +10,7 @@ pub mod dispatch_sites;
 pub mod file_includes;
 mod functions;
 pub mod globals;
+pub mod include_graph;
 mod lore_date;
 pub mod macro_via;
 pub mod object_macros;

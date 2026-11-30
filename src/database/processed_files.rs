@@ -169,6 +169,65 @@ impl ProcessedFileStore {
         Ok(!results.is_empty() && results[0].num_rows() > 0)
     }
 
+    /// Return paths from `(file, git_file_sha)` that exist in `processed_files`,
+    /// querying in small filtered batches to avoid a full table scan.
+    pub async fn get_indexed_paths(
+        &self,
+        files: &[(&str, &str)],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut indexed = std::collections::HashSet::new();
+        if files.is_empty() {
+            return Ok(indexed);
+        }
+        let table = self
+            .connection
+            .open_table("processed_files")
+            .execute()
+            .await?;
+
+        let expected: std::collections::HashMap<&str, &str> = files.iter().copied().collect();
+        for chunk in files.chunks(32) {
+            let clauses: Vec<String> = chunk
+                .iter()
+                .map(|(path, hash)| {
+                    format!(
+                        "(file = '{}' AND git_file_sha = '{}')",
+                        path.replace('\'', "''"),
+                        hash.replace('\'', "''"),
+                    )
+                })
+                .collect();
+            let filter = clauses.join(" OR ");
+            let batches = table
+                .query()
+                .only_if(filter)
+                .execute()
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            for batch in &batches {
+                let file_col = batch
+                    .column_by_name("file")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let sha_col = batch
+                    .column_by_name("git_file_sha")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                if let (Some(files_arr), Some(shas_arr)) = (file_col, sha_col) {
+                    for row in 0..batch.num_rows() {
+                        if !files_arr.is_null(row) && !shas_arr.is_null(row) {
+                            let path = files_arr.value(row);
+                            let sha = shas_arr.value(row);
+                            if expected.get(path).copied() == Some(sha) {
+                                indexed.insert(path.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(indexed)
+    }
+
     /// Get all processed files for a specific git_sha
     pub async fn get_processed_files_for_git_sha(
         &self,
