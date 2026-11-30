@@ -2,6 +2,7 @@
 pub mod argument_functions;
 pub mod branches;
 pub mod call_edges;
+pub mod callee_resolution;
 pub mod calls;
 mod connection;
 pub mod content;

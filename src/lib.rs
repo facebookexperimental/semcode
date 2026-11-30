@@ -31,6 +31,11 @@ pub mod pages;
 pub mod search;
 
 // Re-export the main types and structs
+pub use database::callee_resolution::{
+    format_candidate_sites, format_resolution_caveats, is_c_header_path, is_c_like_path,
+    is_c_source_path, is_c_static_function, CalleeArm, CalleeResolution, CallerContext,
+    DefinitionId, ForwardResolutionCache, ResolutionCaveat,
+};
 pub use database::include_graph::{
     IncludeClosure, IncludeProfile, IncludeSearchConfig, IncludeSearchPaths, UnresolvedInclude,
 };

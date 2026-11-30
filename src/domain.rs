@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// `Tools` is one value rather than one per binary, and `Host` likewise:
 /// finer granularity can only find more cross-program edges, never fewer, so
 /// the coarse split is a floor rather than an estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Program {
     /// The kernel image and its modules.
     Kernel,
@@ -115,7 +115,7 @@ pub fn unknown_arch_components() -> usize {
 
 /// Where a definition sits. `arch: None` is code with no architecture, which
 /// every architecture of the same program can reach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Domain {
     pub program: Program,
     pub arch: Option<&'static str>,
@@ -168,7 +168,7 @@ impl Domain {
 /// stops the two arguments of an asymmetric relation being swapped, and
 /// gives a renderer a way to tell "generic definition" from "unpinned
 /// query", which are the same `None` otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Context {
     Any,
     In(Domain),
