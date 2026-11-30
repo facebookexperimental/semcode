@@ -1326,13 +1326,21 @@ pub async fn show_registrations(db: &DatabaseManager, name: &str, git_sha: &str)
 pub async fn show_data_accesses_to_writer(
     db: &DatabaseManager,
     name: &str,
+    container: Option<&str>,
     writer: &mut dyn Write,
     git_sha: &str,
 ) -> Result<()> {
-    let found = db
+    let mut found = db
         .find_data_accesses_by_name_git_aware(name, git_sha)
         .await?;
-    writer.write_all(render_data_accesses(&found, name, true).as_bytes())?;
+    if let Some(container) = container {
+        found.retain(|access| access.container_type.as_deref() == Some(container));
+    }
+    let label = match container {
+        Some(container) => format!("{container}::{name}"),
+        None => name.to_string(),
+    };
+    writer.write_all(render_data_accesses(&found, &label, true).as_bytes())?;
     Ok(())
 }
 
@@ -1390,8 +1398,13 @@ pub fn render_data_accesses(found: &[crate::types::DataAccess], name: &str, colo
     out
 }
 
-pub async fn show_data_accesses(db: &DatabaseManager, name: &str, git_sha: &str) -> Result<()> {
-    show_data_accesses_to_writer(db, name, &mut stdout(), git_sha).await
+pub async fn show_data_accesses(
+    db: &DatabaseManager,
+    name: &str,
+    container: Option<&str>,
+    git_sha: &str,
+) -> Result<()> {
+    show_data_accesses_to_writer(db, name, container, &mut stdout(), git_sha).await
 }
 
 /// Where to look, as one line: role and place, in the order stored.
