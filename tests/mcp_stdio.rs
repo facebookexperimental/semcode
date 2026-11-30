@@ -159,12 +159,13 @@ fn run(command: &mut std::process::Command) {
     assert!(status.success(), "{command:?} failed");
 }
 
-/// A one-commit repository with its `main` branch indexed.
-fn indexed_repo() -> tempfile::TempDir {
+/// Index `main`, then advance it while leaving the checkout at the indexed commit.
+fn indexed_repo() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
-        run(isolated(&mut std::process::Command::new("git"))
+        let mut command = std::process::Command::new("git");
+        isolated(&mut command)
             .args(args)
             .current_dir(repo)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -172,12 +173,16 @@ fn indexed_repo() -> tempfile::TempDir {
             .env("GIT_AUTHOR_NAME", "Semcode Test")
             .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
             .env("GIT_COMMITTER_NAME", "Semcode Test")
-            .env("GIT_COMMITTER_EMAIL", "semcode@example.com"));
+            .env("GIT_COMMITTER_EMAIL", "semcode@example.com");
+        command
     };
     std::fs::write(repo.join("main.c"), "int main(void)\n{\n\treturn 0;\n}\n").unwrap();
-    git(&["init", "-q", "--initial-branch=main"]);
-    git(&["add", "main.c"]);
-    git(&["commit", "-q", "-m", "init"]);
+    run(&mut git(&["init", "-q", "--initial-branch=main"]));
+    run(&mut git(&["add", "main.c"]));
+    run(&mut git(&["commit", "-q", "-m", "init"]));
+    let head = git(&["rev-parse", "HEAD"]).output().unwrap();
+    assert!(head.status.success(), "git rev-parse HEAD failed");
+    let indexed_commit = String::from_utf8(head.stdout).unwrap().trim().to_owned();
     run(isolated(&mut std::process::Command::new(env!(
         "CARGO_BIN_EXE_semcode-index"
     )))
@@ -190,7 +195,15 @@ fn indexed_repo() -> tempfile::TempDir {
     .args(["--branch", "main", "--update-branches"])
     .stdout(Stdio::null())
     .stderr(Stdio::null()));
-    dir
+    run(&mut git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "advance main",
+    ]));
+    run(&mut git(&["switch", "-q", "--detach", &indexed_commit]));
+    (dir, indexed_commit)
 }
 
 #[tokio::test]
@@ -210,28 +223,35 @@ async fn initialize_negotiates_the_client_version() {
 
 #[tokio::test]
 async fn lists_and_calls_list_branches() {
-    let mut server = Server::start_in(indexed_repo(), Transport::Pipes);
+    let (repo, indexed_commit) = indexed_repo();
+    let mut server = Server::start_in(repo, Transport::Pipes);
     server.initialize("2025-06-18").await;
 
     let tools = server.request(1, "tools/list", json!({})).await;
-    let names: Vec<&str> = tools["result"]["tools"]
+    let list_branches = tools["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    assert!(names.contains(&"list_branches"), "{names:?}");
+        .find(|tool| tool["name"] == "list_branches")
+        .expect("list_branches is missing from tools/list");
+    let output_schema = &list_branches["outputSchema"];
+    assert_eq!(output_schema["required"], json!(["version", "branches"]));
+    assert_eq!(output_schema["properties"]["version"]["const"], 1);
+    assert_eq!(
+        output_schema["properties"]["branches"]["items"]["required"],
+        json!(["name", "commit"])
+    );
 
     let reply = server
         .request(2, "tools/call", json!({"name": "list_branches"}))
         .await;
     assert!(reply.get("error").is_none(), "{reply}");
-    assert!(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("main ("),
-        "{reply}"
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("main ("), "{reply}");
+    assert!(text.contains("Status: outdated"), "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"],
+        json!({"version": 1, "branches": [{"name": "main", "commit": indexed_commit}]})
     );
 
     // End of input ends the server.
