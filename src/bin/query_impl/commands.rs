@@ -1579,16 +1579,24 @@ pub async fn handle_command(
                 show_registrations(db, &name, &git_sha).await?;
             }
         }
-        "data-accesses" => {
+        "accesses" => {
             let (parsed_parts, _verbose) = parse_verbose_flag(&parts);
 
-            if parsed_parts.len() < 2 {
-                println!("{}", "Usage: data-accesses [--git <sha>] <name>".red());
+            if parsed_parts.len() < 2 || parsed_parts.len() > 3 {
+                println!(
+                    "{}",
+                    "Usage: accesses [--git <sha>] [<container>] <name>".red()
+                );
                 println!("  Show every recorded access of named data");
-                println!("  Example: data-accesses ki_complete");
+                println!("  Example: accesses ki_complete");
+                println!("  Example: accesses page flags");
             } else {
-                let name = parsed_parts[1..].join(" ");
-                show_data_accesses(db, &name, &git_sha).await?;
+                let (container, name) = if parsed_parts.len() == 3 {
+                    (Some(parsed_parts[1]), parsed_parts[2].to_string())
+                } else {
+                    (None, parsed_parts[1].to_string())
+                };
+                show_data_accesses(db, &name, container, &git_sha).await?;
             }
         }
         "calls" => {

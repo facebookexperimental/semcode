@@ -45,7 +45,7 @@ fn print_command_help() {
     );
     println!(
         "  {} <name>   - Show every recorded access of named data",
-        "data-accesses".yellow()
+        "accesses".yellow()
     );
     println!(
         "  {} <name>           - Show complete callchain for <name>",
@@ -334,6 +334,10 @@ pub fn print_welcome_message_with_model(
     println!(
         "  {} <name>                     # Show complete call graph",
         "callchain".yellow()
+    );
+    println!(
+        "  {} <name>                      # Show accesses of named data",
+        "accesses".yellow()
     );
     println!(
         "  {} <pattern>                        # Search function bodies with regex",

@@ -202,7 +202,7 @@ async fn show_command_lists_every_touch() {
     let git_sha = git::get_git_sha(dir.path()).unwrap().unwrap();
 
     let mut out = Vec::new();
-    semcode::callchain::show_data_accesses_to_writer(&db, "x", &mut out, &git_sha)
+    semcode::callchain::show_data_accesses_to_writer(&db, "x", None, &mut out, &git_sha)
         .await
         .unwrap();
     let text = String::from_utf8(out).unwrap();
@@ -214,13 +214,78 @@ async fn show_command_lists_every_touch() {
     }
 
     let mut empty = Vec::new();
-    semcode::callchain::show_data_accesses_to_writer(&db, "no_such_name", &mut empty, &git_sha)
-        .await
-        .unwrap();
+    semcode::callchain::show_data_accesses_to_writer(
+        &db,
+        "no_such_name",
+        None,
+        &mut empty,
+        &git_sha,
+    )
+    .await
+    .unwrap();
     let empty_text = String::from_utf8(empty).unwrap();
     assert!(
         empty_text.contains("no recorded access"),
         "empty answer says so:\n{empty_text}"
+    );
+}
+
+#[tokio::test]
+async fn show_command_honours_the_container_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = index_fixture(dir.path()).await;
+    let git_sha = git::get_git_sha(dir.path()).unwrap().unwrap();
+
+    // One more touch of `x`, through another container: same file and
+    // commit so the revision filter keeps it, another byte offset so
+    // the merge key treats it as its own row.
+    let mut other = db.find_data_accesses_by_name("x").await.unwrap().remove(0);
+    other.container_type = Some("other".to_string());
+    other.byte_start += 1;
+    other.line += 1;
+    db.insert_data_accesses(vec![other]).await.unwrap();
+
+    let mut out = Vec::new();
+    semcode::callchain::show_data_accesses_to_writer(&db, "x", Some("other"), &mut out, &git_sha)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    // Same paint-boundary strip as below: owner and name paint separately.
+    fn plain(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c2 in chars.by_ref() {
+                    if c2 == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let text = plain(&text);
+    assert!(
+        text.contains("other::x"),
+        "filtered answer names the container:\n{text}"
+    );
+    assert!(
+        !text.contains("point::x"),
+        "other containers are filtered out:\n{text}"
+    );
+
+    let mut both = Vec::new();
+    semcode::callchain::show_data_accesses_to_writer(&db, "x", None, &mut both, &git_sha)
+        .await
+        .unwrap();
+    let both_text = String::from_utf8(both).unwrap();
+    let both_text = plain(&both_text);
+    assert!(
+        both_text.contains("other::x") && both_text.contains("point::x"),
+        "no filter lists both:\n{both_text}"
     );
 }
 
