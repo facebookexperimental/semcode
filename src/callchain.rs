@@ -1329,56 +1329,65 @@ pub async fn show_data_accesses_to_writer(
     writer: &mut dyn Write,
     git_sha: &str,
 ) -> Result<()> {
-    writeln!(writer, "Finding accesses of data {}", name.cyan())?;
-
     let found = db
         .find_data_accesses_by_name_git_aware(name, git_sha)
         .await?;
+    writer.write_all(render_data_accesses(&found, name, true).as_bytes())?;
+    Ok(())
+}
 
+/// The same answer as text, uncolored for clients that are not terminals.
+pub fn render_data_accesses(found: &[crate::types::DataAccess], name: &str, color: bool) -> String {
+    let paint = |text: &str, style: &str| -> String {
+        if !color {
+            return text.to_owned();
+        }
+        match style {
+            "info" => text.yellow().to_string(),
+            "head" => text.bold().green().to_string(),
+            "dim" => text.bright_black().to_string(),
+            _ => text.cyan().to_string(),
+        }
+    };
+
+    let mut out = format!("Finding accesses of data {}\n", paint(name, "name"));
     if found.is_empty() {
-        writeln!(
-            writer,
-            "{} no recorded access touches {}",
-            "Info:".yellow(),
+        out.push_str(&format!(
+            "{} no recorded access touches {}\n",
+            paint("Info:", "info"),
             name
-        )?;
-        return Ok(());
+        ));
+        return out;
     }
 
-    let header = format!("\n{}", "=== Data accesses ===".bold().green());
-    writeln!(writer, "{header}")?;
-    writeln!(writer, "{} places touch it:", found.len())?;
+    out.push_str(&format!("\n{}\n", paint("=== Data accesses ===", "head")));
+    out.push_str(&format!("{} places touch it:\n", found.len()));
 
     for (i, access) in found.iter().enumerate() {
         let owner = access
             .container_type
             .as_deref()
-            .map(|t| format!("{}::", t.cyan()))
+            .map(|t| format!("{}::", paint(t, "name")))
             .unwrap_or_default();
         let where_in = if access.caller_name.is_empty() {
             String::new()
         } else {
-            format!(" in {}", access.caller_name)
+            paint(&format!(" in {}", access.caller_name), "dim")
         };
-        writeln!(
-            writer,
-            "  {}. {}{} {} at {}:{}{} [{}]",
-            (i + 1).to_string().yellow(),
+        out.push_str(&format!(
+            "  {}. {}{} {} at {}:{}{} [{}]\n",
+            paint(&(i + 1).to_string(), "info"),
             owner,
-            access.name.cyan(),
+            paint(&access.name, "name"),
             access.access.as_str(),
-            access.file_path.bright_black(),
+            paint(&access.file_path, "dim"),
             access.line,
-            where_in.bright_black(),
-            access
-                .receiver_expr
-                .as_deref()
-                .unwrap_or_default()
-                .bright_black()
-        )?;
+            where_in,
+            paint(access.receiver_expr.as_deref().unwrap_or_default(), "dim")
+        ));
     }
 
-    Ok(())
+    out
 }
 
 pub async fn show_data_accesses(db: &DatabaseManager, name: &str, git_sha: &str) -> Result<()> {

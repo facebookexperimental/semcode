@@ -325,3 +325,128 @@ async fn awkward_names_still_match() {
     let found = db.find_data_accesses_by_name("o'brien").await.unwrap();
     assert_eq!(found.len(), 1, "quote matches escaped");
 }
+
+/// One `tools/call` round trip against a scratch MCP server.
+async fn mcp_tool_call(dir: &Path, id: u64, tool: &str, arguments: serde_json::Value) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+    use tokio::time::{timeout, Duration};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_semcode-mcp"))
+        .arg("--database")
+        .arg(dir.join(".semcode.db"))
+        .arg("--git-repo")
+        .arg(dir)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // The rmcp server speaks a versioned protocol: shake hands first,
+    // at a version old enough that tool calls carry no `_meta`.
+    // Without this the server answers every call with invalid_params.
+    let hello = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "data_accesses_pipeline", "version": "0"},
+        }
+    });
+    stdin
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let line = timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .expect("no reply")
+            .unwrap()
+            .unwrap();
+        if line.contains("\"id\":0") {
+            assert!(!line.contains("\"error\""), "{line}");
+            break;
+        }
+    }
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}
+    });
+    stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .unwrap();
+    // The server emits log notifications before the tool result: read
+    // until the reply carrying our id arrives.
+    let id_tag = format!("\"id\":{id}");
+    loop {
+        let line = timeout(Duration::from_secs(60), lines.next_line())
+            .await
+            .expect("no reply")
+            .unwrap()
+            .unwrap();
+        if line.contains(&id_tag) {
+            return line;
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_find_data_accesses_lists_every_touch() {
+    let dir = tempfile::tempdir().unwrap();
+    let _db = index_fixture(dir.path()).await;
+
+    let reply = mcp_tool_call(
+        dir.path(),
+        7,
+        "find_data_accesses",
+        serde_json::json!({"name": "x"}),
+    )
+    .await;
+    for caller in ["get_x", "addr_x", "bump", "use_both"] {
+        assert!(reply.contains(caller), "lists {caller}:\n{reply}");
+    }
+    assert!(
+        reply.contains("Finding accesses of data x"),
+        "echoes the queried name:\n{reply}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_find_data_accesses_unknown_arch_is_a_clean_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let _db = index_fixture(dir.path()).await;
+
+    let reply = mcp_tool_call(
+        dir.path(),
+        8,
+        "find_data_accesses",
+        serde_json::json!({"name": "x", "scope": {"arch": "mips"}}),
+    )
+    .await;
+    assert!(reply.contains("mips"), "echoes the bad arch:\n{reply}");
+    assert!(
+        reply.contains("architecture"),
+        "says what is wrong:\n{reply}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_find_data_accesses_empty_answer_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let _db = index_fixture(dir.path()).await;
+
+    let reply = mcp_tool_call(
+        dir.path(),
+        9,
+        "find_data_accesses",
+        serde_json::json!({"name": "no_such_name"}),
+    )
+    .await;
+    assert!(
+        reply.contains("no recorded access"),
+        "empty answer says so:\n{reply}"
+    );
+}
