@@ -773,7 +773,32 @@ async fn mcp_show_calls(
                 .get(function_name)
                 .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
                 .unwrap_or_default();
-            if calls.is_empty() && typed.is_empty() {
+            // Handed functions count as callees: resolve them before the
+            // info line below, which is only true when every list,
+            // including this one, comes back empty. Only the macro
+            // meaning of the name resolves here: a function sharing the
+            // spelling keeps its own answer. The handover walks the
+            // requested scope where pinned, so its roots, sites, and
+            // proofs all answer about one build; unscoped it walks the
+            // picked definition's build, like the direct list above.
+            let handover_pin = match pin {
+                Context::Any => subject_context,
+                pinned => pinned,
+            };
+            let handover_shown = if is_macro {
+                semcode::callchain::write_macro_handover(
+                    db,
+                    git_sha,
+                    function_name,
+                    handover_pin,
+                    &mut buffer,
+                    false,
+                )
+                .await?
+            } else {
+                false
+            };
+            if calls.is_empty() && typed.is_empty() && !handover_shown {
                 writeln!(
                     buffer,
                     "Info: {entity_type} '{function_name}' doesn't call any other functions{}",

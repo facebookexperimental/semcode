@@ -69,6 +69,11 @@ function-like macros.
   - scope: answer about that scope's definition, e.g. `{"arch": "x86"}`
   - also lists calls through a typed receiver under Dispatches, naming the
     owner's member definition the receiver type addresses
+  - a queried macro lists the functions its live sites hand it under Via
+    Macros, with the site evidence for each; when more than 10 handovers
+    resolve, 10 render beside the total; a note warns that only sites
+    passing an argument the index can reduce to a function name are
+    listed, rendering alone where live sites pass only other arguments
 **find_callchain**: complete call chain (forward and reverse)
   - name: function or macro to search
   - scope: start the chain at that scope's definition; every hop is then

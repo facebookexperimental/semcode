@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use crate::database::macro_via::TruncCause;
 use crate::types::Handover;
 use crate::{DatabaseManager, FunctionInfo};
 use anstream::stdout;
@@ -1470,6 +1471,102 @@ fn write_callees_per_definition(
     Ok(())
 }
 
+/// Handover legs for a queried macro: the functions its live sites hand
+/// it, with the site evidence the chain shows one level down. One
+/// snapshot serves the run; the page cuts at 10 legs with the total
+/// beside it. Returns whether anything rendered, so the
+/// empty-answer gate counts legs alongside direct calls. Shared by the
+/// REPL and MCP `calls` surfaces; `color` picks terminal styling.
+pub async fn write_macro_handover(
+    db: &DatabaseManager,
+    git_sha: &str,
+    name: &str,
+    pin: crate::domain::Context,
+    writer: &mut dyn Write,
+    color: bool,
+) -> Result<bool> {
+    use crate::database::macro_via;
+    let snapshot = macro_via::snapshot_for(db, git_sha).await?;
+    let result = forward_handover_core(db, &snapshot, pin, name).await?;
+    let rendered = render_macro_handover(&result, color);
+    snapshot.dump_stats(
+        &format!("calls_handover:{name}"),
+        snapshot.rescans.borrow().len(),
+    );
+    match rendered {
+        None => Ok(false),
+        Some(text) => {
+            writer.write_all(text.as_bytes())?;
+            Ok(true)
+        }
+    }
+}
+
+/// Render one handover result as the `calls` section text: `None` where
+/// nothing rendered (no legs, no cuts, no unresolvable sites), so the
+/// empty-answer gate still fires. A cut with no legs renders its markers
+/// alone: the walk tripped, so claiming no calls would lie. Live sites
+/// with no resolvable actual render the "Note:" line alone, for the
+/// same reason. Pure, so the page, the markers, and the cause-only and
+/// note-only shapes pin in unit tests.
+fn render_macro_handover(result: &HandoverResult, color: bool) -> Option<String> {
+    if result.legs.is_empty() && result.causes.is_empty() && !result.unresolved_sites {
+        return None;
+    }
+    // Normalize this function's own input, so every caller — core or
+    // test — renders the same page whatever order the legs arrived in.
+    let mut legs = result.legs.clone();
+    legs.sort_by(crate::database::macro_via::ForwardLeg::cmp_display);
+    crate::database::macro_via::dedup_legs(&mut legs);
+    let (shown, display_cut) = cap_handover_legs(&legs);
+    // One styling decision for both surfaces: the REPL colors parts the
+    // way the chain's first level does, MCP prints plain into JSON.
+    let ink = |text: &str, styled: fn(&str) -> String| -> String {
+        if color {
+            styled(text)
+        } else {
+            text.to_string()
+        }
+    };
+    let mut text = String::new();
+    text.push_str(&format!(
+        "\n{}\n",
+        ink("=== Via Macros ===", |s| s.bold().green().to_string())
+    ));
+    for (actual, site_file, site_line, via, guard) in &shown {
+        let guard_text = if guard.is_empty() {
+            String::new()
+        } else {
+            format!(" [{guard}]")
+        };
+        text.push_str(&format!(
+            "  └─ {} ({}:{}) {}{}\n",
+            ink(actual, |s| s.bright_black().to_string()),
+            ink(site_file, |s| s.bright_black().to_string()),
+            ink(&site_line.to_string(), |s| s.bright_black().to_string()),
+            ink(via, |s| s.yellow().to_string()),
+            ink(&guard_text, |s| s.yellow().to_string()),
+        ));
+    }
+    for marker in handover_cause_markers(&result.causes) {
+        text.push_str(&format!("  └─ {marker}\n"));
+    }
+    if display_cut {
+        text.push_str(&format!(
+            "  └─ showing {} of {}\n",
+            shown.len(),
+            result.total
+        ));
+    }
+    if !result.legs.is_empty() || result.unresolved_sites {
+        text.push_str(&format!(
+            "{} only sites passing an argument the index can reduce to a function name are listed.\n",
+            ink("Note:", |s| s.yellow().to_string()),
+        ));
+    }
+    Some(text)
+}
+
 pub async fn show_callees_to_writer(
     db: &DatabaseManager,
     name: &str,
@@ -1505,6 +1602,12 @@ pub async fn show_callees_to_writer(
                 )?;
             }
 
+            // A macro's answer includes the functions its sites hand it;
+            // the CLI answers every definition, so a function sharing
+            // the spelling answers alongside.
+            let handover_shown =
+                write_macro_handover(db, git_sha, name, crate::domain::Context::Any, writer, true)
+                    .await?;
             // Every definition, not the one a heuristic prefers: a name with
             // more than one definition has more than one answer, and picking
             // silently reports a caller nobody asked about.
@@ -1550,7 +1653,7 @@ pub async fn show_callees_to_writer(
                 .get(name)
                 .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
                 .unwrap_or_default();
-            if callees.is_empty() && typed.is_empty() {
+            if callees.is_empty() && typed.is_empty() && !handover_shown {
                 let info_msg = format!(
                     "{} Function '{}' doesn't call any other functions",
                     "Info:".yellow(),
@@ -2579,7 +2682,7 @@ async fn annotate_node_with_via(
                 }
                 node.children.push(handover);
             }
-            if closure.truncated {
+            if closure.truncated() {
                 node.children.push(CallNode::named(
                     "... (forward legs truncated by work limit)",
                 ));
@@ -2668,14 +2771,272 @@ pub async fn caller_level_edges(
     Ok((true, edges))
 }
 
+/// One display-ready handover leg: the actual handed, its site file and
+/// line, the via text, and the site guard.
+pub type ForwardLegDisplay = (String, String, u32, String, String);
+
+/// What one handover run proved: the section's legs, their exact total,
+/// why the walk cut short, and whether some live site has no resolvable
+/// actual. The total counts each unique leg once; under an early cut
+/// legs are missing, so those markers say lower bounds. Display caps
+/// apply on top, per surface.
+struct HandoverResult {
+    legs: Vec<crate::database::macro_via::ForwardLeg>,
+    total: usize,
+    causes: Vec<TruncCause>,
+    /// Whether some live site has no resolvable actual: that site
+    /// passes nothing the index can reduce, so the page warns instead
+    /// of claiming no calls.
+    unresolved_sites: bool,
+}
+
+/// Handover legs for one callee name at every live site, before the
+/// display page cuts them: the core behind the `calls` section. One
+/// snapshot per caller; callers share it rather than re-arming one per
+/// macro.
+async fn forward_handover_core(
+    db: &DatabaseManager,
+    snapshot: &crate::database::macro_via::ViaSnapshot,
+    pin: crate::domain::Context,
+    callee_name: &str,
+) -> Result<HandoverResult> {
+    use crate::database::macro_via;
+    // The section's legs come from one normalized projection: every
+    // row's walk contributes its fully ordered and deduped legs, merged
+    // and normalized again. The total counts each leg once; only the
+    // display page cuts, at ten legs. The callchain display reads the
+    // walk's own per-row lists instead.
+    let mut legs = Vec::new();
+    let mut causes = Vec::new();
+    for m in handover_root_rows(db, snapshot, callee_name, pin).await? {
+        let mut visited = std::collections::HashSet::new();
+        let subst = std::collections::HashMap::new();
+        let closure =
+            macro_via::forward_closure(db, snapshot, &m, pin, &mut visited, &subst).await?;
+        legs.extend(closure.unique_legs);
+        for cause in &closure.causes {
+            // The walk's leg-cap cut applies to its own per-row list
+            // only; the section counts the normalized projection
+            // instead, so the cause stays out here.
+            if *cause != TruncCause::LegCap {
+                macro_via::push_cause(&mut causes, *cause);
+            }
+        }
+    }
+    // A pinned build answers from its own sites. The walk already
+    // skips those sites; this assert catches a future site scan that
+    // forgets the guard instead of silently hiding its legs.
+    if let crate::domain::Context::In(eff) = pin {
+        debug_assert!(legs
+            .iter()
+            .all(|leg| macro_via::site_admitted_for_build(&leg.site_file, eff)));
+    }
+    legs.sort_by(macro_via::ForwardLeg::cmp_display);
+    macro_via::dedup_legs(&mut legs);
+    // The total counts the full projection; only the display page cuts,
+    // at ten legs. The walk still backstops its own list at the shared
+    // leg cap for the callchain surfaces.
+    let total = legs.len();
+    let unresolved_sites = if legs.is_empty() && causes.is_empty() {
+        macro_handover_has_unresolved_sites(db, snapshot, pin, callee_name).await?
+    } else {
+        false
+    };
+    // A spent snapshot cut work somewhere above — including inside the
+    // unresolved probe, which charges per candidate site: a spent budget
+    // always names itself, even beside another cause.
+    if snapshot.exhausted() {
+        macro_via::push_cause(&mut causes, TruncCause::Budget);
+    }
+    Ok(HandoverResult {
+        legs,
+        total,
+        causes,
+        unresolved_sites,
+    })
+}
+
+/// Whether some live call site has no resolvable actual: the page
+/// warns instead of claiming no calls. A site is covered where some
+/// definition has a row the walk could attempt — non-bundle actual,
+/// invoked position, current revision, and a site the walk engages
+/// (the execution proof, so a dropped slot never covers). Rows the
+/// later proofs rejected still cover: the walk tried them seriously
+/// and proved no handover, so silence holds. Coverage is per file and
+/// line: a covered invocation hides a rowless one on the same line
+/// only where the recorded row engages. Dirty sites with resolvable
+/// actuals count only committed rows; the overlay's verdicts stay the
+/// walk's business. Macros invoking no parameter anywhere stay silent.
+/// Row scans are free but every executes proof and use-site candidate
+/// charges, so a spent budget still surfaces through the fallback
+/// below. Runs only where no legs and no cuts rendered, so the common
+/// path pays nothing for it.
+async fn macro_handover_has_unresolved_sites(
+    db: &DatabaseManager,
+    snapshot: &crate::database::macro_via::ViaSnapshot,
+    pin: crate::domain::Context,
+    callee_name: &str,
+) -> Result<bool> {
+    use crate::database::macro_via;
+    use std::collections::HashSet;
+    let rows = handover_root_rows(db, snapshot, callee_name, pin).await?;
+    let mut any_invoked = false;
+    let mut covered: HashSet<(String, u32)> = HashSet::new();
+    let mut sites: HashSet<(String, u32)> = HashSet::new();
+    // Argument rows are name-wide: query once, filter positions per
+    // definition in the helper below.
+    let arg_rows = db.argument_rows_for_callee(callee_name).await?;
+    for m in &rows {
+        let invoked = macro_via::invoked_params(db, snapshot, m, pin).await?;
+        if invoked.is_empty() {
+            continue;
+        }
+        any_invoked = true;
+        for site in covered_sites_for_row(db, snapshot, m, &invoked, &arg_rows, pin).await? {
+            covered.insert(site);
+        }
+        for (site_file, site_line) in macro_via::macro_use_sites(db, snapshot, m, pin).await? {
+            sites.insert((site_file, site_line));
+        }
+    }
+    Ok(any_invoked && sites.iter().any(|site| !covered.contains(site)))
+}
+
+/// Sites with a row the walk could attempt for one definition, by
+/// file and line. Shared with no other caller. It repeats the walk's
+/// checks — bundle, build, position, revision, execution — and must
+/// stay in step with `forward_legs_for_row`.
+async fn covered_sites_for_row(
+    db: &DatabaseManager,
+    snapshot: &crate::database::macro_via::ViaSnapshot,
+    m: &crate::types::FunctionInfo,
+    invoked: &[(String, u32)],
+    arg_rows: &[crate::types::ArgumentFunction],
+    pin: crate::domain::Context,
+) -> Result<std::collections::HashSet<(String, u32)>> {
+    use crate::database::macro_via;
+    let mut covered = std::collections::HashSet::new();
+    for row in arg_rows {
+        if row.target == macro_via::BUNDLE_MARKER {
+            continue;
+        }
+        // A pinned build never reaches other builds' sites: skip
+        // before proving anything there.
+        if macro_via::site_out_of_build(pin, &row.file_path) {
+            continue;
+        }
+        if macro_via::proved_position(invoked, m, row.argument_index).is_none() {
+            continue;
+        }
+        if !macro_via::row_belongs(snapshot, &row.file_path, &row.git_file_hash) {
+            continue;
+        }
+        // The walk engages the site before proving anything there; a
+        // dropped slot never covers, even with a recorded row.
+        if !macro_via::site_executes(
+            db,
+            snapshot,
+            pin,
+            &row.file_path,
+            row.line,
+            row.argument_index,
+            &m.name,
+            &row.enclosing_function,
+            &row.target,
+        )
+        .await?
+        {
+            continue;
+        }
+        covered.insert((row.file_path.clone(), row.line));
+    }
+    Ok(covered)
+}
+
+/// Root definitions a handover query walks: every definition unpinned,
+/// only the pinned build's under a scope. Shared by the section core
+/// and the unresolved probe so the two never walk different roots.
+async fn handover_root_rows(
+    db: &DatabaseManager,
+    snapshot: &crate::database::macro_via::ViaSnapshot,
+    name: &str,
+    pin: crate::domain::Context,
+) -> Result<Vec<crate::types::FunctionInfo>> {
+    use crate::database::macro_via;
+    let rows = macro_via::macro_rows_for(db, snapshot, name).await?;
+    Ok(match pin {
+        crate::domain::Context::Any => rows,
+        crate::domain::Context::In(eff) => macro_via::defs_for_build(&rows, eff)
+            .into_iter()
+            .cloned()
+            .collect(),
+    })
+}
+
+/// Marker lines for handover cuts, one per cause. Each cut the section
+/// renders hides legs, so their markers say lower bounds — and only a
+/// spent budget may claim a work limit. The leg-limit arm never renders
+/// under `calls` (the section drops that cause); it exists because the
+/// match must cover every cause.
+fn handover_cause_markers(causes: &[TruncCause]) -> Vec<String> {
+    causes
+        .iter()
+        .map(|cause| match cause {
+            TruncCause::Depth => {
+                "forward legs truncated by nesting limit; counts are lower bounds".to_string()
+            }
+            TruncCause::LegCap => "forward legs truncated by leg limit".to_string(),
+            TruncCause::Budget => {
+                "forward legs truncated by work limit; counts are lower bounds".to_string()
+            }
+            TruncCause::Cycle => {
+                "forward legs truncated at a macro cycle; counts are lower bounds".to_string()
+            }
+            TruncCause::FanOut => {
+                "forward legs truncated by fan-out limit; counts are lower bounds".to_string()
+            }
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Cap proved legs for display: at most 10 render, with whether the page
+/// itself cut. The walk's own cuts ride in `causes`, separately.
+fn cap_handover_legs(
+    legs: &[crate::database::macro_via::ForwardLeg],
+) -> (Vec<ForwardLegDisplay>, bool) {
+    let mut out = Vec::new();
+    let mut display_cut = false;
+    for leg in legs {
+        if out.len() >= 10 {
+            display_cut = true;
+            break;
+        }
+        out.push((
+            leg.actual.clone(),
+            leg.site_file.clone(),
+            leg.site_line,
+            format!("via {}", leg.chain_text()),
+            leg.site_guard.clone(),
+        ));
+    }
+    (out, display_cut)
+}
+
+/// Whether a handover run cut short: any walk cause or a display-page
+/// cut each read as truncated to the callchain surfaces. Pure, so the
+/// mapping pins in a unit test instead of an index.
+fn handover_truncated(causes: &[TruncCause], display_cut: bool) -> bool {
+    !causes.is_empty() || display_cut
+}
+
 /// Forward handover display legs for one callee name: `(actual, site file,
 /// site line, via text, site guard)`, capped. Shared by the REPL and MCP
 /// callchain displays; empty where the callee is no macro or invokes no
-/// parameter.
-/// One forward handover for display: the actual handed, its site, the via
-/// chain, and the site guard.
-pub type ForwardLegDisplay = (String, String, u32, String, String);
-
+/// parameter. Every cause maps to the one truncated boolean these
+/// surfaces read. Reads the walk's own per-row lists, not the `calls`
+/// page's normalized projection: this output is exactly the walk's.
 pub async fn forward_handover_display(
     db: &DatabaseManager,
     git_sha: &str,
@@ -2683,9 +3044,9 @@ pub async fn forward_handover_display(
 ) -> Result<(Vec<ForwardLegDisplay>, usize, bool)> {
     use crate::database::macro_via;
     let snapshot = macro_via::snapshot_for(db, git_sha).await?;
-    let mut out: Vec<ForwardLegDisplay> = Vec::new();
+    let mut legs = Vec::new();
     let mut total = 0usize;
-    let mut truncated = false;
+    let mut causes = Vec::new();
     for m in macro_via::macro_rows_for(db, &snapshot, callee_name).await? {
         let mut visited = std::collections::HashSet::new();
         let subst = std::collections::HashMap::new();
@@ -2698,23 +3059,19 @@ pub async fn forward_handover_display(
             &subst,
         )
         .await?;
-        truncated = truncated || closure.truncated;
         total += closure.total_legs;
-        for leg in closure.legs {
-            if out.len() >= 10 {
-                truncated = true;
-                break;
-            }
-            out.push((
-                leg.actual.clone(),
-                leg.site_file.clone(),
-                leg.site_line,
-                format!("via {}", leg.chain_text()),
-                leg.site_guard.clone(),
-            ));
+        for cause in &closure.causes {
+            macro_via::push_cause(&mut causes, *cause);
         }
+        legs.extend(closure.legs);
     }
-    let truncated = truncated || snapshot.exhausted();
+    // A spent snapshot cut work somewhere above: a spent budget always
+    // names itself, even beside another cause.
+    if snapshot.exhausted() {
+        macro_via::push_cause(&mut causes, TruncCause::Budget);
+    }
+    let (out, display_cut) = cap_handover_legs(&legs);
+    let truncated = handover_truncated(&causes, display_cut);
     snapshot.dump_stats(
         &format!("forward_handover:{callee_name}"),
         snapshot.rescans.borrow().len(),
@@ -2814,5 +3171,205 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("voluntary_side"), "{text}");
+    }
+
+    /// Cause markers say what cut the walk, each pinned as a complete
+    /// string: only a spent budget may claim a work limit, and cuts
+    /// that hide legs say lower bounds. Depth and fan-out pin here:
+    /// Depth never trips under `calls` (nothing re-enters the closure),
+    /// and no small tree trips fan-out: the fan-out cut needs a pack
+    /// forwarded as the bundle marker where a 65th recorded actual
+    /// follows 64 named ones. A mutation of any text goes red.
+    #[test]
+    fn handover_cause_markers_are_truthful() {
+        use super::handover_cause_markers;
+        use crate::database::macro_via::TruncCause;
+        assert_eq!(
+            handover_cause_markers(&[TruncCause::Budget]),
+            ["forward legs truncated by work limit; counts are lower bounds"]
+        );
+        assert_eq!(
+            handover_cause_markers(&[TruncCause::Depth]),
+            ["forward legs truncated by nesting limit; counts are lower bounds"]
+        );
+        assert_eq!(
+            handover_cause_markers(&[TruncCause::LegCap]),
+            ["forward legs truncated by leg limit"]
+        );
+        assert_eq!(
+            handover_cause_markers(&[TruncCause::Cycle]),
+            ["forward legs truncated at a macro cycle; counts are lower bounds"]
+        );
+        assert_eq!(
+            handover_cause_markers(&[TruncCause::FanOut]),
+            ["forward legs truncated by fan-out limit; counts are lower bounds"]
+        );
+        assert!(handover_cause_markers(&[]).is_empty());
+    }
+
+    /// Every walk cut and a display-page cut each read as truncated,
+    /// and only those do. A mutation of the mapping changes the
+    /// callchain surfaces' truncation bit.
+    #[test]
+    fn handover_truncated_maps_every_cut() {
+        use super::handover_truncated;
+        use crate::database::macro_via::TruncCause;
+        for cause in [
+            TruncCause::Depth,
+            TruncCause::LegCap,
+            TruncCause::Budget,
+            TruncCause::Cycle,
+            TruncCause::FanOut,
+        ] {
+            assert!(handover_truncated(&[cause], false), "{cause:?}");
+        }
+        assert!(handover_truncated(&[], true));
+        assert!(!handover_truncated(&[], false));
+    }
+
+    fn handover_leg(
+        actual: &str,
+        site_file: &str,
+        site_line: u32,
+    ) -> crate::database::macro_via::ForwardLeg {
+        handover_leg_at(actual, site_file, site_line, "f", 0)
+    }
+
+    fn handover_leg_at(
+        actual: &str,
+        site_file: &str,
+        site_line: u32,
+        param: &str,
+        position: u32,
+    ) -> crate::database::macro_via::ForwardLeg {
+        crate::database::macro_via::ForwardLeg {
+            macro_name: "M".to_string(),
+            macro_file: "m.h".to_string(),
+            macro_line: 1,
+            macro_guard: None,
+            param: param.to_string(),
+            position,
+            actual: actual.to_string(),
+            site_file: site_file.to_string(),
+            site_line,
+            site_guard: String::new(),
+            outer: None,
+        }
+    }
+
+    fn handover_result(
+        legs: Vec<crate::database::macro_via::ForwardLeg>,
+        causes: Vec<crate::database::macro_via::TruncCause>,
+    ) -> super::HandoverResult {
+        let total = legs.len();
+        super::HandoverResult {
+            legs,
+            total,
+            causes,
+            unresolved_sites: false,
+        }
+    }
+
+    /// A cut with no legs renders its markers alone: the walk tripped, so
+    /// claiming no calls would lie. The note stays out without
+    /// legs or unresolved sites.
+    #[test]
+    fn render_macro_handover_renders_cause_alone() {
+        use super::render_macro_handover;
+        use crate::database::macro_via::TruncCause;
+        let result = handover_result(Vec::new(), vec![TruncCause::Cycle]);
+        let text = render_macro_handover(&result, false).expect("a cut renders");
+        assert!(text.contains("=== Via Macros ==="), "{text}");
+        assert!(text.contains("macro cycle"), "{text}");
+        assert!(!text.contains("Note:"), "{text}");
+        assert!(!text.contains("showing"), "{text}");
+    }
+
+    /// No legs and no cuts render nothing, so the empty-answer gate below
+    /// still fires.
+    #[test]
+    fn render_macro_handover_renders_nothing_without_legs_or_causes() {
+        use super::render_macro_handover;
+        let result = handover_result(Vec::new(), Vec::new());
+        assert!(render_macro_handover(&result, false).is_none());
+    }
+
+    /// Live sites with no resolvable actual render the "Note:" line
+    /// alone: the walk ran and found sites, so silence would lie, but no
+    /// leg line and no marker has anything to say.
+    #[test]
+    fn render_macro_handover_renders_note_alone_for_unresolved_sites() {
+        use super::render_macro_handover;
+        let mut result = handover_result(Vec::new(), Vec::new());
+        result.unresolved_sites = true;
+        let text = render_macro_handover(&result, false).expect("note renders");
+        assert!(text.contains("=== Via Macros ==="), "{text}");
+        assert!(text.contains("Note:"), "{text}");
+        assert!(!text.contains("└─"), "{text}");
+        assert!(!text.contains("showing"), "{text}");
+    }
+
+    /// The page shows ten legs beside their exact total, with no marker
+    /// beside the note. Legs sort by the display key,
+    /// so t10 (a string sort) shows while t9 is cut.
+    #[test]
+    fn render_macro_handover_pages_legs_and_counts() {
+        use super::render_macro_handover;
+        let legs: Vec<_> = (0..11)
+            .map(|i| handover_leg(&format!("t{i}"), "u.c", i))
+            .collect();
+        let mut result = handover_result(legs, Vec::new());
+        result.unresolved_sites = true;
+        let text = render_macro_handover(&result, false).expect("legs render");
+        assert!(text.contains("showing 10 of 11"), "{text}");
+        assert!(!text.contains("... and"), "{text}");
+        assert!(!text.contains("truncated"), "{text}");
+        assert!(text.contains("Note:"), "{text}");
+        assert!(text.contains("t10 (u.c:10)"), "{text}");
+        assert!(!text.contains("t9 (u.c:9)"), "{text}");
+    }
+
+    /// Tied legs sort the same from any input order: two legs for one
+    /// actual at one site, through different parameters, render
+    /// different lines, so the page must not depend on which the
+    /// database returned first. The parameter orders the tie even
+    /// where it opposes nothing else.
+    #[test]
+    fn render_macro_handover_sorts_tied_legs_deterministically() {
+        use super::render_macro_handover;
+        let first_param = handover_leg_at("t", "u.c", 1, "a", 0);
+        let second_param = handover_leg_at("t", "u.c", 1, "z", 1);
+        let forward = handover_result(vec![first_param.clone(), second_param.clone()], Vec::new());
+        let backward = handover_result(vec![second_param, first_param], Vec::new());
+        let first = render_macro_handover(&forward, false).expect("legs render");
+        let second = render_macro_handover(&backward, false).expect("legs render");
+        assert_eq!(first, second);
+        let a_pos = first.find("handed argument 0 (a)").expect("a leg");
+        let z_pos = first.find("handed argument 1 (z)").expect("z leg");
+        assert!(a_pos < z_pos, "{first}");
+        // The actual still outranks the tiebreakers: a z-parameter leg
+        // for an earlier actual sorts first.
+        let early = handover_leg_at("a", "u.c", 1, "z", 1);
+        let late = handover_leg_at("t", "u.c", 1, "a", 0);
+        let result = handover_result(vec![late, early], Vec::new());
+        let text = render_macro_handover(&result, false).expect("legs render");
+        let early_pos = text.find("handed argument 1 (z)").expect("early leg");
+        let late_pos = text.find("handed argument 0 (a)").expect("late leg");
+        assert!(early_pos < late_pos, "{text}");
+    }
+
+    /// The display page cuts at ten legs and says so.
+    #[test]
+    fn handover_display_cap_reports_counts() {
+        use super::cap_handover_legs;
+        let legs: Vec<_> = (0..11)
+            .map(|i| handover_leg(&format!("t{i}"), "u.c", i))
+            .collect();
+        let (shown, cut) = cap_handover_legs(&legs);
+        assert_eq!(shown.len(), 10);
+        assert!(cut);
+        let (shown, cut) = cap_handover_legs(&[]);
+        assert!(shown.is_empty());
+        assert!(!cut);
     }
 }

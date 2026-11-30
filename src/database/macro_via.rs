@@ -2644,12 +2644,42 @@ pub async fn classify_frontier(
     Ok((macros, truncated))
 }
 
-/// The definitions of M one build reaches: same program; arch definitions
-/// shadow generic ones under a pinned arch; generic builds see arch-less
-/// definitions only. Union within, never across: two arms in one file are
-/// different configurations of one macro, while an arch file is another
-/// build's macro that happens to share a spelling (the sparc-leaves rule).
-fn defs_for_build(
+/// Whether a site file is out of bounds for a pinned build: true
+/// where enumerators skip before charging, proving, or collecting
+/// anything. Unpinned queries admit every site, so the callchain
+/// surfaces see the whole tree.
+pub(crate) fn site_out_of_build(pin: crate::domain::Context, site_file: &str) -> bool {
+    match pin {
+        crate::domain::Context::Any => false,
+        crate::domain::Context::In(eff) => !site_admitted_for_build(site_file, eff),
+    }
+}
+
+/// Whether a call site answers in a pinned build: same program, and
+/// the build's architecture or no architecture at all. Under a generic
+/// pin every site in the program answers. The `calls` page and the walk
+/// filter out-of-build sites through here under a pin.
+pub(crate) fn site_admitted_for_build(site_file: &str, eff: crate::domain::Domain) -> bool {
+    let dom = crate::domain::domain_of(site_file);
+    if dom.program != eff.program {
+        return false;
+    }
+    match eff.arch {
+        Some(arch) => dom.arch == Some(arch) || dom.arch.is_none(),
+        // A generic definition builds everywhere, so its pinned query
+        // keeps every site in the program.
+        None => true,
+    }
+}
+
+/// The definitions of M one build reaches: same program; arch
+/// definitions shadow generic ones under a pinned arch; generic builds
+/// see arch-less definitions only. Union within, never across: two arms
+/// in one file are different configurations of one macro, while an arch
+/// file is another build's macro that happens to share a spelling (the
+/// sparc-leaves rule). The `calls` page walks only these roots under a
+/// pinned build; unpinned surfaces walk every definition.
+pub(crate) fn defs_for_build(
     rows: &[crate::types::FunctionInfo],
     eff: crate::domain::Domain,
 ) -> Vec<&crate::types::FunctionInfo> {
@@ -3025,7 +3055,7 @@ pub async fn stored_child_expands(
     parent: &crate::types::FunctionInfo,
     child_name: &str,
 ) -> Result<bool> {
-    let sites = macro_use_sites(db, snapshot, parent).await?;
+    let sites = macro_use_sites(db, snapshot, parent, pin).await?;
     if sites.is_empty() {
         // No sites is no evidence, so the child stands — unless the
         // budget is exhausted, when the emptiness is never trustworthy
@@ -3056,11 +3086,13 @@ pub async fn stored_child_expands(
 
 /// Live invocation sites of one macro row: files and lines calling it,
 /// committed or overlay, where this definition is live and the site itself
-/// runs. No actuals — for gating stored body-call children at use sites.
+/// runs. A pinned build lists only its own sites. No actuals — for gating
+/// stored body-call children at use sites.
 pub async fn macro_use_sites(
     db: &DatabaseManager,
     snapshot: &ViaSnapshot,
     m: &crate::types::FunctionInfo,
+    pin: crate::domain::Context,
 ) -> Result<Vec<(String, u32)>> {
     let mut seen = std::collections::HashSet::new();
     let mut sites = Vec::new();
@@ -3074,6 +3106,10 @@ pub async fn macro_use_sites(
         sites.push((file, line));
     };
     for site in db.argument_rows_for_callee(&m.name).await? {
+        // A pinned build never reaches other builds' sites.
+        if site_out_of_build(pin, &site.file_path) {
+            continue;
+        }
         if !row_in_snapshot(snapshot, &site.file_path, &site.git_file_hash, false) {
             continue;
         }
@@ -3091,6 +3127,11 @@ pub async fn macro_use_sites(
     pairs.sort();
     pairs.dedup();
     for (caller, file) in &pairs {
+        // A pinned build never reaches other builds' sites: skip before
+        // charging anything there.
+        if site_out_of_build(pin, file) {
+            continue;
+        }
         if snapshot.charge_work() {
             break;
         }
@@ -3566,7 +3607,65 @@ pub struct ForwardLeg {
     pub outer: Option<(String, String, u32)>,
 }
 
+/// Sort key behind the display order: definition, actual, site, then
+/// the tiebreakers the page renders.
+type DisplayKey<'a> = (
+    &'a str,
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    u32,
+    &'a str,
+    u32,
+    &'a str,
+    &'a Option<String>,
+    &'a Option<(String, String, u32)>,
+);
+
+/// Drop repeated handover legs: same definition, actual, parameter,
+/// position and site render one line. The walk and the `calls` page
+/// share it so the two never disagree on what counts as a repeat.
+pub(crate) fn dedup_legs(legs: &mut Vec<ForwardLeg>) {
+    legs.dedup_by(|a, b| {
+        a.macro_name == b.macro_name
+            && a.macro_file == b.macro_file
+            && a.macro_line == b.macro_line
+            && a.actual == b.actual
+            && a.param == b.param
+            && a.position == b.position
+            && a.site_file == b.site_file
+            && a.site_line == b.site_line
+    });
+}
+
 impl ForwardLeg {
+    /// Display order for the `calls` page, total over every rendered
+    /// field, so a long list reads the same on every index of the
+    /// tree. The head orders by definition, actual, site; the tail
+    /// breaks the remaining ties. Equal legs render identically.
+    pub(crate) fn cmp_display(&self, other: &ForwardLeg) -> std::cmp::Ordering {
+        self.display_key().cmp(&other.display_key())
+    }
+
+    /// The sort key behind the display order, one tuple so the two
+    /// compared sides cannot drift apart field by field.
+    fn display_key(&self) -> DisplayKey<'_> {
+        (
+            &self.macro_name,
+            &self.macro_file,
+            self.macro_line,
+            &self.actual,
+            &self.site_file,
+            self.site_line,
+            &self.param,
+            self.position,
+            &self.site_guard,
+            &self.macro_guard,
+            &self.outer,
+        )
+    }
+
     /// The evidence line: which definition handed what where, with both
     /// guards. Every field rides along so no hop is anonymous.
     /// The handover chain as bare text, without a `via` prefix: print
@@ -5212,7 +5311,7 @@ pub fn call_actuals<'a>(arguments: tree_sitter::Node<'a>) -> Vec<tree_sitter::No
 /// The proved parameter covering a handed site index: an exact slot match,
 /// or the `...` bundle covering every trailing index. A trailing actual
 /// rides the bundle or nothing at all.
-fn proved_position(
+pub(crate) fn proved_position(
     invoked: &[(String, u32)],
     m: &crate::types::FunctionInfo,
     site_index: u32,
@@ -5237,7 +5336,7 @@ fn proved_position(
 /// another definition of the same name do not prove this one invokes
 /// anything; the body reading covers overlay rows (no stored edges) and
 /// shadowed committed rows alike.
-async fn invoked_params(
+pub(crate) async fn invoked_params(
     db: &DatabaseManager,
     snapshot: &ViaSnapshot,
     m: &crate::types::FunctionInfo,
@@ -5777,7 +5876,7 @@ fn enclosing_chains(
 /// nothing on. Unknowable (unparsed bodies, missing rows) keeps the site:
 /// silence needs proof.
 #[allow(clippy::too_many_arguments)]
-async fn site_executes(
+pub(crate) async fn site_executes(
     db: &DatabaseManager,
     snapshot: &ViaSnapshot,
     pin: crate::domain::Context,
@@ -7295,6 +7394,11 @@ pub async fn forward_legs_for_row(
     let mut legs: Vec<ForwardLeg> = Vec::new();
     let mut truncated = false;
     for row in db.argument_rows_for_callee(&m.name).await? {
+        // A pinned build never reaches other builds' sites: skip before
+        // charging or proving anything there.
+        if site_out_of_build(pin, &row.file_path) {
+            continue;
+        }
         // A `__VA_ARGS__` target is the caller's pack, not a value: it
         // never renders as a handed function.
         if row.target == BUNDLE_MARKER {
@@ -7381,6 +7485,11 @@ pub async fn forward_legs_for_row(
     // call in uncommitted text hands actuals no table row records; the
     // overlay row's own line stands as the site.
     for file in db.overlay_dirty_files(&snapshot.git_sha) {
+        // A pinned build never reaches other builds' sites: skip before
+        // reading their overlay bodies or proving anything there.
+        if site_out_of_build(pin, &file) {
+            continue;
+        }
         for row in db.overlay_macros_in_file(&file, &snapshot.git_sha) {
             if !is_macro_row(&row) {
                 continue;
@@ -7432,6 +7541,11 @@ pub async fn forward_legs_for_row(
     // call hands its new actual with no committed row to say so; the
     // committed rows for the file stay suppressed above.
     for file in db.overlay_dirty_files(&snapshot.git_sha) {
+        // A pinned build never reaches other builds' sites: skip before
+        // reading the dirty file or proving anything there.
+        if site_out_of_build(pin, &file) {
+            continue;
+        }
         for site in overlay_call_sites(db, snapshot, &file)? {
             if site.callee != m.name {
                 continue;
@@ -7718,6 +7832,25 @@ pub async fn reverse_closure(
     Ok(closure)
 }
 
+/// Why a forward walk cut short: one boolean cannot tell a spent budget
+/// from a full page, so each cut records its kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TruncCause {
+    /// More than [`MAX_NAMED_HOPS`] nested macro expansions deep.
+    Depth,
+    /// More legs than the walk keeps ([`MAX_FORWARD_LEGS`]), before
+    /// display paging.
+    LegCap,
+    /// The snapshot spent its work limit; counts shown are lower bounds.
+    Budget,
+    /// A macro expansion revisited an ancestor: the loop ends here.
+    Cycle,
+    /// A forwarded `__VA_ARGS__` pack trips it when [`MAX_FORWARD_LEGS`]
+    /// recorded trailing actuals follow the named ones at the site:
+    /// trailing actuals the index does not record never count.
+    FanOut,
+}
+
 /// Forward closure out of one macro row: handover legs at every live call
 /// site, recursing into actuals that are themselves macros, plus the
 /// nested legs where the body hands a parameter to another macro that
@@ -7727,10 +7860,43 @@ pub async fn reverse_closure(
 /// admitted for its own site's build before it renders.
 pub struct ForwardClosure {
     pub legs: Vec<ForwardLeg>,
+    /// Which cuts the walk took.
+    pub causes: Vec<TruncCause>,
+    /// Matches `causes`: `cut` sets it exactly when `causes` is
+    /// non-empty. Read `causes` or `truncated()` instead of the field.
     pub truncated: bool,
     /// Legs before the breadth backstop cut them: the display counts what
-    /// the reader does not see honestly.
+    /// the reader does not see.
     pub total_legs: usize,
+    /// Every leg the walk proved, fully ordered and deduped before the
+    /// backstop cut: the walk sorts for its own display and dedups only
+    /// adjacent repeats, so repeats split by a leg differing in parameter
+    /// or position survive in `legs`. The `calls` page counts and cuts
+    /// from here instead, so a repeat never evicts a leg the page would
+    /// show and the total counts each leg once.
+    pub unique_legs: Vec<ForwardLeg>,
+}
+
+impl ForwardClosure {
+    /// Whether the walk cut short: exactly when a cause is recorded.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Remember why the walk cut: every cut in the forward walk goes
+    /// through here, so the causes stay complete.
+    pub fn cut(&mut self, cause: TruncCause) {
+        self.truncated = true;
+        push_cause(&mut self.causes, cause);
+    }
+}
+
+/// Record one more cut cause, skipping repeats: the dedup lives here
+/// so the walk, the merge, and the fallback stay consistent.
+pub(crate) fn push_cause(into: &mut Vec<TruncCause>, cause: TruncCause) {
+    if !into.contains(&cause) {
+        into.push(cause);
+    }
 }
 
 pub async fn forward_closure(
@@ -7846,11 +8012,13 @@ impl ForwardWalk<'_> {
     async fn closure(&mut self, m: &crate::types::FunctionInfo) -> Result<ForwardClosure> {
         let mut closure = ForwardClosure {
             legs: Vec::new(),
+            causes: Vec::new(),
             truncated: false,
             total_legs: 0,
+            unique_legs: Vec::new(),
         };
         if self.snapshot.hop_depth() >= MAX_NAMED_HOPS {
-            closure.truncated = true;
+            closure.cut(TruncCause::Depth);
             return Ok(closure);
         }
         self.snapshot.note_hop();
@@ -7875,23 +8043,24 @@ impl ForwardWalk<'_> {
                     b.site_line,
                 ))
         });
-        closure.legs.dedup_by(|a, b| {
-            a.macro_name == b.macro_name
-                && a.macro_file == b.macro_file
-                && a.macro_line == b.macro_line
-                && a.actual == b.actual
-                && a.param == b.param
-                && a.position == b.position
-                && a.site_file == b.site_file
-                && a.site_line == b.site_line
-        });
+        dedup_legs(&mut closure.legs);
+        // Normalize the page's projection fully before the backstop
+        // cuts: collapse repeats even where other legs separate them,
+        // then cut the walk's own list only; the page counts its own
+        // projection.
+        let mut unique = closure.legs.clone();
+        unique.sort_by(ForwardLeg::cmp_display);
+        dedup_legs(&mut unique);
+        closure.unique_legs = unique;
         // A cut anywhere below silences legs the display would show:
         // mark even where the legs that did render fit the cap.
-        closure.truncated = closure.truncated || self.snapshot.exhausted();
+        if self.snapshot.exhausted() {
+            closure.cut(TruncCause::Budget);
+        }
         if closure.legs.len() > MAX_FORWARD_LEGS {
             closure.total_legs = closure.legs.len();
             closure.legs.truncate(MAX_FORWARD_LEGS);
-            closure.truncated = true;
+            closure.cut(TruncCause::LegCap);
         } else {
             closure.total_legs = closure.legs.len();
         }
@@ -7910,7 +8079,11 @@ impl ForwardWalk<'_> {
     ) -> Result<()> {
         let (row_legs, row_truncated) =
             forward_legs_for_row(self.db, self.snapshot, m, self.pin).await?;
-        closure.truncated = closure.truncated || row_truncated;
+        // The row helper only ever trips on the work budget: every other
+        // cut lives in this walk and marks itself.
+        if row_truncated {
+            closure.cut(TruncCause::Budget);
+        }
         for leg in row_legs {
             if admit_definition(m, all_rows, &leg.site_file, self.pin) {
                 closure.legs.push(leg.clone());
@@ -7959,7 +8132,7 @@ impl ForwardWalk<'_> {
                 continue;
             }
             if self.snapshot.charge_many(rows.len()) {
-                closure.truncated = true;
+                closure.cut(TruncCause::Budget);
                 break;
             }
             for row in &rows {
@@ -8043,7 +8216,7 @@ impl ForwardWalk<'_> {
                         // the stack above. The regress below repeats legs
                         // already unfolding, so cut — and say so, or a
                         // cyclic forwarder chain reads complete.
-                        closure.truncated = true;
+                        closure.cut(TruncCause::Cycle);
                         continue;
                     }
                     let mut mapping = self.subst.clone();
@@ -8066,8 +8239,8 @@ impl ForwardWalk<'_> {
                                 }
                                 if trailing.len() >= MAX_FORWARD_LEGS {
                                     // The pack fans out wider than the
-                                    // display cap: cut and say so.
-                                    closure.truncated = true;
+                                    // walk's leg cap: cut and say so.
+                                    closure.cut(TruncCause::FanOut);
                                     break;
                                 }
                                 if let Some(actual) = actual.clone() {
@@ -8205,6 +8378,11 @@ impl ForwardWalk<'_> {
     async fn outer_sites(&self, m: &crate::types::FunctionInfo) -> Result<Vec<OuterSite>> {
         let mut groups: SiteGroup = std::collections::HashMap::new();
         for site in self.db.argument_rows_for_callee(&m.name).await? {
+            // A pinned build never reaches other builds' sites: skip before
+            // collecting anything there.
+            if site_out_of_build(self.pin, &site.file_path) {
+                continue;
+            }
             if !row_in_snapshot(self.snapshot, &site.file_path, &site.git_file_hash, false) {
                 continue;
             }
@@ -8256,6 +8434,11 @@ impl ForwardWalk<'_> {
         // nested forward chain instead of losing it.
         let mut overlay_groups: SiteGroup = std::collections::HashMap::new();
         for file in self.db.overlay_dirty_files(&self.snapshot.git_sha) {
+            // A pinned build never reaches other builds' sites: skip before
+            // collecting anything there.
+            if site_out_of_build(self.pin, &file) {
+                continue;
+            }
             for site in overlay_call_sites(self.db, self.snapshot, &file)? {
                 if site.callee != m.name {
                     continue;
@@ -8323,6 +8506,11 @@ impl ForwardWalk<'_> {
             return Ok(candidates);
         };
         for site in self.db.argument_rows_for_callee(&m.name).await? {
+            // A pinned build never reaches other builds' sites: skip before
+            // proving anything there.
+            if site_out_of_build(self.pin, &site.file_path) {
+                continue;
+            }
             if !bundle && site.argument_index != slot as u32 {
                 continue;
             }
@@ -8361,6 +8549,11 @@ impl ForwardWalk<'_> {
         // Dirty files: the committed rows above go silent there, so the
         // workdir inventory replaces them.
         for file in self.db.overlay_dirty_files(&self.snapshot.git_sha) {
+            // A pinned build never reaches other builds' sites: skip before
+            // proving anything there.
+            if site_out_of_build(self.pin, &file) {
+                continue;
+            }
             for site in overlay_call_sites(self.db, self.snapshot, &file)? {
                 if site.callee != m.name {
                     continue;
