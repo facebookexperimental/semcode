@@ -218,6 +218,7 @@ pub struct DatabaseManager {
     processed_file_store: ProcessedFileStore,
     content_store: ContentStore,
     dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore,
+    data_access_store: crate::database::data_accesses::DataAccessStore,
     registration_store: crate::database::registrations::RegistrationStore,
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
@@ -309,6 +310,9 @@ impl DatabaseManager {
             processed_file_store: ProcessedFileStore::new(connection.clone()),
             content_store: ContentStore::new(connection.clone()),
             dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore::new(
+                connection.clone(),
+            ),
+            data_access_store: crate::database::data_accesses::DataAccessStore::new(
                 connection.clone(),
             ),
             registration_store: crate::database::registrations::RegistrationStore::new(
@@ -1227,6 +1231,14 @@ impl DatabaseManager {
         sites: Vec<crate::types::DispatchSite>,
     ) -> Result<()> {
         self.dispatch_site_store.insert_batch(sites).await
+    }
+
+    /// Record data accesses on structs.
+    pub async fn insert_data_accesses(
+        &self,
+        accesses: Vec<crate::types::DataAccess>,
+    ) -> Result<()> {
+        self.data_access_store.insert_batch(accesses).await
     }
 
     /// Record functions installed in struct members.

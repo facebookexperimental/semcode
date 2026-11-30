@@ -39,9 +39,10 @@ The database consists of the following tables:
 10. **indexed_branches** - Tracks which git branches have been indexed with their tip commits
 11. **content_0 through content_15** - Deduplicated content storage (16 shards)
 12. **dispatch_sites** - Calls that go through a value rather than naming a function
-13. **registrations** - Functions installed in a struct member
-14. **unresolved_edges** - Edges that cannot be recorded, and where to look
-14. **schema_meta** - What wrote the index
+13. **data_accesses** - Data accesses on structs with how each is touched
+14. **registrations** - Functions installed in a struct member
+15. **unresolved_edges** - Edges that cannot be recorded, and where to look
+16. **schema_meta** - What wrote the index
 
 ## Table Schemas
 
@@ -474,7 +475,44 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
 **Indices:**
 - BTree on `member`, `target` and `caller_name`
 
-### 13. registrations
+### 13. data_accesses
+
+Every recorded access of named data: `s->tag`, with how it is
+touched (read, written, address-taken) and what the containing
+file proves about the receiver. Owning structs are not stored:
+a name alone does not name its struct, so resolution joins
+`container_type` against the `types` table at query time, the
+dispatch-sites pattern.
+
+**Schema:**
+```
+caller_name         (Utf8, NOT NULL)     - Function containing the access, empty when there is none
+file_path           (Utf8, NOT NULL)     - File containing the access
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+byte_start          (Int64, NOT NULL)    - Byte offset of the accessed name within the file
+line                (Int64, NOT NULL)    - Line of the access
+name                (Utf8, NOT NULL)     - Name of the data accessed
+container_type      (Utf8, nullable)     - Type of the receiver, when the file declares it
+container_base_type (Utf8, nullable)     - For `base->field->x`, the type of the base
+container_field     (Utf8, nullable)     - For `base->field->x`, the field read from it
+access              (Utf8, NOT NULL)     - read, write, or addr
+receiver_expr       (Utf8, nullable)     - Receiver as written
+```
+
+**Notes:**
+- A row is keyed by `(file_path, git_file_hash, byte_start, name)`, so
+  re-indexing unchanged content merges rather than duplicates
+- `container_base_type` and `container_field` are set together, and only
+  when the receiver is one field step from a declared name
+- `access` is a closed vocabulary of three. A write through a compound
+  assignment (`+=`) or pre/post increment is a write; an increment as a
+  larger expression's operand (`x = i++ + f(i)`) is silent, kept out by
+  the same shape exclusion as writes
+
+**Indices:**
+- BTree on `name`, `container_type` and `caller_name`
+
+### 14. registrations
 
 Functions installed in a struct member: `.read = my_read`, or
 `ops->handler = my_handler`. The other half of the join.
@@ -506,7 +544,7 @@ kind                (Utf8, NOT NULL)     - designated_init, assignment, or trait
 **Indices:**
 - BTree on `target`, `member` and `container_type`
 
-### 14. unresolved_edges
+### 15. unresolved_edges
 
 Edges the index cannot record, with what it takes to find the other side.
 `callers bdi_debug_stats_show` answering "No functions call it" ends a search;
@@ -547,7 +585,7 @@ line                (Int64, NOT NULL)    - Line of the first location
 **Indices:**
 - BTree on `name` and `kind`
 
-### 15. schema_meta
+### 16. schema_meta
 
 What wrote the index.
 
