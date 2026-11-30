@@ -107,7 +107,7 @@ fn bound_matches_trait(bound: &str, container: &str) -> bool {
 /// already: this decides what reaches what, not what exists.
 pub fn indirect_callers(
     registrations: &[Registration],
-    sites_by_member: &HashMap<String, Vec<DispatchSite>>,
+    sites_by_data: &HashMap<String, Vec<DispatchSite>>,
     sites_naming_target: &[DispatchSite],
 ) -> Vec<IndirectCaller> {
     let mut found = Vec::new();
@@ -132,7 +132,7 @@ pub fn indirect_callers(
     let mut by_site: HashMap<SiteKey, (&Registration, usize)> = HashMap::new();
 
     for registration in registrations {
-        let Some(sites) = sites_by_member.get(&registration.member) else {
+        let Some(sites) = sites_by_data.get(&registration.member) else {
             continue;
         };
 
@@ -409,7 +409,7 @@ fn is_builtin_type(name: &str) -> bool {
 
 /// Sites are grouped by the member they dispatch through, which is the key a
 /// registration joins on.
-pub fn group_by_member(sites: Vec<DispatchSite>) -> HashMap<String, Vec<DispatchSite>> {
+pub fn group_by_data(sites: Vec<DispatchSite>) -> HashMap<String, Vec<DispatchSite>> {
     let mut grouped: HashMap<String, Vec<DispatchSite>> = HashMap::new();
     for site in sites {
         if site.member.is_empty() {
@@ -742,7 +742,7 @@ mod tests {
 
     #[test]
     fn a_member_call_reaches_what_is_installed_in_that_member() {
-        let sites = group_by_member(vec![site("read", "vfs_read", None)]);
+        let sites = group_by_data(vec![site("read", "vfs_read", None)]);
         let found = indirect_callers(
             &[registration("file_operations", "read", "my_read")],
             &sites,
@@ -770,7 +770,7 @@ mod tests {
         // `table[i](...)` in one driver spells exactly like
         // `handlers[j](...)` in another: without a receiver type the
         // member-name match links every dispatch table in the tree.
-        let sites = group_by_member(vec![site("[]", "bfa_msix", None)]);
+        let sites = group_by_data(vec![site("[]", "bfa_msix", None)]);
         let found = indirect_callers(
             &[registration(
                 "svm_exit_handlers",
@@ -788,7 +788,7 @@ mod tests {
     fn a_typed_array_subscript_still_resolves() {
         // The receiver type ties the site to the table the function was
         // installed in: the kvm exit-handler dispatch survives the cut.
-        let sites = group_by_member(vec![site(
+        let sites = group_by_data(vec![site(
             "[]",
             "svm_invoke_exit_handler",
             Some("svm_exit_handlers"),
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_typed_site_does_not_match_another_types_member() {
-        let sites = group_by_member(vec![site("read", "vfs_read", Some("file_operations"))]);
+        let sites = group_by_data(vec![site("read", "vfs_read", Some("file_operations"))]);
         let found = indirect_callers(
             &[registration("proto_ops", "read", "sock_read")],
             &sites,
@@ -875,7 +875,7 @@ mod tests {
     fn a_site_is_one_answer_however_many_places_install_the_target() {
         // seq_read sits in file_operations::read hundreds of times. The call
         // in vfs_read is still one call.
-        let sites = group_by_member(vec![site("read", "vfs_read", Some("file_operations"))]);
+        let sites = group_by_data(vec![site("read", "vfs_read", Some("file_operations"))]);
         let installs: Vec<Registration> = (0..3)
             .map(|i| {
                 let mut registration = registration("file_operations", "read", "seq_read");
@@ -904,7 +904,7 @@ mod tests {
 
     #[test]
     fn two_sites_stay_two_answers() {
-        let sites = group_by_member(vec![
+        let sites = group_by_data(vec![
             site("read", "vfs_read", Some("file_operations")),
             site("read", "loop_rw_iter", Some("file_operations")),
         ]);
@@ -929,7 +929,7 @@ mod tests {
 
         let found = indirect_callers(
             &[registration("ops", "run", "impl")],
-            &group_by_member(vec![first, second]),
+            &group_by_data(vec![first, second]),
             &[],
         );
 
@@ -968,7 +968,7 @@ mod tests {
     fn a_bound_receiver_reaches_the_impls_of_its_bound() {
         // A bound site answers once per caller across impls (two files
         // force the count to carry the multiplicity).
-        let sites = group_by_member(vec![bound_site("fmt", "render", "T", "Display")]);
+        let sites = group_by_data(vec![bound_site("fmt", "render", "T", "Display")]);
         let found = indirect_callers(
             &[
                 trait_row_at("Display", "fmt", "Foo::fmt", "foo.rs"),
@@ -997,7 +997,7 @@ mod tests {
     fn each_bound_in_a_plus_list_is_a_route() {
         // Each bound in the list answers (three traits force the
         // non-member out).
-        let sites = group_by_member(vec![bound_site("fmt", "render", "T", "Display + Send")]);
+        let sites = group_by_data(vec![bound_site("fmt", "render", "T", "Display + Send")]);
         let found = indirect_callers(
             &[
                 trait_row_at("Display", "fmt", "Foo::fmt", "foo.rs"),
@@ -1017,7 +1017,7 @@ mod tests {
     fn a_bound_site_ignores_the_implementing_type() {
         // A bound site ignores the implementing type (the fixture aims
         // both rows at one receiver, so the bound must choose).
-        let sites = group_by_member(vec![bound_site("fmt", "render", "Foo", "Display")]);
+        let sites = group_by_data(vec![bound_site("fmt", "render", "Foo", "Display")]);
         let found = indirect_callers(
             &[
                 trait_row_at("Display", "fmt", "Foo::fmt", "foo.rs"),
@@ -1039,7 +1039,7 @@ mod tests {
     fn same_named_traits_in_other_modules_stay_out() {
         // Same-named traits in other modules stay out (two `Driver`
         // traits force the suffix check).
-        let sites = group_by_member(vec![bound_site("probe", "boot", "T", "a::Driver")]);
+        let sites = group_by_data(vec![bound_site("probe", "boot", "T", "a::Driver")]);
         let found = indirect_callers(
             &[
                 trait_row_at("b::Driver", "probe", "Qux::probe", "qux.rs"),
@@ -1056,7 +1056,7 @@ mod tests {
     fn a_concrete_receiver_reaches_the_impl_for_its_type() {
         // A concrete receiver answers through its type (two implementors
         // force the choice).
-        let sites = group_by_member(vec![site("fmt", "show", Some("Foo"))]);
+        let sites = group_by_data(vec![site("fmt", "show", Some("Foo"))]);
         let found = indirect_callers(
             &[
                 trait_row("Display", "fmt", "Foo::fmt"),
@@ -1073,7 +1073,7 @@ mod tests {
     fn an_untyped_site_never_joins_a_trait_row() {
         // An untyped site joins no trait row (one common member name
         // forces the refusal).
-        let sites = group_by_member(vec![site("fmt", "show", None)]);
+        let sites = group_by_data(vec![site("fmt", "show", None)]);
         let found = indirect_callers(&[trait_row("Display", "fmt", "Foo::fmt")], &sites, &[]);
         assert!(found.is_empty(), "untyped site joined a trait: {found:?}");
     }
@@ -1082,11 +1082,11 @@ mod tests {
     fn a_bound_for_another_trait_selects_nothing() {
         // A bound for another trait selects nothing (a wrong trait and
         // a wrong instantiation force both misses).
-        let sites = group_by_member(vec![bound_site("fmt", "render", "T", "Debug")]);
+        let sites = group_by_data(vec![bound_site("fmt", "render", "T", "Debug")]);
         let found = indirect_callers(&[trait_row("Display", "fmt", "Foo::fmt")], &sites, &[]);
         assert!(found.is_empty(), "wrong trait joined: {found:?}");
 
-        let sites = group_by_member(vec![bound_site("from", "convert", "T", "From<u8>")]);
+        let sites = group_by_data(vec![bound_site("from", "convert", "T", "From<u8>")]);
         let found = indirect_callers(
             &[trait_row("From<u16>", "from", "Error::from")],
             &sites,
