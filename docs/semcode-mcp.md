@@ -12,7 +12,8 @@ function names, commit messages, symbols, and lore email searches.
 - **branch**: branch name, resolved to its tip (e.g., "main"); takes
   precedence over git_sha if both are given
 - **scope**: which of several same-named definitions to answer about
-  (`find_callers`, `find_calls`, `find_callchain` only).  An object with one
+  (`find_callers`, `find_calls`, `find_callchain`, `find_data_accesses`
+  only).  An object with one
   key per axis; the only axis today is `arch`, so `{"arch": "x86"}`.  The
   axis a language other than C needs -- the class, module or namespace that
   owns a method -- is a different question and will get its own key rather
@@ -69,6 +70,15 @@ function-like macros.
   - scope: answer about that scope's definition, e.g. `{"arch": "x86"}`
   - also lists calls through a typed receiver under Dispatches, naming the
     owner's member definition the receiver type addresses
+  - a queried macro lists the functions its live sites hand it under Via
+    Macros, with the site evidence for each; when more than 10 handovers
+    resolve, 10 render beside the total; a note warns that only sites
+    passing an argument the index can reduce to a function name are
+    listed, rendering alone where live sites pass only other arguments
+**find_data_accesses**: every recorded access of a data name
+  - name: data to search, e.g. `len`
+  - scope: validated, and names the build the answer is read in; rows
+    are syntactic facts that read the same in every build
 **find_callchain**: complete call chain (forward and reverse)
   - name: function or macro to search
   - scope: start the chain at that scope's definition; every hop is then

@@ -243,7 +243,7 @@ async fn lsm_hook_parameter_is_no_member() {
         "#define call_int_hook(HOOK, ...) hook_##HOOK(__VA_ARGS__)\nint f(int a) { return call_int_hook(file_open, a); }\n",
     )]);
     let (db, _sha) = index_repo(dir.path()).await;
-    let found = db.find_dispatch_sites_by_member("HOOK").await.unwrap();
+    let found = db.find_dispatch_sites_by_data("HOOK").await.unwrap();
     assert!(found.is_empty(), "{found:?}");
 }
 
@@ -255,7 +255,7 @@ async fn lsm_for_each_hook_yields_no_site() {
         "int table[4];\n#define lsm_for_each_hook(s, N) for (s = table; s < table + 4; s++)\nvoid walk(void) { int *s; lsm_for_each_hook(s, file_open); }\n",
     )]);
     let (db, _sha) = index_repo(dir.path()).await;
-    let found = db.find_dispatch_sites_by_member("file_open").await.unwrap();
+    let found = db.find_dispatch_sites_by_data("file_open").await.unwrap();
     assert!(found.is_empty(), "{found:?}");
 }
 

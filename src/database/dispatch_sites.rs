@@ -128,14 +128,14 @@ impl DispatchSiteStore {
         Ok(())
     }
 
-    /// Every site dispatching through the named member.
-    pub async fn find_by_member(&self, member: &str) -> Result<Vec<DispatchSite>> {
+    /// Every site dispatching through the named data.
+    pub async fn find_by_data(&self, name: &str) -> Result<Vec<DispatchSite>> {
         let table = self
             .connection
             .open_table("dispatch_sites")
             .execute()
             .await?;
-        let escaped = member.replace('\'', "''");
+        let escaped = name.replace('\'', "''");
         let batches: Vec<RecordBatch> = table
             .query()
             .only_if(format!("member = '{escaped}'"))

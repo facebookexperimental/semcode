@@ -37,6 +37,7 @@ struct GitTupleResults {
     functions: Vec<FunctionInfo>,
     types: Vec<TypeInfo>,
     dispatch_sites: Vec<DispatchSite>,
+    data_accesses: Vec<crate::types::DataAccess>,
     registrations: Vec<Registration>,
     argument_functions: Vec<ArgumentFunction>,
     unresolved_edges: Vec<crate::types::UnresolvedEdge>,
@@ -53,6 +54,7 @@ impl GitTupleResults {
             functions,
             types,
             dispatch_sites,
+            data_accesses,
             registrations,
             argument_functions,
             unresolved_edges,
@@ -63,6 +65,7 @@ impl GitTupleResults {
         self.functions.extend(functions);
         self.types.extend(types);
         self.dispatch_sites.extend(dispatch_sites);
+        self.data_accesses.extend(data_accesses);
         self.registrations.extend(registrations);
         self.argument_functions.extend(argument_functions);
         self.unresolved_edges.extend(unresolved_edges);
@@ -472,6 +475,7 @@ fn process_git_file_tuple_with_repo(
         mut functions,
         types,
         dispatch_sites,
+        data_accesses,
         registrations,
         argument_functions,
         unresolved_edges,
@@ -480,6 +484,7 @@ fn process_git_file_tuple_with_repo(
         analysis.functions,
         analysis.types,
         analysis.dispatch_sites,
+        analysis.data_accesses,
         analysis.registrations,
         analysis.argument_functions,
         analysis.unresolved_edges,
@@ -513,6 +518,7 @@ fn process_git_file_tuple_with_repo(
         functions,
         types,
         dispatch_sites,
+        data_accesses,
         registrations,
         argument_functions,
         unresolved_edges,
@@ -698,6 +704,7 @@ async fn insert_batch_and_mark(
         functions,
         types,
         dispatch_sites,
+        data_accesses,
         registrations,
         argument_functions,
         unresolved_edges,
@@ -715,6 +722,7 @@ async fn insert_batch_and_mark(
         func_result,
         type_result,
         dispatch_result,
+        data_access_result,
         registration_result,
         argument_function_result,
         unresolved_edge_result,
@@ -737,6 +745,13 @@ async fn insert_batch_and_mark(
         async {
             if !dispatch_sites.is_empty() {
                 db.insert_dispatch_sites(dispatch_sites).await
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if !data_accesses.is_empty() {
+                db.insert_data_accesses(data_accesses).await
             } else {
                 Ok(())
             }
@@ -788,6 +803,13 @@ async fn insert_batch_and_mark(
     if let Err(e) = dispatch_result {
         error!(
             "Inserter {} failed to insert dispatch sites: {}",
+            inserter_id, e
+        );
+        insertion_successful = false;
+    }
+    if let Err(e) = data_access_result {
+        error!(
+            "Inserter {} failed to insert data accesses: {}",
             inserter_id, e
         );
         insertion_successful = false;
@@ -2095,6 +2117,19 @@ mod tests {
                 kind: crate::types::DispatchKind::MemberArrow,
                 target: None,
             }],
+            data_accesses: vec![crate::types::DataAccess {
+                caller_name: "marked_only_on_success".to_string(),
+                file_path: "a.c".to_string(),
+                git_file_hash: "abc123".to_string(),
+                byte_start: 20,
+                line: 2,
+                name: "x".to_string(),
+                container_type: Some("a_struct".to_string()),
+                container_base_type: None,
+                container_field: None,
+                access: crate::types::AccessKind::Read,
+                receiver_expr: Some("s".to_string()),
+            }],
             registrations: vec![Registration {
                 container_type: "file_operations".to_string(),
                 member: "read".to_string(),
@@ -2183,6 +2218,7 @@ mod tests {
             "functions",
             "types",
             "dispatch_sites",
+            "data_accesses",
             "registrations",
             "argument_functions",
             "unresolved_edges",

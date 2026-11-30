@@ -322,7 +322,12 @@ fn tool_error(message: impl Into<String>) -> Value {
     })
 }
 
-const SCOPED_TOOLS: &[&str] = &["find_callers", "find_calls", "find_callchain"];
+const SCOPED_TOOLS: &[&str] = &[
+    "find_callers",
+    "find_calls",
+    "find_callchain",
+    "find_data_accesses",
+];
 
 /// Refuse a scope handed to a tool that would ignore it.
 ///
@@ -773,7 +778,32 @@ async fn mcp_show_calls(
                 .get(function_name)
                 .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
                 .unwrap_or_default();
-            if calls.is_empty() && typed.is_empty() {
+            // Handed functions count as callees: resolve them before the
+            // info line below, which is only true when every list,
+            // including this one, comes back empty. Only the macro
+            // meaning of the name resolves here: a function sharing the
+            // spelling keeps its own answer. The handover walks the
+            // requested scope where pinned, so its roots, sites, and
+            // proofs all answer about one build; unscoped it walks the
+            // picked definition's build, like the direct list above.
+            let handover_pin = match pin {
+                Context::Any => subject_context,
+                pinned => pinned,
+            };
+            let handover_shown = if is_macro {
+                semcode::callchain::write_macro_handover(
+                    db,
+                    git_sha,
+                    function_name,
+                    handover_pin,
+                    &mut buffer,
+                    false,
+                )
+                .await?
+            } else {
+                false
+            };
+            if calls.is_empty() && typed.is_empty() && !handover_shown {
                 writeln!(
                     buffer,
                     "Info: {entity_type} '{function_name}' doesn't call any other functions{}",
@@ -2829,6 +2859,7 @@ const TOOL_CATEGORIES: &[ToolCategory] = &[
             "find_callchain",
             "find_implementors",
             "find_registrations",
+            "find_data_accesses",
         ],
     },
     ToolCategory {
@@ -3001,6 +3032,39 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                     "branch": {
                         "type": "string",
                         "description": "Optional branch name to search at. Takes precedence over git_sha if both are provided."
+                    }
+                },
+                "required": ["name"]
+            }
+        })),
+        "find_data_accesses" => Some(json!({
+            "name": "find_data_accesses",
+            "description": "Find every recorded access of a data name at a revision, optionally scoped to one architecture. The scope is validated and names the build the answer is read in; data rows are syntactic facts that read the same in every build.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The data name to find accesses of"
+                    },
+                    "scope": {
+                        "type": "object",
+                        "description": "Optional constraint validated like the call-graph tools'. One key per axis; the only axis today is 'arch'. An axis this index cannot honour, or an architecture no indexed file belongs to, is refused rather than ignored, and the refusal says what the index does have.",
+                        "properties": {
+                            "arch": {
+                                "type": "string",
+                                "description": "Kernel architecture to ask from, e.g. 'x86' or 'arm64'. Only on an index whose tree has architectures."
+                            }
+                        },
+                        "additionalProperties": false
+                    },
+                    "git_sha": {
+                        "type": "string",
+                        "description": "Optional git commit SHA to search at (defaults to current HEAD)"
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Optional branch name to search at (e.g., 'main', 'develop'). Takes precedence over git_sha if both are provided."
                     }
                 },
                 "required": ["name"]
@@ -3521,6 +3585,7 @@ fn get_all_tool_schemas() -> Vec<Value> {
         "find_callchain",
         "find_implementors",
         "find_registrations",
+        "find_data_accesses",
         "diff_functions",
         "grep_functions",
         "vgrep_functions",
@@ -3772,6 +3837,7 @@ impl McpServer {
             "find_calls" => self.handle_find_calls(args).await,
             "find_implementors" => self.handle_find_implementors(args).await,
             "find_registrations" => self.handle_find_registrations(args).await,
+            "find_data_accesses" => self.handle_find_data_accesses(args).await,
             "find_callchain" => self.handle_find_callchain(args).await,
             "diff_functions" => self.handle_diff_functions(args).await,
             "grep_functions" => self.handle_grep_functions(args).await,
@@ -4060,6 +4126,38 @@ impl McpServer {
                 json!({"content": [{"type": "text", "text": truncate_output(text)}]})
             }
             Err(e) => tool_error(format!("Failed to find registrations: {}", e)),
+        }
+    }
+
+    async fn handle_find_data_accesses(&self, args: &Value) -> Value {
+        if let Some(refusal) = self.refuse_stale_index().await {
+            return refusal;
+        }
+        if let Some(status_msg) = self.check_database_status().await {
+            return json!({
+                "content": [{"type": "text", "text": status_msg}]
+            });
+        }
+
+        let name = args["name"].as_str().unwrap_or("");
+        let git_sha =
+            self.resolve_git_sha_or_branch(args["git_sha"].as_str(), args["branch"].as_str());
+        // Data rows are syntactic facts: the scope is validated, and names
+        // the build the answer is read in, but selects no rows out of it.
+        if let Err(refusal) = context_for_scope(&self.db, args.get("scope")).await {
+            return tool_error(refusal);
+        }
+
+        match self
+            .db
+            .find_data_accesses_by_name_git_aware(name, &git_sha)
+            .await
+        {
+            Ok(found) => {
+                let output = semcode::callchain::render_data_accesses(&found, name, false);
+                json!({"content": [{"type": "text", "text": truncate_output(output)}]})
+            }
+            Err(e) => tool_error(format!("Failed to find data accesses: {e}")),
         }
     }
 
@@ -7156,7 +7254,12 @@ mod tests {
         // A tool that resolves a definition but does not accept the
         // constraint answers from whichever definition was chosen, with
         // nothing in its schema to say so.
-        for tool in ["find_callers", "find_calls", "find_callchain"] {
+        for tool in [
+            "find_callers",
+            "find_calls",
+            "find_callchain",
+            "find_data_accesses",
+        ] {
             let schema = get_tool_schema(tool).unwrap();
             let scope = &schema["inputSchema"]["properties"]["scope"];
             assert!(scope.is_object(), "{tool} has no scope parameter");
@@ -7558,6 +7661,7 @@ mod tests {
             "find_callchain",
             "find_implementors",
             "find_registrations",
+            "find_data_accesses",
             "diff_functions",
             "grep_functions",
             "vgrep_functions",
@@ -7604,9 +7708,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_all_tool_schemas_returns_19_tools() {
+    fn test_get_all_tool_schemas_returns_20_tools() {
         let schemas = get_all_tool_schemas();
-        assert_eq!(schemas.len(), 19, "Should return all 19 tool schemas");
+        assert_eq!(schemas.len(), 20, "Should return all 20 tool schemas");
     }
 
     #[test]
@@ -7904,11 +8008,11 @@ mod tests {
         );
         let handler = McpHandler::new(Arc::new(test_server(db)), 1).unwrap();
 
-        // Should return all 19 tools
+        // Should return all 20 tools
         assert_eq!(
             handler.tools.len(),
-            19,
-            "Non-lazy mode should return all 19 tools"
+            20,
+            "Non-lazy mode should return all 20 tools"
         );
     }
 

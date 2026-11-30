@@ -63,7 +63,12 @@ pub enum OptimizeOutcome {
 ///    arguments the call passes, which the member join reads to prefer the
 ///    same-count overload. A version 14 index has no such column, and no
 ///    stored row holds the count, so those files are read again.
-pub const SCHEMA_VERSION: u32 = 15;
+/// 16: a `data_accesses` table holds one row per data access on a
+///    struct (`s->tag`: name, access kind, site, and what the file proves
+///    about the receiver), so asking for every access of some data is an
+///    indexed equality on `name`. Existing indexes gain the table empty;
+///    files fill it as the extractor bump re-reads them.
+pub const SCHEMA_VERSION: u32 = 16;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -153,6 +158,13 @@ impl SchemaManager {
 
         if !table_names.iter().any(|n| n == "unresolved_edges") {
             self.create_unresolved_edges_table().await?;
+        }
+
+        // New in version 16: no migration, only creation. Existing
+        // indexes gain an empty table that fills as the extractor
+        // bump re-reads their files.
+        if !table_names.iter().any(|n| n == "data_accesses") {
+            self.create_data_accesses_table().await?;
         }
 
         if !table_names.iter().any(|n| n == "call_edges") {
@@ -333,6 +345,61 @@ impl SchemaManager {
             (["member"], "BTree index on dispatch_sites.member"),
             (["target"], "BTree index on dispatch_sites.target"),
             (["caller_name"], "BTree index on dispatch_sites.caller_name"),
+        ] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
+    /// Data accesses on structs: `s->tag` with how it is touched and
+    /// what the containing file proves about the receiver. Owning
+    /// structs resolve at query time against the types table.
+    pub async fn create_data_accesses_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // Empty when the access is not inside a function at all:
+            // static initializers. Empty rather than null, because that
+            // is what the extractor writes and what every reader
+            // expects; file_path and line always locate the site.
+            Field::new("caller_name", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+            // Byte offset of the accessed name: unique within a
+            // file, stable across a reindex of unchanged content, so
+            // a re-merge is idempotent. Two accesses of one name on
+            // one line still differ here.
+            Field::new("byte_start", DataType::Int64, false),
+            Field::new("line", DataType::Int64, false),
+            // Part of the merge key, so it carries a name rather than
+            // null: a null key column matches nothing and the row is
+            // dropped. Empty names are skipped by the extractor.
+            Field::new("name", DataType::Utf8, false),
+            Field::new("container_type", DataType::Utf8, true),
+            Field::new("container_base_type", DataType::Utf8, true),
+            Field::new("container_field", DataType::Utf8, true),
+            Field::new("access", DataType::Utf8, false),
+            Field::new("receiver_expr", DataType::Utf8, true),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("data_accesses", vec![empty_batch])
+            .execute()
+            .await?;
+
+        // Indices belong with the table, not in create_scalar_indices(): that
+        // one returns as soon as the database holds rows, so anything added
+        // there reaches neither an existing index nor a fresh one, which
+        // fills before it runs.
+        for (columns, what) in [
+            (["name"], "BTree index on data_accesses.name"),
+            (
+                ["container_type"],
+                "BTree index on data_accesses.container_type",
+            ),
+            (["caller_name"], "BTree index on data_accesses.caller_name"),
         ] {
             self.try_create_index(&table, &columns, what).await;
         }
@@ -1061,6 +1128,7 @@ impl SchemaManager {
             "globals" => self.create_globals_table().await,
             "registrations" => self.create_registrations_table().await,
             "dispatch_sites" => self.create_dispatch_sites_table().await,
+            "data_accesses" => self.create_data_accesses_table().await,
             other => Err(anyhow::anyhow!("no way to recreate {other}")),
         }?;
 
