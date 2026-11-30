@@ -167,7 +167,12 @@ async fn fetch_lore_manifest_from_url(url: &str) -> Result<serde_json::Value> {
     use std::io::Read;
 
     info!("Fetching lore.kernel.org manifest...");
-    let response = reqwest::get(url).await?;
+    // lore.kernel.org rejects requests without a User-Agent with HTTP 403,
+    // and reqwest sends none by default.
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("semcode/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let response = client.get(url).send().await?;
 
     if !response.status().is_success() {
         return Err(anyhow::anyhow!(
