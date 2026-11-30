@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::Result;
 use clap::Parser;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, Implementation,
+    ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, ServerInitializeError};
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use semcode::domain::{domain_of, kernel_arch, Context};
 use semcode::{
     git, lore_writers::decode_email_body, pages::PageCache, process_database_path, qualified_name,
@@ -9,12 +15,14 @@ use semcode::{
 };
 use serde_json::{json, Value};
 use std::future::Future;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex, Semaphore};
-use tokio::task::JoinSet;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Mutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 /// "Under: <guard>" as its own line for a definition inside a conditional,
 /// nothing at file scope.
@@ -3539,7 +3547,6 @@ struct McpServer {
     database_path: String,
     page_cache: PageCache,
     indexing_state: Arc<tokio::sync::Mutex<IndexingState>>,
-    notification_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
     lazy_mode: bool,
 }
 
@@ -3578,7 +3585,6 @@ impl McpServer {
             database_path: database_path.to_string(),
             page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode,
         })
     }
@@ -3626,9 +3632,9 @@ impl McpServer {
     /// extracted, so a query against it returns fewer callers and no
     /// registrations while looking exactly like a complete answer. A caller
     /// that is a language model cannot tell, and will act on it, so the
-    /// refusal carries the facts as fields rather than only as prose: what
-    /// wrote the index, what this build expects, and the command that fixes
-    /// it.
+    /// refusal carries the facts as `_meta` fields rather than only as prose:
+    /// what wrote the index, what this build expects, and the command that
+    /// fixes it.
     async fn refuse_stale_index(&self) -> Option<Value> {
         if !self.db.index_predates_reader().await.ok()? {
             return None;
@@ -3659,10 +3665,12 @@ impl McpServer {
                 )
             }],
             "isError": true,
-            "index_stale": true,
-            "written_by": written_by,
-            "expected": semcode::SCHEMA_VERSION,
-            "command": command,
+            "_meta": {
+                "index_stale": true,
+                "written_by": written_by,
+                "expected": semcode::SCHEMA_VERSION,
+                "command": command,
+            },
         }))
     }
 
@@ -3670,37 +3678,8 @@ impl McpServer {
         IndexingState::check_database_status(&self.indexing_state, self.db.count_functions()).await
     }
 
-    async fn handle_request(&self, request: Value) -> Value {
-        let method = request["method"].as_str().unwrap_or("");
-        let params = &request["params"];
-        let id = request["id"].clone();
-
-        let result = match method {
-            "initialize" => self.handle_initialize(params).await,
-            "tools/list" => self.handle_list_tools().await,
-            "tools/call" => self.handle_tool_call(params).await,
-            "ping" => json!({}),
-            _ => {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32601,
-                        "message": "Method not found"
-                    }
-                });
-            }
-        };
-
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        })
-    }
-
-    async fn handle_initialize(&self, _params: &Value) -> Value {
-        let instructions = if self.lazy_mode {
+    fn instructions(&self) -> &'static str {
+        if self.lazy_mode {
             "# semcode\n\n\
              semcode provides git-aware code exploration, code search, git history archaeology, \
              and lore.kernel.org mailing list search.\n\n\
@@ -3708,114 +3687,105 @@ impl McpServer {
              `get_tools` to inspect schemas for a category, and `call_tool` to execute them."
         } else {
             include_str!("../../docs/semcode-mcp.md")
-        };
-
-        json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": {}
-            },
-            "serverInfo": {
-                "name": "semcode-mcp",
-                "version": "0.1.0"
-            },
-            "instructions": instructions
-        })
+        }
     }
 
-    async fn handle_list_tools(&self) -> Value {
+    fn tools(&self) -> Vec<Value> {
         if self.lazy_mode {
             // Return only meta-tools for lazy loading (~96% context reduction)
-            json!({
-                "tools": [
-                    {
-                        "name": "list_categories",
-                        "description": "List available tool categories. Call this first to discover what semcode can do.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {},
-                            "additionalProperties": false
-                        }
-                    },
-                    {
-                        "name": "get_tools",
-                        "description": "Get the full schema for tools in a category. Use this to get tool details before calling them.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "category": {
-                                    "type": "string",
-                                    "description": "Category name from list_categories (e.g., 'code_lookup', 'code_search', 'git_history', 'lore_email', 'status')"
-                                }
-                            },
-                            "required": ["category"]
-                        }
-                    },
-                    {
-                        "name": "call_tool",
-                        "description": "Execute a semcode tool by name with given arguments. Use get_tools first to see the required arguments.",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "tool_name": {
-                                    "type": "string",
-                                    "description": "Name of the tool to call (e.g., 'find_function', 'grep_functions')"
-                                },
-                                "arguments": {
-                                    "type": "object",
-                                    "description": "Arguments to pass to the tool (see get_tools for schema)"
-                                }
-                            },
-                            "required": ["tool_name"]
-                        }
+            vec![
+                json!({
+                    "name": "list_categories",
+                    "description": "List available tool categories. Call this first to discover what semcode can do.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": false
                     }
-                ]
-            })
+                }),
+                json!({
+                    "name": "get_tools",
+                    "description": "Get the full schema for tools in a category. Use this to get tool details before calling them.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "description": "Category name from list_categories (e.g., 'code_lookup', 'code_search', 'git_history', 'lore_email', 'status')"
+                            }
+                        },
+                        "required": ["category"]
+                    }
+                }),
+                json!({
+                    "name": "call_tool",
+                    "description": "Execute a semcode tool by name with given arguments. Use get_tools first to see the required arguments.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "tool_name": {
+                                "type": "string",
+                                "description": "Name of the tool to call (e.g., 'find_function', 'grep_functions')"
+                            },
+                            "arguments": {
+                                "type": "object",
+                                "description": "Arguments to pass to the tool (see get_tools for schema)"
+                            }
+                        },
+                        "required": ["tool_name"]
+                    }
+                }),
+            ]
         } else {
-            // Return all tools (existing behavior)
-            json!({
-                "tools": get_all_tool_schemas()
-            })
+            get_all_tool_schemas()
         }
     }
 
-    async fn handle_tool_call(&self, params: &Value) -> Value {
-        let name = params["name"].as_str().unwrap_or("");
-        let arguments = &params["arguments"];
-
-        if let Some(refusal) = refuse_unscopable_tool(name, arguments) {
-            return refusal;
-        }
+    /// Answer a `tools/call` for `name`, including the lazy-mode meta-tools.
+    async fn handle_tool_call(&self, name: &str, arguments: &Value) -> Value {
         // Each tool call is a new command: the working copy or HEAD may have
         // changed since the last one.
         self.db.note_repl_command();
 
         match name {
-            "file_survey" => self.handle_file_survey(arguments).await,
-            "find_function" => self.handle_find_function(arguments).await,
-            "find_type" => self.handle_find_type(arguments).await,
-            "find_callers" => self.handle_find_callers(arguments).await,
-            "find_calls" => self.handle_find_calls(arguments).await,
-            "find_implementors" => self.handle_find_implementors(arguments).await,
-            "find_registrations" => self.handle_find_registrations(arguments).await,
-            "find_callchain" => self.handle_find_callchain(arguments).await,
-            "diff_functions" => self.handle_diff_functions(arguments).await,
-            "grep_functions" => self.handle_grep_functions(arguments).await,
-            "vgrep_functions" => self.handle_vgrep_functions(arguments).await,
-            "find_commit" => self.handle_find_commit(arguments).await,
-            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(arguments).await,
-            "lore_search" => self.handle_lore_search(arguments).await,
-            "dig" => self.handle_dig(arguments).await,
-            "vlore_similar_emails" => self.handle_vlore_similar_emails(arguments).await,
-            "indexing_status" => self.handle_indexing_status().await,
-            "list_branches" => self.handle_list_branches().await,
-            "compare_branches" => self.handle_compare_branches(arguments).await,
-            // Lazy loading meta-tools
             "list_categories" => self.handle_list_categories().await,
             "get_tools" => self.handle_get_tools(arguments).await,
             "call_tool" => self.handle_call_tool(arguments).await,
-            _ => tool_error(format!("Unknown tool: {}", name)),
+            _ => self
+                .run_tool(name, arguments)
+                .await
+                .unwrap_or_else(|| tool_error(format!("Unknown tool: {}", name))),
         }
+    }
+
+    /// Run one of semcode's tools, or return `None` when `name` is not one.
+    async fn run_tool(&self, name: &str, args: &Value) -> Option<Value> {
+        if let Some(refusal) = refuse_unscopable_tool(name, args) {
+            return Some(refusal);
+        }
+
+        Some(match name {
+            "file_survey" => self.handle_file_survey(args).await,
+            "find_function" => self.handle_find_function(args).await,
+            "find_type" => self.handle_find_type(args).await,
+            "find_callers" => self.handle_find_callers(args).await,
+            "find_calls" => self.handle_find_calls(args).await,
+            "find_implementors" => self.handle_find_implementors(args).await,
+            "find_registrations" => self.handle_find_registrations(args).await,
+            "find_callchain" => self.handle_find_callchain(args).await,
+            "diff_functions" => self.handle_diff_functions(args).await,
+            "grep_functions" => self.handle_grep_functions(args).await,
+            "vgrep_functions" => self.handle_vgrep_functions(args).await,
+            "find_commit" => self.handle_find_commit(args).await,
+            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(args).await,
+            "lore_search" => self.handle_lore_search(args).await,
+            "dig" => self.handle_dig(args).await,
+            "vlore_similar_emails" => self.handle_vlore_similar_emails(args).await,
+            "indexing_status" => self.handle_indexing_status().await,
+            "list_branches" => self.handle_list_branches().await,
+            "compare_branches" => self.handle_compare_branches(args).await,
+            _ => return None,
+        })
     }
 
     // Lazy loading meta-tool handlers
@@ -3883,53 +3853,20 @@ impl McpServer {
         let empty_obj = json!({});
         let tool_args = args.get("arguments").unwrap_or(&empty_obj);
 
-        if let Some(refusal) = refuse_unscopable_tool(tool_name, tool_args) {
-            return refusal;
-        }
-
-        // Dispatch to the underlying tool handler directly
-        // (avoids async recursion through handle_tool_call)
-        match tool_name {
-            "file_survey" => self.handle_file_survey(tool_args).await,
-            "find_function" => self.handle_find_function(tool_args).await,
-            "find_type" => self.handle_find_type(tool_args).await,
-            "find_callers" => self.handle_find_callers(tool_args).await,
-            "find_calls" => self.handle_find_calls(tool_args).await,
-            "find_implementors" => self.handle_find_implementors(tool_args).await,
-            "find_registrations" => self.handle_find_registrations(tool_args).await,
-            "find_callchain" => self.handle_find_callchain(tool_args).await,
-            "diff_functions" => self.handle_diff_functions(tool_args).await,
-            "grep_functions" => self.handle_grep_functions(tool_args).await,
-            "vgrep_functions" => self.handle_vgrep_functions(tool_args).await,
-            "find_commit" => self.handle_find_commit(tool_args).await,
-            "vcommit_similar_commits" => self.handle_vcommit_similar_commits(tool_args).await,
-            "lore_search" => self.handle_lore_search(tool_args).await,
-            "dig" => self.handle_dig(tool_args).await,
-            "vlore_similar_emails" => self.handle_vlore_similar_emails(tool_args).await,
-            "indexing_status" => self.handle_indexing_status().await,
-            "list_branches" => self.handle_list_branches().await,
-            "compare_branches" => self.handle_compare_branches(tool_args).await,
-            // Meta-tools cannot be called via call_tool
-            "list_categories" | "get_tools" | "call_tool" => {
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Cannot call meta-tool '{}' via call_tool. Use it directly.", tool_name)
-                    }]
-                })
-            }
-            _ => {
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "Unknown tool: '{}'\nUse list_categories and get_tools to discover available tools.",
-                            tool_name
-                        )
-                    }]
-                })
-            }
-        }
+        let text = match tool_name {
+            "list_categories" | "get_tools" | "call_tool" => format!(
+                "Cannot call meta-tool '{}' via call_tool. Use it directly.",
+                tool_name
+            ),
+            _ => match self.run_tool(tool_name, tool_args).await {
+                Some(result) => return result,
+                None => format!(
+                    "Unknown tool: '{}'\nUse list_categories and get_tools to discover available tools.",
+                    tool_name
+                ),
+            },
+        };
+        json!({"content": [{"type": "text", "text": text}]})
     }
 
     // Tool implementation methods
@@ -6308,45 +6245,15 @@ async fn mcp_vcommit_similar_commits(
     Ok(String::from_utf8_lossy(&buffer).to_string())
 }
 
-/// Build the `notifications/message` payload for a background progress line.
-///
-/// The parameters of that notification carry the logged text in `data`; there is
-/// no `message` parameter, so a client that validates what it receives drops a
-/// notification built with that name.
-fn progress_notification(message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/message",
-        "params": {
-            "level": "info",
-            "data": message
-        }
-    })
-}
-
 /// Background task to index the current commit if needed (non-blocking)
 async fn index_current_commit_background(
     db_manager: Arc<DatabaseManager>,
     git_repo: String,
     indexing_state: Arc<tokio::sync::Mutex<IndexingState>>,
-    notification_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
 ) {
     eprintln!("[Background] Indexing task started");
 
-    // Helper to send MCP notifications
-    let send_notification = |message: String| {
-        let tx = notification_tx.clone();
-        tokio::spawn(async move {
-            let guard = tx.lock().await;
-            if let Some(sender) = guard.as_ref() {
-                let notification = progress_notification(&message);
-                let _ = sender.send(serde_json::to_string(&notification).unwrap_or_default());
-            }
-        });
-    };
-
     eprintln!("[Background] Background indexing task started");
-    send_notification("Semcode: Checking if indexing is needed...".to_string());
 
     // Get current git SHA
     let _git_sha = match semcode::git::get_git_sha(&git_repo) {
@@ -6371,9 +6278,6 @@ async fn index_current_commit_background(
             state.status = IndexingStatus::Failed {
                 error: "Not in a git repository".to_string(),
             };
-            send_notification(
-                "Semcode: Not in a git repository, skipping auto-indexing".to_string(),
-            );
             return;
         }
         Err(e) => {
@@ -6383,7 +6287,6 @@ async fn index_current_commit_background(
             state.status = IndexingStatus::Failed {
                 error: error_msg.clone(),
             };
-            send_notification(format!("Semcode: {}", error_msg));
             return;
         }
     };
@@ -6467,7 +6370,6 @@ async fn index_current_commit_background(
             total: None,
         };
     }
-    send_notification("Semcode: Indexing current commit...".to_string());
 
     // Create synthetic range for current commit: HEAD^..HEAD
     let git_range = format!("{}^..{}", _git_sha, _git_sha);
@@ -6485,7 +6387,6 @@ async fn index_current_commit_background(
     {
         Ok(_) => {
             eprintln!("[Background] Indexing complete");
-            send_notification("Semcode: Indexing complete".to_string());
 
             // Update state to completed
             {
@@ -6501,14 +6402,9 @@ async fn index_current_commit_background(
                 Ok((needs_optimization, _diagnostic_msg)) => {
                     if needs_optimization {
                         eprintln!("[Background] Database needs optimization");
-                        send_notification("Semcode: Optimizing database...".to_string());
                         match db_manager.optimize_database().await {
                             Ok(()) => {
                                 eprintln!("[Background] Database optimization complete");
-                                send_notification(
-                                    "Semcode: Database optimization complete, ready for queries"
-                                        .to_string(),
-                                );
                             }
                             Err(e) => {
                                 eprintln!(
@@ -6519,7 +6415,6 @@ async fn index_current_commit_background(
                         }
                     } else {
                         eprintln!("[Background] Database is healthy, skipping optimization");
-                        send_notification("Semcode: Database ready for queries".to_string());
                     }
                 }
                 Err(e) => {
@@ -6537,185 +6432,204 @@ async fn index_current_commit_background(
                 error: format!("Indexing failed: {}", e),
             };
             state.completed_at = Some(std::time::SystemTime::now());
-            send_notification(format!("Semcode: Indexing failed: {}", e));
         }
     }
 }
 
-async fn write_message<W: AsyncWrite + Unpin>(stdout: &mut W, message: &str) -> Result<()> {
-    stdout.write_all(message.as_bytes()).await?;
-    stdout.write_all(b"\n").await?;
-    stdout.flush().await?;
-    Ok(())
+/// JSON-RPC error code for a tool call refused because every slot is busy.
+const SERVER_BUSY: ErrorCode = ErrorCode(-32001);
+
+/// One tool call. It may be !Send: the protocol layer polls it on the
+/// blocking worker it runs on.
+type ToolFuture = Pin<Box<dyn Future<Output = Value>>>;
+
+/// Starts a tool call from its name and arguments.
+type ToolRunner = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
+
+/// The MCP protocol layer: rmcp handles the session, this maps its requests
+/// onto semcode's tools.
+///
+/// Tool calls run on blocking workers, at most as many at once as there are
+/// slots. A call beyond that is refused at once with a retryable error rather
+/// than queued, so a client can back off instead of waiting blind.
+struct McpHandler {
+    info: ServerConfig,
+    tools: Vec<Tool>,
+    run_tool: ToolRunner,
+    slots: Arc<Semaphore>,
 }
 
-async fn write_response<W: AsyncWrite + Unpin>(stdout: &Mutex<W>, response: &Value) -> Result<()> {
-    let message = serde_json::to_string(response)?;
-    write_message(&mut *stdout.lock().await, &message).await
-}
-
-async fn serve_requests<W, F, Fut>(
-    mut lines: mpsc::Receiver<io::Result<String>>,
-    stdout: Arc<Mutex<W>>,
-    limit: usize,
-    handle_request: F,
-) -> Result<()>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-    F: Fn(Value) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Value>,
-{
-    let runtime = tokio::runtime::Handle::current();
-    let capacity = Arc::new(Semaphore::new(limit));
-    let mut requests = JoinSet::new();
-
-    loop {
-        let line = tokio::select! {
-            biased;
-            Some(finished) = requests.join_next(), if !requests.is_empty() => {
-                finished??;
-                continue;
-            }
-            line = lines.recv() => line,
-        };
-        let Some(line) = line else {
-            break;
-        };
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let request: Value = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                eprintln!("Failed to parse JSON request: {error}");
-                write_response(
-                    &stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": {"code": -32700, "message": "Parse error"}
-                    }),
-                )
-                .await?;
-                continue;
-            }
-        };
-
-        let method = request["method"].as_str().unwrap_or("");
-        if request.get("id").is_none() {
-            match method {
-                "notifications/initialized" => eprintln!("Client initialized"),
-                "notifications/cancelled" => eprintln!("Cancellation notification received"),
-                _ => eprintln!("Received notification: {method}"),
-            }
-            continue;
-        }
-
-        // Protocol requests are lightweight and can run while all tool slots are occupied.
-        if method != "tools/call" {
-            write_response(&stdout, &handle_request(request).await).await?;
-            continue;
-        }
-
-        let id = request["id"].clone();
-        let Ok(permit) = capacity.clone().try_acquire_owned() else {
-            write_response(
-                &stdout,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32001,
-                        "message": "Server is at its concurrent request limit",
-                        "data": {"retryable": true}
-                    }
-                }),
-            )
-            .await?;
-            continue;
-        };
-
-        let handle_request = handle_request.clone();
-        let runtime = runtime.clone();
-        let stdout = stdout.clone();
-        requests.spawn(async move {
-            let worker = tokio::task::spawn_blocking(move || {
-                // Tool handlers can contain synchronous work and futures that are
-                // !Send. Poll them on a blocking worker, with async I/O and any
-                // tasks they spawn using the long-lived server runtime.
-                runtime.block_on(handle_request(request))
-            });
-            let response = match worker.await {
-                Ok(response) => response,
-                Err(error) => {
-                    eprintln!("MCP request {id} failed: {error}");
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32603, "message": "Request worker failed"}
-                    })
-                }
-            };
-            let message = serde_json::to_string(&response)?;
-            // Wait for the writer before releasing the slot. This bounds pending
-            // responses and makes the slot available before the client sees its reply.
-            let mut stdout = stdout.lock().await;
-            drop(permit);
-            write_message(&mut *stdout, &message).await
+impl McpHandler {
+    fn new(server: Arc<McpServer>, limit: usize) -> Result<Self> {
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "semcode-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(server.instructions());
+        let tools = server
+            .tools()
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()?;
+        let run_tool: ToolRunner = Arc::new(move |name, arguments| {
+            let server = server.clone();
+            Box::pin(async move { server.handle_tool_call(&name, &arguments).await })
         });
+        Ok(Self::with_runner(info, tools, limit, run_tool))
     }
 
-    // At EOF, finish requests already admitted so a client can close its input
-    // and still read all responses.
-    while let Some(finished) = requests.join_next().await {
-        finished??;
-    }
-    Ok(())
-}
-
-async fn run_stdio_server(server: Arc<McpServer>, limit: usize) -> Result<()> {
-    let (stdin_tx, lines) = mpsc::channel(1);
-    // A pending stdin read can outlive the transport when writing fails.
-    // Keep it on a detached thread so it cannot hold up runtime shutdown.
-    std::thread::Builder::new()
-        .name("semcode-mcp-stdin".into())
-        .spawn(move || {
-            for line in io::stdin().lock().lines() {
-                let failed = line.is_err();
-                if stdin_tx.blocking_send(line).is_err() || failed {
-                    break;
-                }
-            }
-        })?;
-
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
-    let (notification_tx, mut notification_rx) = mpsc::unbounded_channel::<String>();
-    *server.notification_tx.lock().await = Some(notification_tx);
-
-    let stdout_for_notifications = stdout.clone();
-    let notifications = async move {
-        while let Some(notification) = notification_rx.recv().await {
-            let mut stdout = stdout_for_notifications.lock().await;
-            write_message(&mut *stdout, &notification).await?;
+    fn with_runner(
+        info: ServerConfig,
+        tools: Vec<Tool>,
+        limit: usize,
+        run_tool: ToolRunner,
+    ) -> Self {
+        Self {
+            info,
+            tools,
+            run_tool,
+            slots: Arc::new(Semaphore::new(limit)),
         }
-        Ok(())
-    };
-
-    eprintln!("MCP server ready on stdin/stdout");
-    let requests = serve_requests(lines, stdout, limit, move |request| {
-        let server = server.clone();
-        async move { server.handle_request(request).await }
-    });
-    tokio::select! {
-        result = requests => result,
-        result = notifications => result,
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        self.info.clone()
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools.clone()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let slot = self.slots.clone().try_acquire_owned().map_err(|_| {
+            ErrorData::new(
+                SERVER_BUSY,
+                "Server is at its concurrent request limit",
+                Some(json!({"retryable": true})),
+            )
+        })?;
+        let run_tool = self.run_tool.clone();
+        let name = request.name.into_owned();
+        let arguments = request.arguments.map_or(Value::Null, Value::Object);
+        let runtime = tokio::runtime::Handle::current();
+        let result = tokio::task::spawn_blocking(move || {
+            // The worker owns the slot, so it is free again only once the work
+            // has stopped, never merely because the client cancelled. It is
+            // released when the worker returns, before rmcp writes the
+            // response: responses queued for a client that is slow to read
+            // are not counted, and rmcp does not bound that queue.
+            let _slot = slot;
+            // Tools can contain synchronous work and futures that are !Send,
+            // so poll them here, with async I/O and any tasks they spawn on
+            // the server runtime. A cancelled call is dropped at its next
+            // await; work between awaits runs to the end.
+            runtime.block_on(async {
+                tokio::select! {
+                    result = run_tool(name, arguments) => Some(result),
+                    () = context.ct.cancelled() => None,
+                }
+            })
+        })
+        .await
+        .map_err(|error| ErrorData::internal_error(format!("Tool worker failed: {error}"), None))?
+        // rmcp discards the response to a cancelled request.
+        .ok_or_else(|| ErrorData::internal_error("Tool call cancelled", None))?;
+        let mut result: CallToolResult = serde_json::from_value(result).map_err(|error| {
+            ErrorData::internal_error(format!("Invalid tool result: {error}"), None)
+        })?;
+        // Deserializing leaves the result type unset; rmcp strips it again for
+        // peers older than 2026-07-28.
+        result.result_type = Some(ResultType::COMPLETE);
+        Ok(result.into())
+    }
+}
+
+/// Stops the service when a write fails.
+///
+/// rmcp logs a failed response write and keeps reading, so a client that
+/// closed our stdout but not our stdin would leave the server running with
+/// nowhere to answer.
+struct CancelOnWriteError<W> {
+    inner: W,
+    cancel: CancellationToken,
+}
+
+impl<W> CancelOnWriteError<W> {
+    fn check<T>(&self, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let Poll::Ready(Err(_)) = &poll {
+            self.cancel.cancel();
+        }
+        poll
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CancelOnWriteError<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.check(poll)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.check(poll)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.check(poll)
+    }
+}
+
+/// Serve `handler` over a reader and writer until the input ends, the
+/// output fails, or the handshake does.
+async fn serve<R, W>(handler: McpHandler, input: R, output: W) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let cancel = CancellationToken::new();
+    let output = CancelOnWriteError {
+        inner: output,
+        cancel: cancel.clone(),
+    };
+    match handler.serve_with_ct((input, output), cancel).await {
+        Ok(service) => {
+            service.waiting().await?;
+            Ok(())
+        }
+        // A client that closes its input before initializing has ended the
+        // session, not failed it.
+        Err(ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // Once the session ends, nothing left can reach the client: a tool
+    // still running has lost its response, and a blocking stdin read may
+    // never return. Exit without waiting for either.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
     // Suppress ORT verbose logging
     std::env::set_var("ORT_LOG_LEVEL", "ERROR");
 
@@ -6752,8 +6666,7 @@ async fn main() -> Result<()> {
     let db_for_indexing = server.db.clone();
     let git_repo_for_indexing = args.git_repo.clone();
     let indexing_state_for_bg = server.indexing_state.clone();
-    let notification_tx_for_bg = server.notification_tx.clone();
-    let indexing_handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         // Ensure tables exist before indexing
         if let Err(e) = db_for_indexing.create_tables().await {
             eprintln!("[Background] Error creating/verifying tables: {}", e);
@@ -6763,22 +6676,15 @@ async fn main() -> Result<()> {
             db_for_indexing,
             git_repo_for_indexing,
             indexing_state_for_bg,
-            notification_tx_for_bg,
         )
         .await;
     });
 
-    // Give the background task a chance to start before entering the blocking loop
-    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-
     // Run MCP server on stdio
-    let result = run_stdio_server(server, args.max_concurrent_requests).await;
-
-    // Gracefully shutdown the background indexing task
-    indexing_handle.abort();
-    let _ = indexing_handle.await;
-
-    result
+    let handler = McpHandler::new(server, args.max_concurrent_requests)?;
+    let (stdin, stdout) = rmcp::transport::stdio_pipes();
+    eprintln!("MCP server ready on stdin/stdout");
+    serve(handler, stdin, stdout).await
 }
 
 #[cfg(test)]
@@ -6787,6 +6693,20 @@ mod tests {
     use clap::Parser;
     use semcode::FunctionInfo;
     use std::env;
+
+    /// A server over `db` with no git checkout, for handler tests.
+    fn test_server(db: Arc<DatabaseManager>) -> McpServer {
+        McpServer {
+            db,
+            database_path: String::new(),
+            default_git_sha: None,
+            model_path: None,
+            git_repo_path: ".".to_string(),
+            page_cache: PageCache::new(),
+            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
+            lazy_mode: false,
+        }
+    }
 
     #[test]
     fn request_limit_preserves_blocking_pool_headroom() {
@@ -6846,85 +6766,247 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stdio_overlaps_tools_and_keeps_protocol_responsive() {
-        use std::time::Duration;
-        use tokio::io::{duplex, AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
-        use tokio::time::timeout;
+    /// A client for [`McpHandler`] over an in-memory pipe, speaking raw
+    /// JSON-RPC lines so tests see exactly what goes on the wire.
+    struct TestClient {
+        input: tokio::io::DuplexStream,
+        output: tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+        server: tokio::task::JoinHandle<Result<()>>,
+    }
 
-        async fn send(lines: &mpsc::Sender<io::Result<String>>, id: u32, method: &str, name: &str) {
-            let request = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": {"name": name}
-            });
-            lines.send(Ok(request.to_string())).await.unwrap();
+    impl TestClient {
+        async fn start(handler: McpHandler) -> Self {
+            use tokio::io::AsyncBufReadExt;
+
+            let (input, server_input) = tokio::io::duplex(4096);
+            let (server_output, output) = tokio::io::duplex(4096);
+            let server = tokio::spawn(serve(handler, server_input, server_output));
+            let mut client = Self {
+                input,
+                output: tokio::io::BufReader::new(output).lines(),
+                server,
+            };
+            client
+                .send(json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "0"}
+                    }
+                }))
+                .await;
+            assert_eq!(client.receive().await["id"], 0);
+            client
+                .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .await;
+            client
         }
 
-        async fn receive<R: AsyncBufRead + Unpin>(lines: &mut Lines<R>) -> Value {
-            let line = timeout(Duration::from_secs(5), lines.next_line())
+        async fn send(&mut self, message: Value) {
+            use tokio::io::AsyncWriteExt;
+            self.input
+                .write_all(format!("{message}\n").as_bytes())
                 .await
-                .expect("server should respond while the slow tools are held")
-                .unwrap()
                 .unwrap();
+        }
+
+        async fn call(&mut self, id: u32, name: &str) {
+            self.send(json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name}
+            }))
+            .await;
+        }
+
+        async fn cancel(&mut self, id: u32) {
+            self.send(json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": id}
+            }))
+            .await;
+        }
+
+        /// Call `quick` from `first_id` on until a slot admits it.
+        async fn call_until_admitted(&mut self, first_id: u32) {
+            for id in first_id..first_id + 100 {
+                self.call(id, "quick").await;
+                let reply = self.receive().await;
+                assert_eq!(reply["id"], id);
+                if reply.get("result").is_some() {
+                    return;
+                }
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("no slot came back");
+        }
+
+        async fn receive(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(5), self.output.next_line())
+                .await
+                .expect("server should respond")
+                .unwrap()
+                .expect("server closed its output");
             serde_json::from_str(&line).unwrap()
         }
 
-        for limit in [1, 2] {
-            let (client_reader, server_writer) = duplex(4096);
-            let mut responses = BufReader::new(client_reader).lines();
-            let (client_writer, lines) = mpsc::channel(1);
-            let started = Arc::new(tokio::sync::Notify::new());
-            let started_by_worker = started.clone();
-            let (release, hold) = std::sync::mpsc::channel();
-            let hold = Arc::new(std::sync::Mutex::new(hold));
-            let server = tokio::spawn(serve_requests(
-                lines,
-                Arc::new(Mutex::new(server_writer)),
-                limit,
-                move |request| {
-                    let started = started_by_worker.clone();
-                    let hold = hold.clone();
-                    async move {
-                        if request["params"]["name"] == "slow" {
-                            started.notify_one();
-                            hold.lock()
-                                .unwrap()
-                                .recv_timeout(Duration::from_secs(10))
-                                .unwrap();
-                        }
-                        json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
-                    }
-                },
-            ));
-
-            send(&client_writer, 1, "tools/call", "slow").await;
-            timeout(Duration::from_secs(5), started.notified())
-                .await
-                .unwrap();
-            send(&client_writer, 2, "ping", "").await;
-            assert_eq!(receive(&mut responses).await["id"], 2);
-
-            send(&client_writer, 3, "tools/call", "quick").await;
-            let reply = receive(&mut responses).await;
-            assert_eq!(reply["id"], 3);
-            if limit == 1 {
-                assert_eq!(reply["error"]["code"], -32001);
-                assert_eq!(reply["error"]["data"]["retryable"], true);
-            } else {
-                assert_eq!(reply["result"], json!({}));
-            }
-
-            drop(client_writer);
-            release.send(()).unwrap();
-            assert_eq!(receive(&mut responses).await["id"], 1);
-            timeout(Duration::from_secs(5), server)
+        /// Close the input and wait for the server to finish.
+        async fn finish(self) {
+            drop(self.input);
+            tokio::time::timeout(Duration::from_secs(10), self.server)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    use std::time::Duration;
+
+    /// Controls for the tools of [`held_handler`].
+    struct Held {
+        /// Notified when `slow` or `busy` starts.
+        started: Arc<tokio::sync::Notify>,
+        /// Lets `slow` finish.
+        release: Arc<tokio::sync::Notify>,
+        /// Lets `busy` finish.
+        unblock: std::sync::mpsc::Sender<()>,
+    }
+
+    /// A handler whose `slow` tool waits at an await until released, whose
+    /// `busy` tool blocks its thread until unblocked, and whose other tools
+    /// answer with what `respond` makes of their name.
+    fn held_handler(limit: usize, respond: fn(&str) -> Value) -> (McpHandler, Held) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (unblock, blocked) = std::sync::mpsc::channel();
+        let blocked = Arc::new(std::sync::Mutex::new(blocked));
+        let (started_by_tool, released) = (started.clone(), release.clone());
+        let run_tool: ToolRunner = Arc::new(move |name, _| {
+            let (started, released) = (started_by_tool.clone(), released.clone());
+            let blocked = blocked.clone();
+            Box::pin(async move {
+                match name.as_str() {
+                    "slow" => {
+                        started.notify_one();
+                        released.notified().await;
+                    }
+                    "busy" => {
+                        started.notify_one();
+                        let blocked = blocked.lock().unwrap();
+                        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    _ => {}
+                }
+                respond(&name)
+            })
+        });
+        let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        let handler = McpHandler::with_runner(info, Vec::new(), limit, run_tool);
+        (
+            handler,
+            Held {
+                started,
+                release,
+                unblock,
+            },
+        )
+    }
+
+    fn text_result(name: &str) -> Value {
+        json!({"content": [{"type": "text", "text": name}]})
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_calls_beyond_the_limit_are_refused_as_retryable() {
+        for limit in [1, 2] {
+            let (handler, held) = held_handler(limit, text_result);
+            let mut client = TestClient::start(handler).await;
+
+            client.call(1, "slow").await;
+            tokio::time::timeout(Duration::from_secs(5), held.started.notified())
+                .await
+                .unwrap();
+            client.call(2, "quick").await;
+            let reply = client.receive().await;
+            assert_eq!(reply["id"], 2);
+            if limit == 1 {
+                assert_eq!(reply["error"]["code"], -32001, "{reply}");
+                assert_eq!(reply["error"]["data"]["retryable"], true, "{reply}");
+            } else {
+                assert_eq!(reply["result"]["content"][0]["text"], "quick", "{reply}");
+            }
+
+            held.release.notify_one();
+            assert_eq!(client.receive().await["id"], 1);
+            client.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_call_stops_and_frees_its_slot() {
+        let (handler, held) = held_handler(1, text_result);
+        let mut client = TestClient::start(handler).await;
+
+        client.call(1, "slow").await;
+        tokio::time::timeout(Duration::from_secs(5), held.started.notified())
+            .await
+            .unwrap();
+        client.cancel(1).await;
+
+        // `slow` is never released: the slot comes back only because the
+        // cancelled call was dropped and its worker exited.
+        client.call_until_admitted(2).await;
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_call_keeps_its_slot_until_its_work_stops() {
+        let (handler, held) = held_handler(1, text_result);
+        let mut client = TestClient::start(handler).await;
+
+        client.call(1, "busy").await;
+        tokio::time::timeout(Duration::from_secs(5), held.started.notified())
+            .await
+            .unwrap();
+        client.cancel(1).await;
+
+        // `busy` is in synchronous work, where it cannot be dropped, so the
+        // cancel must not free its slot.
+        client.call(2, "quick").await;
+        let reply = client.receive().await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+
+        held.unblock.send(()).unwrap();
+        client.call_until_admitted(3).await;
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_failures_and_meta_reach_the_client_as_results() {
+        // A failure while running a tool is a tool execution error: the
+        // JSON-RPC response carries it as a result, not as a protocol error,
+        // with any `_meta` the tool attached.
+        let (handler, _held) = held_handler(1, |_| {
+            json!({
+                "content": [{"type": "text", "text": "Cannot resolve branch"}],
+                "isError": true,
+                "_meta": {"index_stale": true, "command": "semcode-index -s ."}
+            })
+        });
+        let mut client = TestClient::start(handler).await;
+
+        client.call(1, "compare_branches").await;
+        let reply = client.receive().await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_tool_error(&reply["result"], "Cannot resolve branch");
+        assert_eq!(reply["result"]["_meta"]["index_stale"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["_meta"]["command"], "semcode-index -s .",
+            "{reply}"
+        );
+        client.finish().await;
     }
 
     // Combined into a single test so the three cases don't race on the
@@ -7098,18 +7180,6 @@ mod tests {
     }
 
     #[test]
-    fn test_progress_notification_carries_data() {
-        let notification = progress_notification("Semcode: Indexing complete");
-
-        assert_eq!(notification["method"], "notifications/message");
-        assert_eq!(notification["params"]["level"], "info");
-        assert_eq!(notification["params"]["data"], "Semcode: Indexing complete");
-        // `message` is not one of the notification's parameters: building the
-        // payload with it leaves the required `data` unset.
-        assert!(notification["params"].get("message").is_none());
-    }
-
-    #[test]
     fn test_indexing_status_transitions() {
         let mut state = IndexingState::new();
 
@@ -7263,17 +7333,7 @@ mod tests {
         db.insert_lore_emails(&emails, &known_ids).await.unwrap();
         db.create_lore_fts_indices().await.unwrap();
 
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let text = |response: &Value| response["content"][0]["text"].as_str().unwrap().to_string();
 
@@ -7317,17 +7377,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let result = server.handle_indexing_status().await;
         let content = result["content"][0]["text"].as_str().unwrap();
@@ -7354,15 +7404,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7392,15 +7435,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7425,15 +7461,8 @@ mod tests {
         db.create_tables().await.unwrap();
 
         let server = McpServer {
-            db: db.clone(),
             database_path: temp_dir.path().join("db").to_string_lossy().into_owned(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db.clone())
         };
 
         // A fresh index is current, so nothing is refused.
@@ -7478,11 +7507,12 @@ mod tests {
             .refuse_stale_index()
             .await
             .expect("a stale index must be refused");
-        assert_eq!(refusal["index_stale"], json!(true));
         assert_eq!(refusal["isError"], json!(true));
-        assert_eq!(refusal["written_by"], json!(0));
-        assert_eq!(refusal["expected"], json!(semcode::SCHEMA_VERSION));
-        assert!(refusal["command"]
+        let meta = &refusal["_meta"];
+        assert_eq!(meta["index_stale"], json!(true));
+        assert_eq!(meta["written_by"], json!(0));
+        assert_eq!(meta["expected"], json!(semcode::SCHEMA_VERSION));
+        assert!(meta["command"]
             .as_str()
             .unwrap()
             .starts_with("semcode-index -s "));
@@ -7506,15 +7536,8 @@ mod tests {
         };
 
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(state)),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server.handle_indexing_status().await;
@@ -7641,17 +7664,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
         let cases = [
             (
@@ -7693,25 +7706,10 @@ mod tests {
             ),
         ];
         for (params, expected) in cases {
-            let result = server.handle_tool_call(&params).await;
+            let name = params["name"].as_str().unwrap();
+            let result = server.handle_tool_call(name, &params["arguments"]).await;
             assert_tool_error(&result, expected);
         }
-
-        // A failure while running a tool is a tool execution error: the
-        // JSON-RPC response carries it as a result, not as a protocol error.
-        let response = server
-            .handle_request(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "compare_branches", "arguments": {
-                    "branch1": "semcode-no-such-branch-a",
-                    "branch2": "semcode-no-such-branch-b"
-                }}
-            }))
-            .await;
-        assert!(response.get("error").is_none(), "{response}");
-        assert_tool_error(&response["result"], "Cannot resolve branch");
     }
 
     #[tokio::test]
@@ -7723,15 +7721,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server.handle_list_categories().await;
@@ -7754,15 +7745,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7787,15 +7771,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7816,15 +7793,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         let result = server
@@ -7845,15 +7815,8 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
         // Try to call meta-tools via call_tool
@@ -7888,15 +7851,8 @@ mod tests {
             .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
             git_repo_path: temp_dir.path().to_string_lossy().into_owned(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
+            ..test_server(db)
         };
 
         let result = server
@@ -7918,24 +7874,21 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: true, // Enable lazy mode
+            lazy_mode: true,
+            ..test_server(db)
         };
 
-        let result = server.handle_list_tools().await;
-        let tools = result["tools"].as_array().unwrap();
+        // Through the handler, so the schemas also convert to rmcp tools.
+        let handler = McpHandler::new(Arc::new(server), 1).unwrap();
 
         // Should return exactly 3 meta-tools
-        assert_eq!(tools.len(), 3, "Lazy mode should return 3 meta-tools");
+        assert_eq!(
+            handler.tools.len(),
+            3,
+            "Lazy mode should return 3 meta-tools"
+        );
 
-        let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        let tool_names: Vec<&str> = handler.tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(tool_names.contains(&"list_categories"));
         assert!(tool_names.contains(&"get_tools"));
         assert!(tool_names.contains(&"call_tool"));
@@ -7949,23 +7902,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false, // Disable lazy mode
-        };
-
-        let result = server.handle_list_tools().await;
-        let tools = result["tools"].as_array().unwrap();
+        let handler = McpHandler::new(Arc::new(test_server(db)), 1).unwrap();
 
         // Should return all 19 tools
-        assert_eq!(tools.len(), 19, "Non-lazy mode should return all 19 tools");
+        assert_eq!(
+            handler.tools.len(),
+            19,
+            "Non-lazy mode should return all 19 tools"
+        );
     }
 
     #[tokio::test]
@@ -7977,19 +7921,11 @@ mod tests {
                 .unwrap(),
         );
         let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_mode: true,
+            ..test_server(db)
         };
 
-        let init = server.handle_initialize(&json!({})).await;
-        let instructions = init["instructions"].as_str().unwrap();
+        let instructions = server.instructions();
         assert!(instructions.contains("Server is running in lazy mode"));
         assert!(instructions.contains("list_categories"));
         assert!(!instructions.contains("## Recipes"));
@@ -8003,20 +7939,9 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let server = McpServer {
-            db,
-            database_path: String::new(),
-            default_git_sha: None,
-            model_path: None,
-            git_repo_path: ".".to_string(),
-            page_cache: PageCache::new(),
-            indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            notification_tx: Arc::new(tokio::sync::Mutex::new(None)),
-            lazy_mode: false,
-        };
+        let server = test_server(db);
 
-        let init = server.handle_initialize(&json!({})).await;
-        let instructions = init["instructions"].as_str().unwrap();
+        let instructions = server.instructions();
         assert!(instructions.contains("# semcode usage guide"));
         assert!(instructions.contains("## Recipes"));
     }
@@ -8076,13 +8001,8 @@ mod tests {
         /// Run background indexing to the end with a fresh state.
         async fn run(&self) -> Arc<tokio::sync::Mutex<IndexingState>> {
             let state = Arc::new(tokio::sync::Mutex::new(IndexingState::new()));
-            index_current_commit_background(
-                self.db.clone(),
-                self.repo.clone(),
-                state.clone(),
-                Arc::new(tokio::sync::Mutex::new(None)),
-            )
-            .await;
+            index_current_commit_background(self.db.clone(), self.repo.clone(), state.clone())
+                .await;
             state
         }
     }
@@ -8168,16 +8088,6 @@ mod tests {
         assert!(state.completed_at.is_some());
     }
 
-    async fn background_state() -> (
-        std::sync::Arc<tokio::sync::Mutex<IndexingState>>,
-        std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
-    ) {
-        (
-            std::sync::Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
-            std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-        )
-    }
-
     /// A HEAD that only adds an opted-out file never indexes it through
     /// the background path: the shared trigger drops it, so the run is
     /// skipped and the file stays out of the index.
@@ -8218,12 +8128,11 @@ mod tests {
         git_run(repo, &["commit", "-q", "-m", "v2 adds python"]);
         let sha2 = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let (state, tx) = background_state().await;
+        let state = Arc::new(Mutex::new(IndexingState::new()));
         index_current_commit_background(
             db_manager.clone(),
             repo.to_string_lossy().into_owned(),
             state,
-            tx,
         )
         .await;
 
@@ -8286,12 +8195,11 @@ mod tests {
         git_run(repo, &["commit", "-q", "-m", "v2 rename"]);
         let sha2 = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let (state, tx) = background_state().await;
+        let state = Arc::new(Mutex::new(IndexingState::new()));
         index_current_commit_background(
             db_manager.clone(),
             repo.to_string_lossy().into_owned(),
             state,
-            tx,
         )
         .await;
 
@@ -8345,12 +8253,11 @@ mod tests {
         );
         db_manager.create_tables().await.unwrap();
 
-        let (state, tx) = background_state().await;
+        let state = Arc::new(Mutex::new(IndexingState::new()));
         index_current_commit_background(
             db_manager.clone(),
             repo.to_string_lossy().into_owned(),
             state,
-            tx,
         )
         .await;
 
@@ -8409,12 +8316,11 @@ mod tests {
         git_run(repo, &["commit", "-q", "-m", "v3 makefile only"]);
         let sha3 = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let (state, tx) = background_state().await;
+        let state = Arc::new(Mutex::new(IndexingState::new()));
         index_current_commit_background(
             db_manager.clone(),
             repo.to_string_lossy().into_owned(),
             state,
-            tx,
         )
         .await;
 
@@ -8469,12 +8375,11 @@ mod tests {
         std::fs::remove_dir_all(repo.join("t.db").join("schema_meta.lance")).unwrap();
         std::fs::write(repo.join("t.db").join("schema_meta.lance"), b"garbage").unwrap();
 
-        let (state, tx) = background_state().await;
+        let state = Arc::new(Mutex::new(IndexingState::new()));
         index_current_commit_background(
             db_manager.clone(),
             repo.to_string_lossy().into_owned(),
             state.clone(),
-            tx,
         )
         .await;
 

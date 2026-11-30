@@ -295,9 +295,36 @@ You can test the MCP server outside of Claude:
 # Start the MCP server manually
 ./bin/semcode-mcp --database /path/to/your.db
 
-# It will wait for JSON-RPC input on stdin
+# It waits for JSON-RPC on stdin, one message per line; most clients start
+# with an `initialize` request
 # Press Ctrl+C to exit
 ```
+
+#### Protocol Details
+
+The server uses the official Rust MCP SDK (`rmcp`) over stdio and accepts
+every protocol version the SDK supports. Background indexing progress is
+reported by the `indexing_status` tool and on stderr.
+
+- **Concurrency:** at most `--max-concurrent-requests` tool calls run at
+  once (default 2). A call beyond that is refused immediately with JSON-RPC
+  error `-32001` and `"data": {"retryable": true}`. A slot is held until
+  the call's work has stopped. Responses waiting to be written do not count
+  against the limit, and nothing bounds them: a client that stops reading
+  stdout while it keeps sending requests grows the server's memory.
+- **Cancellation:** a cancelled call stops at its next wait for I/O, such as
+  a database query, and its slot is then freed. Computation between those
+  points runs to the end first.
+- **End of input:** when stdin closes, responses to calls already running
+  are written for up to 5 seconds; then the server exits without waiting
+  for the rest.
+- **Messages:** each JSON-RPC message is one line of at most 16 MiB; a
+  longer line is dropped without a reply. Lines that are not valid JSON-RPC
+  are ignored.
+- **Stale index:** a query against an index written by an older semcode is
+  refused with an `isError` result. Its text gives the rebuild command, and
+  its `_meta` carries the same facts as fields: `index_stale` (`true`),
+  `written_by` and `expected` (schema versions), and `command`.
 
 **Security Notes:**
 - The MCP server operates in read-only mode
