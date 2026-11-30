@@ -122,6 +122,32 @@ async fn a_file_read_by_this_extractor_may_be_skipped() {
 }
 
 #[tokio::test]
+async fn an_asm_file_written_by_this_build_is_current() {
+    // The indexer records `extractor_version_for_file`, which spells an
+    // assembly path `N+asm-M`. The reader must expect that same spelling:
+    // when it derived the expectation from the language map instead, every
+    // tree with a `.S` file read stale on a freshly built index.
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let db = manager(dir.path()).await;
+
+    let version = semcode::extractor_version_for_file(Path::new("arch/x86/entry.S"), false);
+    db.mark_files_processed(vec![semcode::ProcessedFileRecord {
+        file: "arch/x86/entry.S".to_string(),
+        git_sha: Some("deadbeef".to_string()),
+        git_file_sha: "cafe1234".to_string(),
+        extractor_version: Some(version),
+    }])
+    .await
+    .unwrap();
+
+    assert!(
+        !db.index_predates_reader().await.unwrap(),
+        "a freshly indexed asm file makes the index look stale"
+    );
+}
+
+#[tokio::test]
 async fn a_processed_file_without_an_extractor_version_is_stale() {
     let dir = tempfile::tempdir().unwrap();
     let db = manager(dir.path()).await;

@@ -824,8 +824,6 @@ impl SchemaManager {
             return Ok(None);
         };
         let headers_as_cpp = self.recorded_headers_as_cpp().await?.unwrap_or(false);
-        let expected_versions = crate::extractor_versions();
-        let shared_version = crate::EXTRACTOR_VERSION.to_string();
         loop {
             let files = batch
                 .column_by_name("file")
@@ -837,12 +835,12 @@ impl SchemaManager {
                 .context("processed_files.extractor_version must be a string column")?;
             for (file, version) in files.iter().zip(versions.iter()) {
                 let file = file.context("processed_files.file must be non-null")?;
-                let expected =
-                    crate::Language::from_path_with_headers(Path::new(file), headers_as_cpp)
-                        .map_or(shared_version.as_str(), |language| {
-                            expected_versions[&language].as_str()
-                        });
-                if version != Some(expected) {
+                // The same spelling the indexer records
+                // (extractor_version_for_file): a hand-rolled lookup here
+                // drifts from the writer whenever a new path class (like
+                // the asm scanner's `N+asm-M`) appears on one side only.
+                let expected = crate::extractor_version_for_file(Path::new(file), headers_as_cpp);
+                if version != Some(expected.as_str()) {
                     return Ok(Some(true));
                 }
             }
