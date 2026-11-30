@@ -1241,6 +1241,47 @@ impl DatabaseManager {
         self.data_access_store.insert_batch(accesses).await
     }
 
+    /// Every access of the named data, however the receiver is typed.
+    pub async fn find_data_accesses_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_name(name).await
+    }
+
+    /// Every access of the named data at a revision: rows whose file at
+    /// its recorded hash is not in the revision's manifest are from another
+    /// version of the tree. No chained resolution: the row carries its
+    /// own receiver proof, so its own (file, hash) decides.
+    pub async fn find_data_accesses_by_name_git_aware(
+        &self,
+        name: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        Ok(crate::database::resolution::at_revision(
+            self.data_access_store.find_by_name(name).await?,
+            &manifest,
+            |a| (a.file_path.as_str(), a.git_file_hash.as_str()),
+        ))
+    }
+
+    /// Every access through a receiver typed as the named struct.
+    pub async fn find_data_accesses_by_container(
+        &self,
+        container: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_container(container).await
+    }
+
+    /// Every access inside the named function.
+    pub async fn find_data_accesses_by_caller(
+        &self,
+        caller_name: &str,
+    ) -> Result<Vec<crate::types::DataAccess>> {
+        self.data_access_store.find_by_caller(caller_name).await
+    }
+
     /// Record functions installed in struct members.
     pub async fn insert_registrations(
         &self,

@@ -44,6 +44,10 @@ fn print_command_help() {
         "registrations".yellow()
     );
     println!(
+        "  {} <name>   - Show every recorded access of named data",
+        "data-accesses".yellow()
+    );
+    println!(
         "  {} <name>           - Show complete callchain for <name>",
         "callchain".yellow()
     );

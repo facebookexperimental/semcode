@@ -171,3 +171,121 @@ async fn a_batch_holding_one_access_twice_still_inserts() {
         .expect("a batch holding an existing access twice must still insert");
     assert_eq!(count(&db, None).await, 1, "same key twice stores once");
 }
+
+#[tokio::test]
+async fn queries_answer_by_name_container_and_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = index_fixture(dir.path()).await;
+
+    let by_name = db.find_data_accesses_by_name("x").await.unwrap();
+    assert_eq!(by_name.len(), 4, "every touch of x, however typed");
+    assert!(by_name.iter().all(|a| a.name == "x"), "name filter holds");
+
+    let by_container = db.find_data_accesses_by_container("point").await.unwrap();
+    assert_eq!(by_container.len(), 6, "every receiver typed point");
+
+    let by_caller = db.find_data_accesses_by_caller("use_both").await.unwrap();
+    assert_eq!(by_caller.len(), 2, "x and y read in use_both");
+    assert!(
+        by_caller.iter().all(|a| a.access == AccessKind::Read),
+        "both are reads"
+    );
+
+    let missing = db.find_data_accesses_by_name("no_such_name").await.unwrap();
+    assert!(missing.is_empty(), "unknown name finds nothing");
+}
+
+#[tokio::test]
+async fn show_command_lists_every_touch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = index_fixture(dir.path()).await;
+    let git_sha = git::get_git_sha(dir.path()).unwrap().unwrap();
+
+    let mut out = Vec::new();
+    semcode::callchain::show_data_accesses_to_writer(&db, "x", &mut out, &git_sha)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    for caller in ["get_x", "addr_x", "bump", "use_both"] {
+        assert!(text.contains(caller), "lists {caller}:\n{text}");
+    }
+    for kind in ["read", "write", "addr"] {
+        assert!(text.contains(kind), "shows {kind}:\n{text}");
+    }
+
+    let mut empty = Vec::new();
+    semcode::callchain::show_data_accesses_to_writer(&db, "no_such_name", &mut empty, &git_sha)
+        .await
+        .unwrap();
+    let empty_text = String::from_utf8(empty).unwrap();
+    assert!(
+        empty_text.contains("no recorded access"),
+        "empty answer says so:\n{empty_text}"
+    );
+}
+
+#[tokio::test]
+async fn revision_filter_holds_back_later_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    write_fixture(repo);
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "fixture"]);
+    let first_sha = git::get_git_sha(repo).unwrap().unwrap();
+
+    // A second commit adds one more touch of x.
+    std::fs::write(
+        repo.join("point.c"),
+        "struct point { int x; int y; };\n\
+         int get_x(struct point *p) { return p->x; }\n\
+         void set_y(struct point *p, int v) { p->y = v; }\n\
+         int addr_x(struct point *p) { return &p->x != 0; }\n\
+         void bump(struct point *p) { p->x++; }\n\
+         int use_both(struct point *p) { return p->x + p->y; }\n\
+         int again(struct point *p) { return p->x; }\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "one more touch"]);
+    let second_sha = git::get_git_sha(repo).unwrap().unwrap();
+
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    for sha in [&first_sha, &second_sha] {
+        semcode::git_range::process_git_tree(
+            repo,
+            sha,
+            &["c".to_string()],
+            db.clone(),
+            false,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    let at_first = db
+        .find_data_accesses_by_name_git_aware("x", &first_sha)
+        .await
+        .unwrap();
+    assert_eq!(at_first.len(), 4, "first revision sees four touches");
+    assert!(
+        at_first.iter().all(|a| a.caller_name != "again"),
+        "the later touch is held back"
+    );
+
+    let at_second = db
+        .find_data_accesses_by_name_git_aware("x", &second_sha)
+        .await
+        .unwrap();
+    assert_eq!(at_second.len(), 5, "second revision sees all five");
+}

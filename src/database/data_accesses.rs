@@ -6,7 +6,9 @@
 // against the types table, the dispatch-sites join pattern.
 use anyhow::Result;
 use arrow::array::{ArrayRef, Int64Builder, RecordBatch, RecordBatchIterator, StringBuilder};
+use futures::TryStreamExt;
 use lancedb::connection::Connection;
+use lancedb::query::{ExecutableQuery, QueryBase};
 use std::sync::Arc;
 
 use crate::database::get_column;
@@ -114,9 +116,46 @@ impl DataAccessStore {
         Ok(())
     }
 
-    // Read path lands in commit 3 (find_by_*); kept beside the
-    // writer so the column contract lives in one file.
-    #[allow(dead_code)]
+    pub async fn find_by_name(&self, name: &str) -> Result<Vec<DataAccess>> {
+        self.find_where("name", name).await
+    }
+
+    /// Every access through a receiver the file types as the named struct.
+    /// Untyped receivers join nothing: the row records only what its file
+    /// proves, and guessing an owner would invent accesses.
+    pub async fn find_by_container(&self, container: &str) -> Result<Vec<DataAccess>> {
+        self.find_where("container_type", container).await
+    }
+
+    pub async fn find_by_caller(&self, caller_name: &str) -> Result<Vec<DataAccess>> {
+        self.find_where("caller_name", caller_name).await
+    }
+
+    async fn find_where(&self, column: &str, value: &str) -> Result<Vec<DataAccess>> {
+        let table = self
+            .connection
+            .open_table("data_accesses")
+            .execute()
+            .await?;
+        let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .only_if(format!("{column} = '{escaped}'"))
+            .execute()
+            .await?
+            .try_collect()
+            .await?;
+
+        let mut accesses = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                accesses.push(Self::access_from_batch(batch, row)?);
+            }
+        }
+
+        Ok(accesses)
+    }
+
     fn access_from_batch(batch: &RecordBatch, row: usize) -> Result<DataAccess> {
         use arrow::array::{Array, Int64Array, StringArray};
 

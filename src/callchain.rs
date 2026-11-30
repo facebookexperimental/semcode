@@ -1321,6 +1321,69 @@ pub async fn show_registrations(db: &DatabaseManager, name: &str, git_sha: &str)
     show_registrations_to_writer(db, name, &mut stdout(), git_sha).await
 }
 
+/// Every recorded access of one data name, at a revision.
+pub async fn show_data_accesses_to_writer(
+    db: &DatabaseManager,
+    name: &str,
+    writer: &mut dyn Write,
+    git_sha: &str,
+) -> Result<()> {
+    writeln!(writer, "Finding accesses of data {}", name.cyan())?;
+
+    let found = db
+        .find_data_accesses_by_name_git_aware(name, git_sha)
+        .await?;
+
+    if found.is_empty() {
+        writeln!(
+            writer,
+            "{} no recorded access touches {}",
+            "Info:".yellow(),
+            name
+        )?;
+        return Ok(());
+    }
+
+    let header = format!("\n{}", "=== Data accesses ===".bold().green());
+    writeln!(writer, "{header}")?;
+    writeln!(writer, "{} places touch it:", found.len())?;
+
+    for (i, access) in found.iter().enumerate() {
+        let owner = access
+            .container_type
+            .as_deref()
+            .map(|t| format!("{}::", t.cyan()))
+            .unwrap_or_default();
+        let where_in = if access.caller_name.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", access.caller_name)
+        };
+        writeln!(
+            writer,
+            "  {}. {}{} {} at {}:{}{} [{}]",
+            (i + 1).to_string().yellow(),
+            owner,
+            access.name.cyan(),
+            access.access.as_str(),
+            access.file_path.bright_black(),
+            access.line,
+            where_in.bright_black(),
+            access
+                .receiver_expr
+                .as_deref()
+                .unwrap_or_default()
+                .bright_black()
+        )?;
+    }
+
+    Ok(())
+}
+
+pub async fn show_data_accesses(db: &DatabaseManager, name: &str, git_sha: &str) -> Result<()> {
+    show_data_accesses_to_writer(db, name, &mut stdout(), git_sha).await
+}
+
 /// Where to look, as one line: role and place, in the order stored.
 fn describe_locations(locations: &[crate::types::EdgeLocation]) -> String {
     locations
