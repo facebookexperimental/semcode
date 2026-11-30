@@ -25,6 +25,10 @@ fn print_command_help() {
         "file_survey".yellow(),
         "survey".yellow()
     );
+    println!(
+        "  {} <path> - Show functions defined in one source file",
+        "file-funcs".yellow()
+    );
 
     // Call Graph Commands
     println!(
@@ -245,6 +249,7 @@ pub fn print_help() {
     println!("  func printk                    # Find function by name");
     println!("  func \"btrfs_.*\"                # Find functions using regex pattern");
     println!("  type struct task_struct        # Find struct by name");
+    println!("  file-funcs mm/page_alloc.c       # Show functions defined in a file");
     println!("  callers mutex_lock             # Show what calls mutex_lock");
     println!("  calls schedule                 # Show what schedule calls");
     println!("  callchain kmalloc              # Show complete call graph");
