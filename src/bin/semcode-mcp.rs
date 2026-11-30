@@ -1484,30 +1484,78 @@ async fn mcp_show_commit_range(
 
     // Step 3: Process commits in chunks of 256 with database-level filtering
     const CHUNK_SIZE: usize = 256;
-
-    // Convert regex and symbol patterns to strings for database filtering
-    let regex_filter_patterns: Vec<String> = regex_filters
-        .iter()
-        .map(|re| re.as_str().to_string())
-        .collect();
-    let symbol_filter_patterns: Vec<String> = symbol_filters
-        .iter()
-        .map(|re| re.as_str().to_string())
-        .collect();
+    // Upper bound on commits read from git when they are not indexed
+    const MAX_GIT_FALLBACK_COMMITS: usize = 1_000;
 
     // Collect all filtered commits from all chunks first
     let mut all_filtered_commits = Vec::new();
+    let mut git_fallback_count = 0usize;
+    let mut git_fallback_skipped = 0usize;
     for chunk_start in (0..range_commits.len()).step_by(CHUNK_SIZE) {
         let chunk_end = (chunk_start + CHUNK_SIZE).min(range_commits.len());
         let chunk = &range_commits[chunk_start..chunk_end];
 
-        // Query this chunk with database-level filtering
-        let chunk_results = db
-            .query_commits_chunk_filtered(chunk, &regex_filter_patterns, &symbol_filter_patterns)
-            .await?;
+        // Fetch this chunk unfiltered so commits missing from the index can
+        // be told apart from commits the filters reject; the regex and symbol
+        // filters are applied below.
+        let mut chunk_results = db.query_commits_chunk_filtered(chunk, &[], &[]).await?;
 
-        // Apply author, subject, and path filtering to chunk results
+        // Read commits missing from the index from git, up to a bound, as
+        // the single-commit path does.
+        let indexed: std::collections::HashSet<&str> =
+            chunk_results.iter().map(|c| c.git_sha.as_str()).collect();
+        let missing: Vec<String> = chunk
+            .iter()
+            .filter(|sha| !indexed.contains(sha.as_str()))
+            .cloned()
+            .collect();
+        for sha in missing {
+            if git_fallback_count >= MAX_GIT_FALLBACK_COMMITS {
+                git_fallback_skipped += 1;
+                continue;
+            }
+            match git::get_commit_info_from_git(params.git_repo_path, &sha) {
+                Ok(c) => {
+                    git_fallback_count += 1;
+                    chunk_results.push(semcode::GitCommitInfo {
+                        git_sha: c.git_sha,
+                        parent_sha: c.parent_sha,
+                        author: c.author,
+                        subject: c.subject,
+                        message: c.message,
+                        tags: std::collections::HashMap::new(),
+                        diff: c.diff,
+                        symbols: c.symbols,
+                        files: c.files,
+                    });
+                }
+                Err(e) => {
+                    writeln!(
+                        buffer,
+                        "Warning: Failed to read commit {} from git: {}",
+                        sha, e
+                    )?;
+                }
+            }
+        }
+
         for commit in chunk_results {
+            // Apply regex filters (ALL must match, in message OR diff)
+            if !regex_filters
+                .iter()
+                .all(|re| re.is_match(&commit.message) || re.is_match(&commit.diff))
+            {
+                continue;
+            }
+
+            // Apply symbol filters (ALL must match)
+            if !symbol_filters
+                .iter()
+                .all(|re| commit.symbols.iter().any(|symbol| re.is_match(symbol)))
+            {
+                continue;
+            }
+
             // Apply author filters (ANY must match - OR logic)
             if !author_filters.is_empty() {
                 let matches_any = author_filters.iter().any(|re| re.is_match(&commit.author));
@@ -1537,6 +1585,26 @@ async fn mcp_show_commit_range(
             }
             all_filtered_commits.push(commit);
         }
+    }
+
+    if git_fallback_count > 0 {
+        writeln!(
+            buffer,
+            "⚠️ Warning: {} commit(s) not found in index - read from git",
+            git_fallback_count
+        )?;
+    }
+    if git_fallback_skipped > 0 {
+        writeln!(
+            buffer,
+            "⚠️ Warning: {} more commit(s) not found in index were skipped (git fallback is limited to {} commits)",
+            git_fallback_skipped, MAX_GIT_FALLBACK_COMMITS
+        )?;
+        writeln!(
+            buffer,
+            "Hint: Run 'semcode-index --git {}' to index this range",
+            range
+        )?;
     }
 
     // Step 4: Build reachable commits set if needed (for > 10 filtered commits)
@@ -4286,9 +4354,7 @@ impl McpServer {
             verbose
         );
 
-        // Note: We need git_repo_path for reachability checks
-        // Get it from the database manager or discover from current directory
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         // Check if git_range is provided
         if let Some(range) = git_range {
@@ -4429,9 +4495,7 @@ impl McpServer {
             limit
         );
 
-        // Note: We need git_repo_path for git range resolution and reachability checks
-        // Get it from the database manager or discover from current directory
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         let params = VCommitParams {
             query_text,
@@ -4635,7 +4699,7 @@ impl McpServer {
             until_date.as_deref().unwrap_or("")
         );
 
-        let git_repo_path = "."; // MCP server typically runs in the repo directory
+        let git_repo_path = self.git_repo_path.as_str();
 
         let params = DigLoreParams {
             commit_ish: commit,
