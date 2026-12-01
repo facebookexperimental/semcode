@@ -379,6 +379,18 @@ Then do a vector run:
 Then you can do vector searches with the vgrep command either in the
 query tool or MCP.
 
+A model made by an older nomic2vec.py has an extra `[UNK]` token that moves
+every later token id one row off its embedding, and semcode refuses to load
+it ("embeddings has N rows, but the tokenizer has N+1 tokens").  Fix it in
+place.  Vectors made with it used the wrong rows, so remove them and make
+them again:
+
+```
+scripts/fix_model2vec_tokenizer.py ~/.cache/semcode/models/model2vec
+rm -rf .semcode.db/vectors.lance .semcode.db/commit_vectors.lance .semcode.db/lore_vectors.lance
+semcode-index -s . --vectors
+```
+
 ### Model Storage
 
 This is only relevant for vector searching
