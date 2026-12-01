@@ -6792,6 +6792,7 @@ dependencies = [
  "similar",
  "streaming-iterator",
  "tempfile",
+ "tokenizers",
  "tokio",
  "tokio-util",
  "tower",

@@ -69,6 +69,9 @@ tokio-util = "0.7"     # CancellationToken shared with rmcp
 # Tests reach lance's WriteParams, which lancedb does not re-export.  Pin
 # the exact version lancedb resolves to, so the two cannot drift apart.
 lance = { version = "=14.0.2", default-features = false }
+# The synthetic vector test builds a toy Unigram tokenizer from a JSON
+# string.  Pin the exact version model2vec-rs resolves to.
+tokenizers = "=0.21.4"
 
 [[bin]]
 name = "semcode-index"

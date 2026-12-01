@@ -223,3 +223,152 @@ mod tests {
         println!("Processed: {processed:?}");
     }
 }
+
+/// End-to-end vector search over a toy vocabulary, built entirely in
+/// memory: no model download, no files, no network.
+///
+/// The table is crafted so that two texts sharing a distinctive token
+/// must rank above texts sharing only filler.  Any misalignment between
+/// token ids and embedding rows (the nomic2vec `[UNK]`-insert shape from
+/// PR #178, or any future variant) scrambles the rows the words read and
+/// flips the ordering, so this guards the whole tokenize-index-pool-rank
+/// path, not one incident.
+#[cfg(test)]
+mod synthetic_vector_tests {
+    use super::*;
+    use model2vec_rs::model::StaticModel;
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    const DIM: usize = 256;
+    const UNK: usize = 0;
+    const BTRFS: usize = 1;
+    const XFS: usize = 2;
+
+    /// Toy Unigram tokenizer: every content word is its own piece, so
+    /// segmentation is deterministic and each word reads exactly one row.
+    /// With `shifted`, a stray `[UNK]` is inserted at id 1, moving every
+    /// later token one id up while the table stays put (the PR #178 shape).
+    fn tiny_tokenizer(shifted: bool) -> tokenizers::Tokenizer {
+        let mut vocab: Vec<(String, f64)> = vec![
+            ("<unk>".to_string(), 0.0),
+            ("btrfs".to_string(), -1.0),
+            ("xfs".to_string(), -1.0),
+            ("extent".to_string(), -1.0),
+            ("tree".to_string(), -1.0),
+            ("balance".to_string(), -1.0),
+            ("repair".to_string(), -1.0),
+            ("code".to_string(), -1.0),
+        ];
+        if shifted {
+            vocab.insert(1, ("[UNK]".to_string(), -1.0));
+        }
+        let pieces: Vec<String> = vocab
+            .iter()
+            .map(|(piece, score)| format!("[\"{}\",{}]", piece, score))
+            .collect();
+        let unk_id: usize = vocab.iter().position(|(p, _)| p == "<unk>").unwrap();
+        let json = format!(
+            concat!(
+                "{{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,",
+                "\"added_tokens\":[],",
+                "\"normalizer\":{{\"type\":\"Lowercase\"}},",
+                "\"pre_tokenizer\":{{\"type\":\"Whitespace\"}},",
+                "\"post_processor\":null,\"decoder\":null,",
+                "\"model\":{{\"type\":\"Unigram\",\"vocab\":[{}],",
+                "\"unk_id\":{},\"byte_fallback\":false}}}}"
+            ),
+            pieces.join(","),
+            unk_id
+        );
+        tokenizers::Tokenizer::from_str(&json).expect("toy tokenizer must parse")
+    }
+
+    /// Toy table: `btrfs` and `xfs` read orthogonal rows, every other
+    /// content word reads the same filler row, `<unk>` reads zeros.
+    /// 256 columns so the production dimension check passes untouched.
+    fn tiny_table(rows: usize) -> Vec<f32> {
+        let mut table = vec![0.0f32; rows * DIM];
+        table[BTRFS * DIM] = 1.0;
+        table[XFS * DIM + 1] = 1.0;
+        for row in 0..rows {
+            if row != UNK && row != BTRFS && row != XFS {
+                table[row * DIM + 2] = 0.5;
+            }
+        }
+        table
+    }
+
+    fn tiny_vectorizer(shifted: bool) -> Result<CodeVectorizer> {
+        let rows = if shifted { 9 } else { 8 };
+        let model = StaticModel::from_owned(
+            tiny_tokenizer(shifted),
+            tiny_table(rows),
+            rows,
+            DIM,
+            true,
+            None,
+            None,
+        )?;
+        Ok(CodeVectorizer {
+            model: Arc::new(model),
+        })
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let (dot, na, nb) = a
+            .iter()
+            .zip(b.iter())
+            .fold((0.0, 0.0, 0.0), |(d, x, y), (&p, &q)| {
+                (d + p * q, x + p * p, y + q * q)
+            });
+        dot / (na.sqrt() * nb.sqrt())
+    }
+
+    #[test]
+    fn shared_token_ranks_above_unshared() {
+        let v = tiny_vectorizer(false).expect("toy model must load");
+        let query = v.vectorize_code("btrfs extent tree").unwrap();
+        let same = v.vectorize_code("btrfs balance").unwrap();
+        let other = v.vectorize_code("xfs repair").unwrap();
+
+        assert!(
+            (cosine(&query, &query) - 1.0).abs() < 1e-5,
+            "self-similarity must be 1.0"
+        );
+        // Each distinctive word must read its own row: any id/row
+        // scramble (shifted, rotated, off-by-one) puts the energy
+        // in the wrong coordinate.
+        let btrfs = v.vectorize_code("btrfs").unwrap();
+        let xfs = v.vectorize_code("xfs").unwrap();
+        assert!(btrfs[0] > 0.9, "btrfs must read row 1, got {btrfs:?}");
+        assert!(xfs[1] > 0.9, "xfs must read row 2, got {xfs:?}");
+        assert!(
+            cosine(&query, &same) > cosine(&query, &other) + 0.3,
+            "shared distinctive token must outrank filler overlap: {} vs {}",
+            cosine(&query, &same),
+            cosine(&query, &other)
+        );
+    }
+
+    #[test]
+    fn shifted_ids_refuse_to_load() {
+        // The PR #178 shape: the tokenizer grew by one inserted token
+        // while the table did not.  model2vec-rs 0.5 rejects the mismatch
+        // instead of silently embedding every token with its neighbour.
+        let err = StaticModel::from_owned(
+            tiny_tokenizer(true),
+            tiny_table(8),
+            8,
+            DIM,
+            true,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("but the tokenizer has"),
+            "unexpected error: {err}"
+        );
+    }
+}
