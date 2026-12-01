@@ -597,70 +597,12 @@ def main():
 
         sys.exit(1)
 
-    # Fix tokenizer configuration for compatibility with semcode
-    try:
-        print("Fixing tokenizer configuration for semcode compatibility...")
-        import json
-
-        # Load and fix the tokenizer config
-        config_path = output_dir / "tokenizer.json"
-        if config_path.exists():
-            with open(config_path, 'r') as f:
-                tokenizer_config = json.load(f)
-
-            # Get the current vocabulary
-            if "model" in tokenizer_config and "vocab" in tokenizer_config["model"]:
-                vocab = tokenizer_config["model"]["vocab"]
-
-                # Check if [UNK] already exists
-                unk_exists = False
-                for token, score in vocab:
-                    if token == "[UNK]":
-                        unk_exists = True
-                        print("  Found existing [UNK] token")
-                        break
-
-                if not unk_exists:
-                    print("  Adding [UNK] token to vocabulary")
-                    # Add [UNK] token at the same score as <unk>
-                    unk_score = -12.638995969314884  # Same as <unk>
-                    vocab.insert(1, ["[UNK]", unk_score])  # Insert after <pad>
-
-                # Update unk_id to point to the [UNK] token (position 1)
-                tokenizer_config["model"]["unk_id"] = 1
-                print("  Set unk_id to 1 for [UNK] token")
-
-                # Save the fixed tokenizer config
-                with open(config_path, 'w') as f:
-                    json.dump(tokenizer_config, f, separators=(',', ':'))
-                print("  ✓ Updated tokenizer configuration")
-
-        # Also create/update tokenizer_config.json for additional compatibility
-        tokenizer_config_path = output_dir / "tokenizer_config.json"
-        if tokenizer_config_path.exists():
-            with open(tokenizer_config_path, 'r') as f:
-                config = json.load(f)
-        else:
-            config = {}
-
-        # Ensure unk_token is properly set
-        config["unk_token"] = {
-            "content": "[UNK]",
-            "__type": "AddedToken",
-            "lstrip": False,
-            "normalized": False,
-            "rstrip": False,
-            "single_word": False,
-            "special": True
-        }
-
-        with open(tokenizer_config_path, 'w') as f:
-            json.dump(config, f, indent=2)
-        print("  ✓ Updated tokenizer_config.json")
-
-    except Exception as e:
-        print(f"⚠ Warning: Could not fix tokenizer configuration: {e}")
-        print("  The model may still work but might have compatibility issues with some tools")
+    # Point unk_id at "<unk>" and check that the tokenizer ids match the
+    # embedding rows.  Do not add tokens to the vocabulary: every token id
+    # indexes its own embedding row, and an insert shifts all later ids.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fix_model2vec_tokenizer import fix
+    fix(output_dir)
 
     # Verify fast CPU inference
     try:
