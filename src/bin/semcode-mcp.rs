@@ -3632,9 +3632,13 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "minLength": 1 },
-                                "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+                                "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+                                "indexed_at": {
+                                    "type": "integer",
+                                    "description": "Unix time, in seconds, when the branch was last indexed"
+                                }
                             },
-                            "required": ["name", "commit"],
+                            "required": ["name", "commit", "indexed_at"],
                             "additionalProperties": false
                         }
                     }
@@ -5019,7 +5023,8 @@ impl McpServer {
                         }
                         structured_branches.push(json!({
                             "name": branch.branch_name,
-                            "commit": branch.tip_commit
+                            "commit": branch.tip_commit,
+                            "indexed_at": branch.indexed_at
                         }));
 
                         // Check if branch is up-to-date
@@ -5047,7 +5052,11 @@ impl McpServer {
                             &branch.tip_commit[..8.min(branch.tip_commit.len())],
                             remote_info
                         ));
-                        output.push_str(&format!("    Status: {}\n\n", status));
+                        output.push_str(&format!("    Status: {}\n", status));
+                        let indexed_at = chrono::DateTime::from_timestamp(branch.indexed_at, 0)
+                            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .unwrap_or_else(|| branch.indexed_at.to_string());
+                        output.push_str(&format!("    Indexed: {}\n\n", indexed_at));
                     }
 
                     output.push_str(&format!("Total: {} branch(es) indexed\n", branches.len()));

@@ -171,6 +171,13 @@ fn run(command: &mut std::process::Command) {
     assert!(status.success(), "{command:?} failed");
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
 /// Index `main`, then advance it while leaving the checkout at the indexed commit.
 fn indexed_repo() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -296,7 +303,9 @@ async fn initialize_negotiates_the_client_version() {
 
 #[tokio::test]
 async fn lists_and_calls_list_branches() {
+    let started_at = unix_now();
     let (repo, indexed_commit) = indexed_repo();
+    let finished_at = unix_now();
     let mut server = Server::start_in(repo, Transport::Pipes);
     server.initialize("2025-06-18").await;
 
@@ -310,10 +319,16 @@ async fn lists_and_calls_list_branches() {
     let output_schema = &list_branches["outputSchema"];
     assert_eq!(output_schema["required"], json!(["version", "branches"]));
     assert_eq!(output_schema["properties"]["version"]["const"], 1);
-    assert_eq!(
-        output_schema["properties"]["branches"]["items"]["required"],
-        json!(["name", "commit"])
-    );
+    let item_schema = &output_schema["properties"]["branches"]["items"];
+    for field in ["name", "commit", "indexed_at"] {
+        assert!(
+            item_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field)),
+            "{item_schema}"
+        );
+    }
 
     let reply = server
         .request(2, "tools/call", json!({"name": "list_branches"}))
@@ -322,9 +337,18 @@ async fn lists_and_calls_list_branches() {
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("main ("), "{reply}");
     assert!(text.contains("Status: outdated"), "{reply}");
-    assert_eq!(
-        reply["result"]["structuredContent"],
-        json!({"version": 1, "branches": [{"name": "main", "commit": indexed_commit}]})
+    let structured = &reply["result"]["structuredContent"];
+    assert_eq!(structured["version"], 1, "{reply}");
+    let branches = structured["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1, "{reply}");
+    assert_eq!(branches[0]["name"], "main");
+    assert_eq!(branches[0]["commit"], indexed_commit);
+    let indexed_at = branches[0]["indexed_at"]
+        .as_i64()
+        .expect("indexed_at is an integer");
+    assert!(
+        (started_at..=finished_at).contains(&indexed_at),
+        "indexed_at {indexed_at} is outside {started_at}..={finished_at}"
     );
 
     // End of input ends the server.
