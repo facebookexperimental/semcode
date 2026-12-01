@@ -106,6 +106,7 @@ impl WorkdirIndex {
         // Read git index for stat-based fast path (like `git status`)
         let t = std::time::Instant::now();
         let git_index = repo.open_index()?;
+        let index_timestamp = git_index.timestamp();
         let stat_options = repo.stat_options()?;
 
         // Build index map: path -> (stat, oid) for tracked files with supported extensions
@@ -201,14 +202,12 @@ impl WorkdirIndex {
             // costs. The target stat and the content read wait for a file
             // the fast path did not clear.
             let workdir_stat = gix::index::entry::Stat::from_fs(&gix_meta)?;
-            if idx_entry.stat.matches(&workdir_stat, stat_options) {
-                if let Some(head_oid) = head_oids.get(rel_path) {
-                    if idx_entry.oid == *head_oid {
-                        stat_clean += 1;
-                        continue;
-                    }
-                }
-                // Index stat matches but OID differs from HEAD → staged change, dirty
+            let matches_index = idx_entry.stat.matches(&workdir_stat, stat_options);
+            // A stat match at the index timestamp can hide a same-size edit.
+            let racy = matches_index && workdir_stat.is_racy(index_timestamp, stat_options);
+            if matches_index && !racy && head_oids.get(rel_path) == Some(&idx_entry.oid) {
+                stat_clean += 1;
+                continue;
             }
 
             // Slow path: the entry may be dirty, so stat the target now
@@ -220,9 +219,10 @@ impl WorkdirIndex {
             let (mtime_secs, mtime_nanos) = mtime_from_metadata(&meta);
             let size = meta.len();
 
-            // Check if we can reuse the previous cache entry (mtime+size unchanged)
+            // A racy stat match needs a content check even if the cache matches.
             if let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) {
-                if cached.mtime_secs == mtime_secs
+                if !racy
+                    && cached.mtime_secs == mtime_secs
                     && cached.mtime_nanos == mtime_nanos
                     && cached.size == size
                 {

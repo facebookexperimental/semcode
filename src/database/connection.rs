@@ -6683,236 +6683,19 @@ impl DatabaseManager {
         Ok(std::collections::HashSet::new())
     }
 
-    /// Search function bodies using regex patterns via LanceDB - searches sharded content tables
+    /// Search function bodies using regex patterns via LanceDB.
     pub async fn grep_function_bodies(
         &self,
         pattern: &str,
         path_pattern: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<FunctionInfo>, bool)> {
-        use futures::TryStreamExt;
-
-        // Step 1: Search all content shard tables for matching content
-        // Only escape single quotes for SQL string literal - preserve backslashes for regex
-        let escaped_pattern = pattern.replace("'", "''");
-
-        let where_clause = format!("regexp_like(content, '{escaped_pattern}')");
-
-        // Collect matching blake3 hashes from all content shards (content_0 through content_15)
-        let mut matching_hashes: Vec<String> = Vec::new();
-
-        // Query all 16 content shard tables
-        for shard in 0..16u8 {
-            let table_name = format!("content_{shard}");
-            let content_table = self.connection.open_table(&table_name).execute().await?;
-            let content_results = content_table
-                .query()
-                .select(Select::columns(&["blake3_hash"]))
-                .only_if(&where_clause)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            // Collect matching hashes from this shard
-            for batch in &content_results {
-                let blake3_hash_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-
-                for i in 0..batch.num_rows() {
-                    matching_hashes.push(blake3_hash_array.value(i).to_string());
-                }
-            }
-        }
-
-        if matching_hashes.is_empty() {
-            return Ok((Vec::new(), false));
-        }
-
-        // Step 2: Find functions that have these body hashes
-        let functions_table = self.connection.open_table("functions").execute().await?;
-        let mut matching_functions = Vec::new();
-        let mut limit_hit = false;
-
-        // Optimize batch processing based on hash count
-        let hash_count = matching_hashes.len();
-        let function_lookup_start = std::time::Instant::now();
-
-        // Determine processing strategy based on hash count and available parallelism
-        let available_cores = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(4);
-        let parallel_threshold = if available_cores >= 8 { 1000 } else { 2000 };
-
-        if hash_count <= parallel_threshold {
-            // For smaller result sets, use a single query for optimal performance
-            tracing::debug!(
-                "Using optimized single query for {} hashes (threshold: {})",
-                hash_count,
-                parallel_threshold
-            );
-
-            let hash_list: Vec<String> = matching_hashes
-                .iter()
-                .map(|hash| format!("'{hash}'"))
-                .collect();
-
-            let in_clause = hash_list.join(", ");
-            let filter = format!("body_hash IN ({in_clause})");
-
-            let function_results = functions_table
-                .query()
-                .only_if(filter)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            let functions = self
-                .function_store
-                .extract_functions_from_batches(&function_results)
-                .await?;
-            for func in functions {
-                if path_pattern.is_none() && limit > 0 && matching_functions.len() >= limit {
-                    limit_hit = true;
-                    break;
-                }
-                matching_functions.push(func);
-            }
-        } else {
-            // For larger result sets, use batched queries optimized for parallel processing
-            let chunk_size = 500; // Balanced size for parallel processing with 16 CPUs
-
-            // Process chunks concurrently for better performance
-            use futures::stream::{self, StreamExt};
-
-            let chunks: Vec<_> = matching_hashes.chunks(chunk_size).collect();
-            // Use up to 16 CPUs, but adapt based on available cores and chunk count
-            let max_concurrency = std::cmp::min(
-                16,
-                std::thread::available_parallelism()
-                    .map(|p| p.get())
-                    .unwrap_or(4),
-            );
-            let concurrent_limit = std::cmp::min(max_concurrency, chunks.len());
-
-            tracing::debug!("Using parallel batched queries: {} chunks of {} hashes each, {} concurrent workers ({} CPU cores available)",
-                chunks.len(), chunk_size, concurrent_limit,
-                std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1));
-
-            // Collect all function batches from every chunk, then do a single bulk
-            // content fetch across all chunks to avoid repeated table opens.
-            let mut all_function_batches: Vec<RecordBatch> = Vec::new();
-
-            let mut chunk_stream = stream::iter(chunks)
-                .map(|chunk| {
-                    let functions_table = &functions_table;
-                    async move {
-                        let hash_list: Vec<String> =
-                            chunk.iter().map(|hash| format!("'{hash}'")).collect();
-
-                        let in_clause = hash_list.join(", ");
-                        let filter = format!("body_hash IN ({in_clause})");
-
-                        let function_results = functions_table
-                            .query()
-                            .only_if(filter)
-                            .execute()
-                            .await?
-                            .try_collect::<Vec<_>>()
-                            .await?;
-
-                        Ok::<Vec<RecordBatch>, anyhow::Error>(function_results)
-                    }
-                })
-                .buffer_unordered(concurrent_limit);
-
-            while let Some(chunk_result) = chunk_stream.next().await {
-                all_function_batches.extend(chunk_result?);
-            }
-
-            let functions = self
-                .function_store
-                .extract_functions_from_batches(&all_function_batches)
-                .await?;
-
-            // Collect results, applying the limit
-            for func in functions {
-                if path_pattern.is_none() && limit > 0 && matching_functions.len() >= limit {
-                    limit_hit = true;
-                    break;
-                }
-                matching_functions.push(func);
-            }
-        }
-
-        let function_lookup_duration = function_lookup_start.elapsed();
-        tracing::debug!(
-            "Function body grep: pattern '{}' matched {} content entries, {} functions in {:?}{}",
-            pattern,
-            matching_hashes.len(),
-            matching_functions.len(),
-            function_lookup_duration,
-            if path_pattern.is_some() {
-                " (no limit applied yet - will limit after path filtering)"
-            } else {
-                ""
-            }
-        );
-
-        // Filter by path pattern if provided
-        let (final_functions, final_limit_hit) = if let Some(path_regex) = path_pattern {
-            match regex::RegexBuilder::new(path_regex)
-                .case_insensitive(true)
-                .build()
-            {
-                Ok(path_re) => {
-                    let original_count = matching_functions.len();
-                    let mut filtered = Vec::new();
-                    let mut path_limit_hit = false;
-
-                    // Apply path filter while respecting limit (0 = unlimited)
-                    for func in matching_functions {
-                        if path_re.is_match(&func.file_path) {
-                            if limit > 0 && filtered.len() >= limit {
-                                path_limit_hit = true;
-                                break;
-                            }
-                            filtered.push(func);
-                        }
-                    }
-
-                    tracing::debug!(
-                        "Path filter '{}' reduced results from {} to {} functions",
-                        path_regex,
-                        original_count,
-                        filtered.len()
-                    );
-
-                    // When path filtering is used, limit applies to filtered results only
-                    (filtered, path_limit_hit)
-                }
-                Err(e) => {
-                    tracing::error!("Invalid path regex '{}': {}", path_regex, e);
-                    return Err(anyhow::anyhow!(
-                        "Invalid path regex '{}': {}",
-                        path_regex,
-                        e
-                    ));
-                }
-            }
-        } else {
-            (matching_functions, limit_hit)
-        };
-
-        Ok((final_functions, final_limit_hit))
+        self.grep_function_bodies_at_revision(pattern, path_pattern, limit, None)
+            .await
     }
 
-    /// Git-aware search function bodies using regex patterns via LanceDB - searches sharded content tables
-    /// Filters results to only include functions that exist at the specified git commit
+    /// Search function bodies at the specified git commit, with the working copy
+    /// overlay when that commit is checked out.
     pub async fn grep_function_bodies_git_aware(
         &self,
         pattern: &str,
@@ -6920,109 +6703,177 @@ impl DatabaseManager {
         limit: usize,
         git_sha: &str,
     ) -> Result<(Vec<FunctionInfo>, bool)> {
-        // Get workdir overlay matches first
-        let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.grep_functions(pattern, path_pattern));
-        let workdir_match_count = workdir_matches.len();
+        self.grep_function_bodies_at_revision(pattern, path_pattern, limit, Some(git_sha))
+            .await
+    }
 
-        // Step 1: Get all matching functions using the existing non-git-aware method
-        let (all_matching_functions, limit_hit_pre_filter) =
-            self.grep_function_bodies(pattern, path_pattern, 0).await?; // Use 0 for unlimited to get all matches first
+    async fn grep_function_bodies_at_revision(
+        &self,
+        pattern: &str,
+        path_pattern: Option<&str>,
+        limit: usize,
+        git_sha: Option<&str>,
+    ) -> Result<(Vec<FunctionInfo>, bool)> {
+        let path_regex = path_pattern
+            .map(|path| {
+                regex::RegexBuilder::new(path)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| anyhow::anyhow!("Invalid path regex '{path}': {e}"))
+            })
+            .transpose()?;
 
-        if all_matching_functions.is_empty() && workdir_matches.is_empty() {
-            return Ok((Vec::new(), false));
+        let (mut results, overlaid) = git_sha
+            .map(|sha| self.search_workdir(sha, |w| w.grep_functions(pattern, path_pattern)))
+            .unwrap_or_default();
+        let workdir_count = results.len();
+        let mut limit_hit = limit > 0 && workdir_count > limit;
+        if limit_hit {
+            results.truncate(limit);
         }
 
-        // Step 2: Extract unique file paths from matching functions
-        let unique_file_paths: Vec<String> = all_matching_functions
-            .iter()
-            .map(|f| f.file_path.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        tracing::debug!(
-            "grep_function_bodies_git_aware: Found {} matching functions in {} unique files, filtering by git SHA {}",
-            all_matching_functions.len(),
-            unique_file_paths.len(),
-            git_sha
-        );
-
-        // Step 3: Resolve file paths to git hashes at target commit
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&unique_file_paths, git_sha)
-            .await?;
-        if resolved_hashes.is_empty() {
-            tracing::warn!(
-                "No files resolved for grep pattern '{}' at commit '{}'",
-                pattern,
-                git_sha
-            );
-            return Ok((Vec::new(), false));
+        let batches = self.grep_function_batches(pattern).await?;
+        let mut candidates = Vec::new();
+        for batch in &batches {
+            let paths = crate::database::get_column::<StringArray>(batch, "file_path")?;
+            let hashes = crate::database::get_column::<StringArray>(batch, "git_file_hash")?;
+            for row in 0..batch.num_rows() {
+                let path = paths.value(row);
+                if !overlaid.contains(path)
+                    && path_regex.as_ref().is_none_or(|re| re.is_match(path))
+                {
+                    candidates.push((batch, row, path, hashes.value(row)));
+                }
+            }
         }
 
-        // Step 4: Filter functions to only those that exist in the git manifest
-        let mut git_filtered_functions = Vec::new();
-        let mut limit_hit = false;
-        let total_matching_functions = all_matching_functions.len();
+        let candidate_count = candidates.len();
+        let resolved_hashes = if let Some(sha) = git_sha.filter(|_| !candidates.is_empty()) {
+            let paths: Vec<String> = candidates
+                .iter()
+                .map(|&(_, _, path, _)| path)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            Some(self.resolve_git_file_hashes(&paths, sha).await?)
+        } else {
+            None
+        };
 
-        for func in &all_matching_functions {
-            // Check if this function's file SHA matches the git manifest
-            if let Some(expected_hash) = resolved_hashes.get(&func.file_path) {
-                if func.git_file_hash == *expected_hash {
-                    if limit > 0 && git_filtered_functions.len() >= limit {
+        let mut selected = Vec::new();
+        for (batch, row, path, hash) in candidates {
+            if resolved_hashes
+                .as_ref()
+                .is_some_and(|hashes| hashes.get(path).is_none_or(|expected| expected != hash))
+            {
+                continue;
+            }
+            // Decode only eligible rows. An unreadable row does not consume
+            // a result slot or count as an additional match.
+            match self
+                .function_store
+                .extract_function_metadata_from_batch(batch, row)
+            {
+                Ok(Some(meta)) => {
+                    if limit > 0 && results.len() + selected.len() >= limit {
                         limit_hit = true;
                         break;
                     }
-                    tracing::debug!(
-                        "Including function: {} in {} (hash: {})",
-                        func.name,
-                        func.file_path,
-                        func.git_file_hash
-                    );
-                    git_filtered_functions.push(func.clone());
-                } else {
-                    tracing::debug!(
-                        "Filtered out function: {} in {} (hash mismatch: {} vs {})",
-                        func.name,
-                        func.file_path,
-                        func.git_file_hash,
-                        expected_hash
-                    );
+                    selected.push(meta);
                 }
-            } else {
-                tracing::debug!(
-                    "Filtered out function: {} in {} (file not found in git manifest)",
-                    func.name,
-                    func.file_path
-                );
+                Ok(None) => {}
+                Err(e) => tracing::warn!("Skipping row {row} in batch: {e}"),
             }
         }
 
-        // Merge workdir results with DB results, excluding dirty/deleted files from DB
-        let mut merged = workdir_matches;
-        for func in git_filtered_functions {
-            if !overlaid.contains(&func.file_path) {
-                merged.push(func);
+        results.extend(self.function_store.load_function_bodies(selected).await?);
+        if let Some(sha) = git_sha {
+            tracing::info!(
+                "Git-aware grep: pattern '{}' found {} DB candidates + {} workdir matches, returned {} at git commit {}",
+                pattern,
+                candidate_count,
+                workdir_count,
+                results.len(),
+                sha
+            );
+        }
+        Ok((results, limit_hit))
+    }
+
+    /// Find function rows whose body hashes match a regex in the content shards.
+    async fn grep_function_batches(&self, pattern: &str) -> Result<Vec<RecordBatch>> {
+        use futures::stream::{self, StreamExt};
+
+        // Only escape single quotes for SQL string literal - preserve backslashes for regex.
+        let escaped_pattern = pattern.replace("'", "''");
+        let where_clause = format!("regexp_like(content, '{escaped_pattern}')");
+        let mut matching_hashes = Vec::new();
+        for shard in 0..16u8 {
+            let table_name = format!("content_{shard}");
+            let content_table = self.connection.open_table(&table_name).execute().await?;
+            let mut batches = content_table
+                .query()
+                .select(Select::columns(&["blake3_hash"]))
+                .only_if(&where_clause)
+                .execute()
+                .await?;
+
+            while let Some(batch) = batches.try_next().await? {
+                let hashes = crate::database::get_column::<StringArray>(&batch, "blake3_hash")?;
+                matching_hashes.extend(hashes.iter().flatten().map(str::to_owned));
             }
         }
 
-        let mut final_limit_hit = limit_hit || limit_hit_pre_filter;
-        if limit > 0 && merged.len() > limit {
-            merged.truncate(limit);
-            final_limit_hit = true;
+        let hash_count = matching_hashes.len();
+        if hash_count == 0 {
+            return Ok(Vec::new());
         }
 
-        tracing::info!(
-            "Git-aware grep: pattern '{}' matched {} DB functions + {} workdir, filtered to {} at git commit {}",
+        // Use one query for small sets and parallel chunks for large sets.
+        let available_cores = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4);
+        let parallel_threshold = if available_cores >= 8 { 1000 } else { 2000 };
+        let chunk_size = if hash_count <= parallel_threshold {
+            hash_count
+        } else {
+            500
+        };
+
+        let start = std::time::Instant::now();
+        let functions_table = self.connection.open_table("functions").execute().await?;
+        let mut chunks = stream::iter(matching_hashes.chunks(chunk_size))
+            .map(|chunk| {
+                let functions_table = &functions_table;
+                async move {
+                    let hash_list: Vec<_> = chunk.iter().map(|hash| format!("'{hash}'")).collect();
+                    let in_clause = hash_list.join(", ");
+                    let filter = format!("body_hash IN ({in_clause})");
+
+                    functions_table
+                        .query()
+                        .only_if(filter)
+                        .execute()
+                        .await?
+                        .try_collect::<Vec<_>>()
+                        .await
+                }
+            })
+            .buffer_unordered(available_cores.min(16));
+
+        let mut batches: Vec<RecordBatch> = Vec::new();
+        while let Some(chunk) = chunks.try_next().await? {
+            batches.extend(chunk);
+        }
+        tracing::debug!(
+            "Function body grep: pattern '{}' matched {} content entries and {} function rows in {:?}",
             pattern,
-            total_matching_functions,
-            workdir_match_count,
-            merged.len(),
-            git_sha
+            hash_count,
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            start.elapsed()
         );
-
-        Ok((merged, final_limit_hit))
+        Ok(batches)
     }
 
     /// Efficient callers function implementation following the 4-step algorithm:
@@ -10282,6 +10133,104 @@ mod tests {
             qualifier: None,
             is_static: false,
         }
+    }
+
+    #[tokio::test]
+    async fn function_body_grep_limits_matches_after_revision_and_path_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "core.trustctime", "false"]);
+        std::fs::write(repo.join("a.c"), "int grep_old(void) { return 0; }\n").unwrap();
+        git(repo, &["add", "a.c"]);
+        git(repo, &["commit", "-q", "-m", "first"]);
+        let first = head_of(repo);
+
+        let edited_path = repo.join("a.c");
+        std::fs::write(&edited_path, "int grep_current(void) { return 0; }\n").unwrap();
+        // Give the file and the index the same timestamp to reproduce the
+        // racy Git stat match regardless of how long the queries take.
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let edited_file = std::fs::File::options()
+            .write(true)
+            .open(&edited_path)
+            .unwrap();
+        edited_file.set_modified(mtime).unwrap();
+        std::fs::write(repo.join("b.c"), "int grep_other(void) { return 0; }\n").unwrap();
+        git(repo, &["add", "a.c", "b.c"]);
+        git(repo, &["commit", "-q", "-m", "second"]);
+        let second = head_of(repo);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.join(".git/index"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        let row = |name, path, sha| {
+            let hash = crate::git::get_git_file_hash_at_commit(repo, sha, path)
+                .unwrap()
+                .unwrap();
+            test_function(name, path, &hash)
+        };
+        let old = row("grep_old", "a.c", &first);
+        let current = row("grep_current", "a.c", &second);
+        let other = row("grep_other", "b.c", &second);
+        let db = test_db(repo).await;
+        db.insert_functions(vec![old.clone(), current, other.clone()])
+            .await
+            .unwrap();
+
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", None, 1, &first)
+            .await
+            .unwrap();
+        assert!(!limit_hit);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].body, old.body);
+
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", Some(r"^B\.C$"), 1, &second)
+            .await
+            .unwrap();
+        assert!(!limit_hit);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].body, other.body);
+
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", None, 1, &second)
+            .await
+            .unwrap();
+        assert!(limit_hit);
+        assert_eq!(matches.len(), 1);
+        assert_ne!(matches[0].body, old.body);
+
+        std::fs::write(&edited_path, "int grep_workdir(void) { return 1; }\n").unwrap();
+        edited_file.set_modified(mtime).unwrap();
+        let git_repo = gix::discover(repo).unwrap();
+        let index = git_repo.open_index().unwrap();
+        let entry = index.entry_by_path("a.c".into()).unwrap();
+        let metadata = gix::index::fs::Metadata::from_path_no_follow(&edited_path).unwrap();
+        let stat = gix::index::entry::Stat::from_fs(&metadata).unwrap();
+        let stat_options = git_repo.stat_options().unwrap();
+        assert!(entry.stat.matches(&stat, stat_options));
+        assert!(stat.is_racy(index.timestamp(), stat_options));
+        db.note_repl_command();
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_workdir", None, 1, &second)
+            .await
+            .unwrap();
+        assert!(!limit_hit);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].body.contains("return 1"));
+
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", None, 0, &second)
+            .await
+            .unwrap();
+        assert!(!limit_hit);
+        let names: Vec<_> = matches.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["grep_workdir", "grep_other"]);
     }
 
     #[test]
