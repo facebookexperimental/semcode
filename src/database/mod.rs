@@ -2,13 +2,16 @@
 pub mod argument_functions;
 pub mod branches;
 pub mod call_edges;
+pub mod callee_resolution;
 pub mod calls;
 mod connection;
 pub mod content;
 pub mod data_accesses;
 pub mod dispatch_sites;
+pub mod file_includes;
 mod functions;
 pub mod globals;
+pub mod include_graph;
 mod lore_date;
 pub mod macro_via;
 pub mod object_macros;
@@ -26,8 +29,7 @@ mod vectors;
 pub use connection::{DatabaseManager, LoreIdState, LoreInsertOutcome};
 
 use anyhow::Result;
-use arrow::array::RecordBatch;
-use arrow::array::StringArray;
+use arrow::array::{Array, BooleanArray, RecordBatch, StringArray};
 
 /// Open a table while tolerating absence. A listed table with a missing
 /// manifest is corrupt, and a stray file at the table path can fail to open
@@ -90,6 +92,14 @@ pub(crate) fn optional_string_column(
         .and_then(|column| column.as_any().downcast_ref::<StringArray>())
         .map(|array| array.value(row).to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Read a boolean column by name, returning `false` if absent or null.
+pub(crate) fn bool_column(batch: &RecordBatch, row: usize, name: &str) -> bool {
+    batch
+        .column_by_name(name)
+        .and_then(|column| column.as_any().downcast_ref::<BooleanArray>())
+        .is_some_and(|array| !array.is_null(row) && array.value(row))
 }
 
 /// Look up a column by name and downcast to the expected Arrow array type.

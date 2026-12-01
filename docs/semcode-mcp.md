@@ -68,6 +68,13 @@ function-like macros.
 **find_calls**: find callees (functions or macros) of the named entity
   - name: function or macro to search
   - scope: answer about that scope's definition, e.g. `{"arch": "x86"}`
+  - resolves each direct callee within the caller's translation unit and
+    transitive `#include` closure (configure extra search roots explicitly via
+    `--include-path <DIR>` or `--include-profile linux`); non-proven or
+    multi-candidate outcomes are reported explicitly as `[ambiguous: ...]`,
+    `[not visible from ...; defined at ...]`, `[not in include closure]`,
+    `[include closure incomplete: ...]`, `[macro visibility at call unproven]`,
+    or `[arch <arch> over ...]`
   - also lists calls through a typed receiver under Dispatches, naming the
     owner's member definition the receiver type addresses
   - a queried macro lists the functions its live sites hand it under Via
@@ -82,10 +89,16 @@ function-like macros.
 **find_callchain**: complete call chain (forward and reverse)
   - name: function or macro to search
   - scope: start the chain at that scope's definition; every hop is then
-    answered within that build
+    answered within that build and translation unit
   - up_levels: number of caller levels to show (default: 2, 0 = unlimited)
   - down_levels: number of callee levels to show (default: 3, 0 = unlimited)
   - calls_limit: max calls to show per level (default: 15, 0 = unlimited)
+  - forward hops stop and annotate `[ambiguous: ...] (traversal stopped)` or
+    `[not visible from ...; defined at ...] (traversal stopped)` instead of
+    guessing across translation units, and annotate non-proven resolutions
+    explicitly (`[not in include closure]`, `[include closure incomplete: ...]`,
+    `[include closure truncated]`, `[macro visibility at call unproven]`,
+    `[arch <arch> over ...]`)
 **diff_functions**: extract functions and types from a unified diff
   - diff_content: unified diff text (e.g., output of `git diff`)
   - use this to determine which symbols are involved in a given diff

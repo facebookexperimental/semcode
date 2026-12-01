@@ -1082,6 +1082,34 @@ pub struct FunctionInfo {
     /// column keeps the bare name so every existing consumer still matches.
     #[serde(default)]
     pub qualifier: Option<String>,
+    /// True for C/C++ functions with internal linkage (file-scope or
+    /// forward-declared `static`, or inside an anonymous C++ namespace; excludes
+    /// class `static` methods and macros). Linkage hidden behind a macro such as
+    /// `#define STATIC static` is not detected because Tree-sitter does not preprocess.
+    #[serde(default)]
+    pub is_static: bool,
+}
+
+/// One `#include` or `#include_next` directive from a C/C++ file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileInclude {
+    pub file_path: String,
+    pub git_file_hash: String,
+    /// 1-based line number.
+    #[serde(default)]
+    pub line: u32,
+    /// Path inside `"..."` or `<...>`, or the raw expression when `is_computed` is true.
+    pub target: String,
+    /// True for `<...>`; false for `"..."` or computed includes.
+    pub is_system: bool,
+    #[serde(default)]
+    pub is_next: bool,
+    /// True for macro-computed targets like `#include MACRO(...)`.
+    #[serde(default)]
+    pub is_computed: bool,
+    /// True inside `#if`/`#ifdef`/`#ifndef`, excluding the header's own include guard.
+    #[serde(default)]
+    pub is_guarded: bool,
 }
 
 /// Parameters for creating FunctionInfo from a macro
@@ -1138,6 +1166,7 @@ impl FunctionInfo {
             guard,
             // A macro is reached by its bare name; no owner qualifies it.
             qualifier: None,
+            is_static: false,
         }
     }
 
@@ -1805,6 +1834,7 @@ mod ambiguity_note_tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         }
     }
 

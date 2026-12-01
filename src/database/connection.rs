@@ -148,6 +148,57 @@ fn log_absence(kind: &str, name: &str, git_sha: &str, why: Absent, elsewhere: &s
 /// Queried name, revision, and the manifest's overlay stamp.
 type CallerMemoKey = (String, String, Option<u64>);
 
+const MAX_INCLUDE_CLOSURE_CACHE_ENTRIES: usize = 256;
+const MAX_FILE_INCLUDES_CACHE_ENTRIES: usize = 8192;
+
+type IncludeClosureKey = (String, Option<String>, Option<&'static str>);
+
+#[derive(Default)]
+struct IncludeClosureCache {
+    revision: String,
+    overlay_stamp: Option<u64>,
+    entries:
+        HashMap<IncludeClosureKey, std::sync::Arc<crate::database::include_graph::IncludeClosure>>,
+}
+
+impl IncludeClosureCache {
+    fn clear(&mut self) {
+        self.revision.clear();
+        self.overlay_stamp = None;
+        self.entries.clear();
+    }
+
+    fn get(
+        &self,
+        revision: &str,
+        overlay_stamp: Option<u64>,
+        key: &IncludeClosureKey,
+    ) -> Option<std::sync::Arc<crate::database::include_graph::IncludeClosure>> {
+        if self.revision == revision && self.overlay_stamp == overlay_stamp {
+            self.entries.get(key).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        revision: &str,
+        overlay_stamp: Option<u64>,
+        key: IncludeClosureKey,
+        value: std::sync::Arc<crate::database::include_graph::IncludeClosure>,
+    ) {
+        if self.revision != revision || self.overlay_stamp != overlay_stamp {
+            self.revision = revision.to_string();
+            self.overlay_stamp = overlay_stamp;
+            self.entries.clear();
+        } else if self.entries.len() >= MAX_INCLUDE_CLOSURE_CACHE_ENTRIES {
+            self.entries.clear();
+        }
+        self.entries.insert(key, value);
+    }
+}
+
 fn memo_key(name: &str, manifest: &crate::database::resolution::RevisionPaths) -> CallerMemoKey {
     (
         name.to_string(),
@@ -224,6 +275,7 @@ pub struct DatabaseManager {
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
     call_edge_store: crate::database::call_edges::CallEdgeStore,
     global_store: crate::database::globals::GlobalStore,
+    file_include_store: crate::database::file_includes::FileIncludeStore,
     object_macro_store: crate::database::object_macros::ObjectMacroStore,
     symbol_filename_store: SymbolFilenameStore,
     branch_store: IndexedBranchStore,
@@ -259,6 +311,11 @@ pub struct DatabaseManager {
     /// by `note_repl_command`.
     callers_memo: std::sync::RwLock<HashMap<CallerMemoKey, Vec<(String, String)>>>,
     callees_memo: std::sync::RwLock<HashMap<CallerMemoKey, Vec<String>>>,
+    include_closure_memo: std::sync::RwLock<IncludeClosureCache>,
+    /// Content-addressed `(file_path, git_file_hash)` cache for shared headers.
+    file_includes_cache:
+        std::sync::RwLock<HashMap<(String, String), Vec<crate::types::FileInclude>>>,
+    include_search_config: std::sync::RwLock<crate::database::include_graph::IncludeSearchConfig>,
     /// The git repo, opened once: `is_checked_out` below runs per file
     /// (every overlay read gates on it), and a fresh discover per call
     /// revalidates the pack index every time — minutes on caller
@@ -325,6 +382,9 @@ impl DatabaseManager {
             ),
             call_edge_store: crate::database::call_edges::CallEdgeStore::new(connection.clone()),
             global_store: crate::database::globals::GlobalStore::new(connection.clone()),
+            file_include_store: crate::database::file_includes::FileIncludeStore::new(
+                connection.clone(),
+            ),
             symbol_filename_store: SymbolFilenameStore::new(connection.clone()),
             object_macro_store: crate::database::object_macros::ObjectMacroStore::new(
                 connection.clone(),
@@ -339,6 +399,11 @@ impl DatabaseManager {
             workdir_command_generation: AtomicU64::new(0),
             callers_memo: std::sync::RwLock::new(HashMap::new()),
             callees_memo: std::sync::RwLock::new(HashMap::new()),
+            include_closure_memo: std::sync::RwLock::new(IncludeClosureCache::default()),
+            file_includes_cache: std::sync::RwLock::new(HashMap::new()),
+            include_search_config: std::sync::RwLock::new(
+                crate::database::include_graph::IncludeSearchConfig::default(),
+            ),
             git_repo: std::sync::RwLock::new(None),
         })
     }
@@ -357,6 +422,17 @@ impl DatabaseManager {
             .fetch_add(1, Ordering::Relaxed);
         self.callers_memo.write().unwrap().clear();
         self.callees_memo.write().unwrap().clear();
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
+    }
+
+    pub fn set_include_search_paths(
+        &self,
+        config: crate::database::include_graph::IncludeSearchConfig,
+    ) {
+        *self.include_search_config.write().unwrap() = config;
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
     }
 
     /// Say the caller will not be editing: candidate files are trusted
@@ -651,6 +727,7 @@ impl DatabaseManager {
             "lore",
             "lore_indexed_commits",
             "indexed_branches",
+            "file_includes",
             // Every expansion of a macro counts towards whether it names an
             // attribute, so a row left behind here outlives the definition.
             "object_macros",
@@ -681,6 +758,11 @@ impl DatabaseManager {
                 .await
                 .map_err(|e| anyhow::anyhow!("clearing {table_name}: {e}"))?;
         }
+
+        self.callers_memo.write().unwrap().clear();
+        self.callees_memo.write().unwrap().clear();
+        self.include_closure_memo.write().unwrap().clear();
+        self.file_includes_cache.write().unwrap().clear();
 
         Ok(())
     }
@@ -1293,6 +1375,126 @@ impl DatabaseManager {
     /// Record file-scope variables of aggregate type.
     pub async fn insert_globals(&self, globals: Vec<crate::types::GlobalVariable>) -> Result<()> {
         self.global_store.insert_batch(globals).await
+    }
+
+    pub async fn insert_file_includes(
+        &self,
+        includes: Vec<crate::types::FileInclude>,
+    ) -> Result<()> {
+        if includes.is_empty() {
+            return Ok(());
+        }
+        self.file_include_store.insert_batch(includes).await?;
+        self.include_closure_memo.write().unwrap().clear();
+        Ok(())
+    }
+
+    pub async fn get_file_includes_batch(
+        &self,
+        files: &[(&str, &str)],
+        git_sha: &str,
+    ) -> Result<HashMap<String, Vec<crate::types::FileInclude>>> {
+        Ok(self
+            .get_file_includes_with_coverage(files, git_sha)
+            .await?
+            .includes)
+    }
+
+    /// Fetch includes for `(file_path, git_file_hash)` pairs. Clean files with zero
+    /// rows are checked against `processed_files` so unindexed files are marked in
+    /// `unindexed` rather than treated as empty.
+    async fn get_file_includes_with_coverage(
+        &self,
+        files: &[(&str, &str)],
+        git_sha: &str,
+    ) -> Result<crate::database::include_graph::FileIncludesBatch> {
+        let mut out: HashMap<String, Vec<crate::types::FileInclude>> = HashMap::new();
+        let mut unindexed: HashSet<String> = HashSet::new();
+        let mut clean_candidates: Vec<(&str, &str)> = Vec::new();
+
+        let overlay_active = self.read_workdir(git_sha, |w, _| {
+            for &(path, hash) in files {
+                if w.deleted_file_paths().contains(path) {
+                    out.insert(path.to_string(), Vec::new());
+                } else if let Some(overlay_includes) = w.includes_for_file(path) {
+                    out.insert(path.to_string(), overlay_includes.to_vec());
+                } else {
+                    clean_candidates.push((path, hash));
+                }
+            }
+            true
+        });
+
+        if !overlay_active {
+            for &(path, hash) in files {
+                match self.candidate_state(path, hash, git_sha) {
+                    CandidateFile::Deleted => {
+                        out.insert(path.to_string(), Vec::new());
+                    }
+                    CandidateFile::Edited => {
+                        if let Some(analysis) = self.reparse_file(path) {
+                            out.insert(path.to_string(), analysis.includes);
+                        } else {
+                            // Fall back to committed rows if reparsing the edited file fails.
+                            clean_candidates.push((path, hash));
+                        }
+                    }
+                    CandidateFile::Indexed => {
+                        clean_candidates.push((path, hash));
+                    }
+                }
+            }
+        }
+
+        let mut cache_misses: Vec<(&str, &str)> = Vec::new();
+        if !clean_candidates.is_empty() {
+            let cache = self.file_includes_cache.read().unwrap();
+            for &(path, hash) in &clean_candidates {
+                let key = (path.to_string(), hash.to_string());
+                if let Some(cached) = cache.get(&key) {
+                    out.insert(path.to_string(), cached.clone());
+                } else {
+                    cache_misses.push((path, hash));
+                }
+            }
+        }
+
+        if !cache_misses.is_empty() {
+            let db_rows = self.file_include_store.get_for_files(&cache_misses).await?;
+            let mut empty_misses: Vec<(&str, &str)> = Vec::new();
+            {
+                let mut cache = self.file_includes_cache.write().unwrap();
+                if cache.len() + cache_misses.len() > MAX_FILE_INCLUDES_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                for &(path, hash) in &cache_misses {
+                    let list = db_rows.get(path).cloned().unwrap_or_default();
+                    if !list.is_empty() {
+                        cache.insert((path.to_string(), hash.to_string()), list.clone());
+                    } else {
+                        empty_misses.push((path, hash));
+                    }
+                    out.insert(path.to_string(), list);
+                }
+            }
+
+            if !empty_misses.is_empty() {
+                let indexed = self
+                    .processed_file_store
+                    .get_indexed_paths(&empty_misses)
+                    .await?;
+                for &(path, _) in &empty_misses {
+                    if !indexed.contains(path) {
+                        unindexed.insert(path.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(crate::database::include_graph::FileIncludesBatch {
+            includes: out,
+            unindexed,
+        })
     }
 
     /// Record functions named as call arguments.
@@ -5073,6 +5275,404 @@ impl DatabaseManager {
             ),
             None => Vec::new(),
         })
+    }
+
+    /// Compute or return the cached transitive `#include` closure for `caller`'s
+    /// TU (or root header, marked `partial_header_root`) at `git_sha`.
+    pub async fn include_closure_for(
+        &self,
+        caller: &crate::database::callee_resolution::CallerContext,
+        git_sha: &str,
+    ) -> Result<Option<std::sync::Arc<crate::database::include_graph::IncludeClosure>>> {
+        use crate::database::callee_resolution::is_c_header_path;
+        use crate::database::include_graph::compute_include_closure_async;
+
+        let (primary_root, partial_header_root) =
+            if let Some(tu) = caller.tu_file.as_deref().filter(|p| !p.is_empty()) {
+                (tu, false)
+            } else if !caller.caller_file.is_empty() && is_c_header_path(&caller.caller_file) {
+                (caller.caller_file.as_str(), true)
+            } else {
+                return Ok(None);
+            };
+
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let revision = manifest.revision();
+        let overlay_stamp = manifest.overlay_stamp;
+        let arch = match caller.domain {
+            crate::domain::Context::In(d) => d.arch,
+            crate::domain::Context::Any => None,
+        };
+        let tu_key: IncludeClosureKey = (primary_root.to_string(), None, arch);
+
+        // Reuse the TU closure across hops when `caller_file` is already inside it.
+        if let Some(cached) =
+            self.include_closure_memo
+                .read()
+                .unwrap()
+                .get(revision, overlay_stamp, &tu_key)
+        {
+            if cached.contains(&caller.caller_file) {
+                return Ok(Some(cached));
+            }
+        }
+
+        let cache_key: IncludeClosureKey = if caller.caller_file == primary_root {
+            tu_key
+        } else {
+            (
+                primary_root.to_string(),
+                Some(caller.caller_file.clone()),
+                arch,
+            )
+        };
+        if let Some(cached) =
+            self.include_closure_memo
+                .read()
+                .unwrap()
+                .get(revision, overlay_stamp, &cache_key)
+        {
+            return Ok(Some(cached));
+        }
+
+        let mut roots: Vec<String> = vec![primary_root.to_string()];
+        if !caller.caller_file.is_empty() && caller.caller_file != primary_root {
+            roots.push(caller.caller_file.clone());
+        }
+        if !roots.iter().any(|r| manifest.hash_of(r).is_some()) {
+            return Ok(None);
+        }
+
+        let search_paths = self
+            .include_search_config
+            .read()
+            .unwrap()
+            .resolve_for_arch(arch);
+
+        let manifest_ref = manifest.clone();
+        let mut closure = compute_include_closure_async(
+            &roots,
+            &search_paths,
+            |frontier| {
+                let owned_pairs: Vec<(String, String)> = frontier
+                    .iter()
+                    .filter_map(|path| manifest_ref.hash_of(path).map(|hash| (path.clone(), hash)))
+                    .collect();
+                async move {
+                    let borrowed_pairs: Vec<(&str, &str)> = owned_pairs
+                        .iter()
+                        .map(|(p, h)| (p.as_str(), h.as_str()))
+                        .collect();
+                    self.get_file_includes_with_coverage(&borrowed_pairs, git_sha)
+                        .await
+                }
+            },
+            |p| manifest.hash_of(p).is_some(),
+        )
+        .await?;
+        closure.partial_header_root = partial_header_root;
+
+        let arc = std::sync::Arc::new(closure);
+        self.include_closure_memo.write().unwrap().insert(
+            revision,
+            overlay_stamp,
+            cache_key,
+            arc.clone(),
+        );
+        Ok(Some(arc))
+    }
+
+    fn read_source_text_at_revision(
+        &self,
+        file_path: &str,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Option<String> {
+        let hash = manifest.hash_of(file_path)?;
+        match self.candidate_state(file_path, &hash, git_sha) {
+            CandidateFile::Deleted => return None,
+            CandidateFile::Edited => {
+                let abs = Path::new(&self.git_repo_path).join(file_path);
+                if let Ok(text) = std::fs::read_to_string(abs) {
+                    return Some(text);
+                }
+            }
+            CandidateFile::Indexed => {}
+        }
+
+        let oid = gix::ObjectId::from_hex(hash.as_bytes()).ok()?;
+        let repo = {
+            let guard = self.git_repo.read().unwrap();
+            guard.as_ref().map(|(r, _)| r.to_thread_local())
+        }
+        .or_else(|| gix::discover(&self.git_repo_path).ok())?;
+        let obj = repo.find_object(oid).ok()?;
+        Some(String::from_utf8_lossy(&obj.data).into_owned())
+    }
+
+    fn load_preproc_map<'a>(
+        &self,
+        file_path: &str,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        cache: &'a mut crate::database::callee_resolution::ForwardResolutionCache,
+    ) -> Option<&'a crate::database::macro_via::PreprocMap> {
+        cache
+            .preproc_maps
+            .entry(file_path.to_string())
+            .or_insert_with(|| {
+                self.read_source_text_at_revision(file_path, git_sha, manifest)
+                    .map(|text| crate::database::macro_via::rescan_preprocessor(&text))
+            })
+            .as_ref()
+    }
+
+    /// Call edges have no source line, so require visibility throughout the caller's definition.
+    fn prove_active_macros_at_site(
+        &self,
+        candidates: &[FunctionInfo],
+        caller: &crate::database::callee_resolution::CallerContext,
+        closure: Option<&crate::database::include_graph::IncludeClosure>,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    ) -> HashSet<crate::database::callee_resolution::DefinitionId> {
+        use crate::database::callee_resolution::DefinitionId;
+        use crate::database::macro_via::{is_macro_row, scope_at_file};
+
+        let mut proven = HashSet::new();
+        for cand in candidates {
+            if !is_macro_row(cand)
+                || cand.guard.is_some()
+                || !caller
+                    .domain
+                    .admits(crate::domain::domain_of(&cand.file_path))
+            {
+                continue;
+            }
+            if cand.file_path == caller.caller_file {
+                if cand.line_start >= caller.caller_line_start {
+                    continue;
+                }
+                let Some(caller_map) =
+                    self.load_preproc_map(&caller.caller_file, git_sha, manifest, cache)
+                else {
+                    continue;
+                };
+                if let Some(scope) = scope_at_file(
+                    caller_map,
+                    &caller.caller_file,
+                    &cand.name,
+                    caller.caller_line_start,
+                ) {
+                    let has_intervening_undef = caller_map.undefs.iter().any(|u| {
+                        u.name == cand.name
+                            && u.line > cand.line_start
+                            && u.line <= caller.caller_line_end
+                    });
+                    // A subsequent include can change this macro before a call in the body.
+                    let has_intervening_include = caller_map
+                        .includes
+                        .iter()
+                        .any(|&line| line > cand.line_start && line <= caller.caller_line_end);
+                    if !has_intervening_undef
+                        && !has_intervening_include
+                        && scope
+                            .defines
+                            .iter()
+                            .any(|(f, l)| f == &cand.file_path && *l == cand.line_start)
+                    {
+                        proven.insert(DefinitionId::from_function(cand));
+                    }
+                }
+            } else {
+                let Some(closure) = closure else {
+                    continue;
+                };
+                if !closure.is_complete() || closure.primary_root != caller.caller_file {
+                    continue;
+                }
+                let Some(&inc_line) = closure.unguarded_min_root_line.get(&cand.file_path) else {
+                    continue;
+                };
+                if inc_line >= caller.caller_line_start {
+                    continue;
+                }
+                // `u32::MAX - 1` probes EOF because `scope_at_file` checks `line < interval.end`
+                // and open-ended intervals use `u32::MAX`.
+                let Some(def_map) =
+                    self.load_preproc_map(&cand.file_path, git_sha, manifest, cache)
+                else {
+                    continue;
+                };
+                let has_later_undef_in_def = def_map
+                    .undefs
+                    .iter()
+                    .any(|u| u.name == cand.name && u.line > cand.line_start);
+                let open_at_eof = !has_later_undef_in_def
+                    && scope_at_file(def_map, &cand.file_path, &cand.name, u32::MAX - 1)
+                        .is_some_and(|scope| {
+                            scope
+                                .defines
+                                .iter()
+                                .any(|(f, l)| f == &cand.file_path && *l == cand.line_start)
+                        });
+                if !open_at_eof {
+                    continue;
+                }
+                let Some(caller_map) =
+                    self.load_preproc_map(&caller.caller_file, git_sha, manifest, cache)
+                else {
+                    continue;
+                };
+                if caller_map
+                    .undefs
+                    .iter()
+                    .any(|u| u.name == cand.name && u.line <= caller.caller_line_end)
+                {
+                    continue;
+                }
+                // Any `#undef` in another header in the closure leaves the macro unproven
+                // because sibling headers cannot be ordered without full preprocessing.
+                let mut any_other_undef = false;
+                for other_file in &closure.files {
+                    if other_file == &caller.caller_file || other_file == &cand.file_path {
+                        continue;
+                    }
+                    let Some(other_map) =
+                        self.load_preproc_map(other_file, git_sha, manifest, cache)
+                    else {
+                        any_other_undef = true;
+                        break;
+                    };
+                    if other_map.undefs.iter().any(|u| u.name == cand.name) {
+                        any_other_undef = true;
+                        break;
+                    }
+                }
+                if !any_other_undef {
+                    proven.insert(DefinitionId::from_function(cand));
+                }
+            }
+        }
+        proven
+    }
+
+    pub async fn resolve_direct_callee_cached(
+        &self,
+        edge: &crate::types::CallEdge,
+        caller: &crate::database::callee_resolution::CallerContext,
+        git_sha: &str,
+        cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    ) -> Result<crate::database::callee_resolution::CalleeResolution> {
+        use crate::database::callee_resolution::{
+            edge_lookup_attempts, needs_include_closure, needs_macro_lifetime_proof,
+            resolve_candidates, CalleeResolution,
+        };
+
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        cache.sync_revision(manifest.revision(), manifest.overlay_stamp);
+
+        if let Some(hit) = cache.get_resolution(edge, caller) {
+            return Ok(hit.clone());
+        }
+
+        let attempts = edge_lookup_attempts(edge);
+        let mut last_not_visible: Option<CalleeResolution> = None;
+        let mut closure_loaded = false;
+        let mut cached_closure = None;
+        let mut final_res = None;
+
+        for (spelling, explicit_owner) in attempts {
+            let candidates = if let Some(hit) = cache.candidates_by_spelling.get(&spelling) {
+                hit.clone()
+            } else {
+                let fetched = self
+                    .find_all_functions_git_aware(&spelling, git_sha)
+                    .await?;
+                cache
+                    .candidates_by_spelling
+                    .insert(spelling.clone(), fetched.clone());
+                fetched
+            };
+            if candidates.is_empty() {
+                continue;
+            }
+            if !closure_loaded && needs_include_closure(&candidates, caller) {
+                cached_closure = self.include_closure_for(caller, git_sha).await?;
+                closure_loaded = true;
+            }
+            let proven_active_macros = if needs_macro_lifetime_proof(&candidates, caller) {
+                self.prove_active_macros_at_site(
+                    &candidates,
+                    caller,
+                    cached_closure.as_deref(),
+                    git_sha,
+                    &manifest,
+                    cache,
+                )
+            } else {
+                HashSet::new()
+            };
+            let resolution = resolve_candidates(
+                candidates,
+                caller,
+                explicit_owner,
+                cached_closure.as_deref(),
+                &proven_active_macros,
+            );
+            match resolution {
+                CalleeResolution::Resolved { .. } | CalleeResolution::Ambiguous { .. } => {
+                    final_res = Some(resolution);
+                    break;
+                }
+                CalleeResolution::NotVisible { .. } => {
+                    if last_not_visible.is_none() {
+                        last_not_visible = Some(resolution);
+                    }
+                }
+                CalleeResolution::Unresolved => {}
+            }
+        }
+
+        let result = final_res
+            .or(last_not_visible)
+            .unwrap_or(CalleeResolution::Unresolved);
+        cache.insert_resolution(edge, caller, result.clone());
+        Ok(result)
+    }
+
+    /// Resolve a direct callee from `caller`'s translation unit and build domain at `git_sha`.
+    pub async fn resolve_direct_callee(
+        &self,
+        edge: &crate::types::CallEdge,
+        caller: &crate::database::callee_resolution::CallerContext,
+        git_sha: &str,
+    ) -> Result<crate::database::callee_resolution::CalleeResolution> {
+        let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
+        self.resolve_direct_callee_cached(edge, caller, git_sha, &mut cache)
+            .await
+    }
+
+    pub async fn get_definition_arms(
+        &self,
+        func: &FunctionInfo,
+        git_sha: &str,
+    ) -> Result<Vec<crate::database::callee_resolution::CalleeArm>> {
+        use crate::database::callee_resolution::{collect_configuration_arms, CalleeArm};
+
+        let lookup_name = crate::types::qualified_name(&func.name, func.qualifier.as_deref());
+        let all = self
+            .find_all_functions_git_aware(&lookup_name, git_sha)
+            .await?;
+        let same_file_owner: Vec<FunctionInfo> = all
+            .into_iter()
+            .filter(|f| f.file_path == func.file_path && f.qualifier == func.qualifier)
+            .collect();
+        if same_file_owner.is_empty() {
+            return Ok(vec![CalleeArm::from_function(func.clone())]);
+        }
+        Ok(collect_configuration_arms(same_file_owner, func))
     }
 
     /// Every definition of the name at this commit, with what each calls.
@@ -9680,6 +10280,7 @@ mod tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         }
     }
 
@@ -10144,6 +10745,7 @@ mod tests {
                 types: Some(vec!["duplicate".to_string()]),
                 guard: None,
                 qualifier: None,
+                is_static: false,
             },
             FunctionInfo {
                 name: "caller_two".to_string(),
@@ -10158,6 +10760,7 @@ mod tests {
                 types: Some(vec!["duplicate".to_string()]),
                 guard: None,
                 qualifier: None,
+                is_static: false,
             },
         ])
         .await
@@ -10236,6 +10839,7 @@ mod tests {
             types: None,
             guard: None,
             qualifier: None,
+            is_static: false,
         }])
         .await
         .unwrap();

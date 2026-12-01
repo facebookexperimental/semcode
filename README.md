@@ -149,7 +149,10 @@ These functions all have -v to show you paths and git file shas
 ```
 semcode> callers mutex_lock               # Show what calls mutex_lock
 semcode> calls schedule                   # Show what schedule calls
-semcode> callchain kmalloc                # Show complete call graph
+semcode --include-profile linux           # Enable Linux Kbuild include search roots
+semcode --include-path include            # Add explicit repo-relative #include search root
+semcode> calls -v xfs_attr_defer_add      # Show direct callees with TU-aware resolution
+semcode> callchain kmalloc                # Show complete call graph (explicit caveats on non-proven/ambiguous hops)
 ```
 
 **Data access search:**

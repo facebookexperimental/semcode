@@ -31,6 +31,14 @@ pub mod pages;
 pub mod search;
 
 // Re-export the main types and structs
+pub use database::callee_resolution::{
+    format_candidate_sites, format_resolution_caveats, is_c_header_path, is_c_like_path,
+    is_c_source_path, is_c_static_function, CalleeArm, CalleeResolution, CallerContext,
+    DefinitionId, ForwardResolutionCache, ResolutionCaveat,
+};
+pub use database::include_graph::{
+    IncludeClosure, IncludeProfile, IncludeSearchConfig, IncludeSearchPaths, UnresolvedInclude,
+};
 pub use database::macro_via::{
     call_actuals, call_arities, forward_closure, is_macro_row, macro_rows_for, reverse_closure,
     snapshot_for, CallerEdge, ResolvedActual, ReverseClosure, ViaBudget, ViaHop, ViaNode,
@@ -52,9 +60,9 @@ pub use types::Handover;
 pub use types::{
     path_is_other_program, path_language, qualified_name, row_defines_the_function, under,
     AccessKind, ArgumentFunction, CallEdge, ChosenDefinition, DataAccess, DefinitionSite,
-    DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FunctionInfo, GitCommitInfo, GitFileEntry,
-    GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo, ParameterInfo, Registration,
-    RegistrationKind, Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
+    DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FileInclude, FunctionInfo, GitCommitInfo,
+    GitFileEntry, GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo, ParameterInfo,
+    Registration, RegistrationKind, Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
 };
 pub use vectorizer::CodeVectorizer;
 pub use workdir::WorkdirIndex;

@@ -68,7 +68,9 @@ pub enum OptimizeOutcome {
 ///    about the receiver), so asking for every access of some data is an
 ///    indexed equality on `name`. Existing indexes gain the table empty;
 ///    files fill it as the extractor bump re-reads them.
-pub const SCHEMA_VERSION: u32 = 16;
+/// 17: `functions` adds non-nullable `is_static` (C/C++ internal linkage),
+///    and `file_includes` stores per-file `#include` directives.
+pub const SCHEMA_VERSION: u32 = 17;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -95,10 +97,10 @@ impl SchemaManager {
         if !table_names.iter().any(|n| n == "functions") {
             self.create_functions_table().await?;
         } else {
-            // The merge key names `guard` and `qualifier`: a table without
-            // either rejects every insert, so re-indexing could never bring
-            // it up to date.
-            self.recreate_without_columns("functions", &["guard", "qualifier"])
+            // The merge key names `guard` and `qualifier`, and v17 adds
+            // `is_static`: a table without any of them rejects inserts, so
+            // recreate it cleanly.
+            self.recreate_without_columns("functions", &["guard", "qualifier", "is_static"])
                 .await?;
         }
 
@@ -150,6 +152,10 @@ impl SchemaManager {
 
         if !table_names.iter().any(|n| n == "globals") {
             self.create_globals_table().await?;
+        }
+
+        if !table_names.iter().any(|n| n == "file_includes") {
+            self.create_file_includes_table().await?;
         }
 
         if !table_names.iter().any(|n| n == "argument_functions") {
@@ -277,10 +283,12 @@ impl SchemaManager {
             Field::new("guard", DataType::Utf8, false),
             // The entity owning this definition, `module::Type` for a Rust
             // method. Empty where the name stands alone, which is every C
-            // row. Non-nullable and last: part of the merge key, and
-            // existing column order is frozen — readers in search.rs index
-            // this table positionally.
+            // row. Non-nullable: part of the merge key, and existing column
+            // order is frozen — readers in search.rs index earlier columns
+            // positionally.
             Field::new("qualifier", DataType::Utf8, false),
+            // C/C++ internal linkage; appended last to preserve positional column indices.
+            Field::new("is_static", DataType::Boolean, false),
         ]));
 
         let empty_batch = RecordBatch::new_empty(schema.clone());
@@ -461,6 +469,42 @@ impl SchemaManager {
             .await
             .ok();
 
+        Ok(())
+    }
+
+    pub async fn create_file_includes_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+            Field::new("line", DataType::UInt32, false),
+            Field::new("target", DataType::Utf8, false),
+            Field::new("is_system", DataType::Boolean, false),
+            Field::new("is_next", DataType::Boolean, false),
+            Field::new("is_computed", DataType::Boolean, false),
+            Field::new("is_guarded", DataType::Boolean, false),
+        ]));
+
+        let _table = self
+            .connection
+            .create_table("file_includes", vec![RecordBatch::new_empty(schema)])
+            .execute()
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn ensure_file_includes_index(&self) -> Result<()> {
+        let table = self
+            .connection
+            .open_table("file_includes")
+            .execute()
+            .await?;
+        self.try_create_index(
+            &table,
+            &["file_path"],
+            "BTree index on file_includes.file_path",
+        )
+        .await;
         Ok(())
     }
 
@@ -1124,6 +1168,7 @@ impl SchemaManager {
             "object_macros" => self.create_object_macros_table().await,
             "argument_functions" => self.create_argument_functions_table().await,
             "globals" => self.create_globals_table().await,
+            "file_includes" => self.create_file_includes_table().await,
             "registrations" => self.create_registrations_table().await,
             "dispatch_sites" => self.create_dispatch_sites_table().await,
             "data_accesses" => self.create_data_accesses_table().await,
@@ -2077,6 +2122,9 @@ impl SchemaManager {
         if table_names.iter().any(|n| n == "call_edges") {
             self.ensure_call_edges_index().await?;
         }
+        if table_names.iter().any(|n| n == "file_includes") {
+            self.ensure_file_includes_index().await?;
+        }
 
         Ok(())
     }
@@ -2100,6 +2148,7 @@ impl SchemaManager {
             "lore_vectors".to_string(),
             "processed_files".to_string(),
             "symbol_filename".to_string(),
+            "file_includes".to_string(),
             "git_commits".to_string(),
             "lore".to_string(),
             "indexed_branches".to_string(),

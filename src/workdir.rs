@@ -18,7 +18,7 @@ use std::time::SystemTime;
 use crate::file_extensions::is_supported_for_analysis;
 use crate::hash::compute_blake3_hash;
 use crate::treesitter_analyzer::TreeSitterAnalyzer;
-use crate::types::{FunctionInfo, TypeInfo};
+use crate::types::{FileInclude, FunctionInfo, TypeInfo};
 
 /// Cached stat metadata + analysis results for a single dirty file.
 #[derive(Clone)]
@@ -37,6 +37,8 @@ struct FileCacheEntry {
     types: Vec<TypeInfo>,
     /// Extracted macros (stored as FunctionInfo)
     macros: Vec<FunctionInfo>,
+    /// `None` if parsing failed, so callers fall back to committed rows instead of empty includes.
+    includes: Option<Vec<FileInclude>>,
 }
 
 /// In-memory index of functions, types, and macros extracted from uncommitted working
@@ -359,13 +361,18 @@ impl WorkdirIndex {
                 source_root,
             ) {
                 Ok(analysis) => {
-                    let (file_functions, file_types, file_macros) =
-                        (analysis.functions, analysis.types, analysis.macros);
+                    let (file_functions, file_types, file_macros, file_includes) = (
+                        analysis.functions,
+                        analysis.types,
+                        analysis.macros,
+                        analysis.includes,
+                    );
                     // Update the cache entry with analysis results
                     if let Some(entry) = file_cache.get_mut(rel_path) {
                         entry.functions = file_functions.clone();
                         entry.types = file_types.clone();
                         entry.macros = file_macros.clone();
+                        entry.includes = Some(file_includes);
                     }
                     insert_symbols(
                         &file_functions,
@@ -377,7 +384,7 @@ impl WorkdirIndex {
                     );
                 }
                 Err(e) => {
-                    tracing::info!("Failed to analyze dirty file {}: {}", rel_path, e);
+                    tracing::warn!("Failed to analyze dirty file {}: {}", rel_path, e);
                 }
             }
         }
@@ -675,6 +682,13 @@ impl WorkdirIndex {
         &self.dirty_manifest
     }
 
+    /// Returns `#include` directives for a dirty file, or `None` if clean or unparsed.
+    pub fn includes_for_file(&self, file_path: &str) -> Option<&[FileInclude]> {
+        self.file_cache
+            .get(file_path)
+            .and_then(|entry| entry.includes.as_deref())
+    }
+
     /// Get the set of deleted file paths.
     pub fn deleted_file_paths(&self) -> &HashSet<String> {
         &self.deleted_files
@@ -762,6 +776,7 @@ fn mark_dirty_file(
             functions: Vec::new(),
             types: Vec::new(),
             macros: Vec::new(),
+            includes: None,
         },
     );
 }
