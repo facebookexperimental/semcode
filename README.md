@@ -263,8 +263,7 @@ The MCP server provides these tools:
 
 ### MCP Configuration
 
-Check your claude documentation on this one, but it is setup for one
-semcode-mcp server per claude instance.
+With stdio, each Claude instance starts its own `semcode-mcp` server.
 
 ```
 cd linux
@@ -292,7 +291,24 @@ User: "What semcode-myproject tools are available?" # For specific server
 **Required:**
 - `command`: Absolute path to `semcode-mcp` binary
 **Optional:**
-- `args`: `--database` with path to your indexed database or `--git` for the repo
+- `args`: `--database` with the path to your indexed database and `--git-repo` for the repo
+
+#### Streamable HTTP
+
+Start a shared server and point your MCP client at `http://127.0.0.1:8080/mcp`.
+
+```bash
+./bin/semcode-mcp --listen 127.0.0.1:8080 --database /path/to/your.db --git-repo /path/to/repo
+```
+
+Leave out `--listen` for stdio. For a deployment behind a reverse proxy, use
+`--http-allowed-host mcp.example.com` if the proxy forwards that Host header.
+The listener accepts loopback Hosts by default. When bound to a specific IP,
+it also accepts that IP and port. Clients may omit `Origin`. To allow a
+specific Origin, pass `--http-allowed-origin` with its scheme, host, and port.
+Both allowlist options can be repeated.
+Use an authenticated TLS reverse proxy when exposing the endpoint to other
+machines. The built-in listener serves plain HTTP without authentication.
 
 #### Manual Testing
 
@@ -309,34 +325,32 @@ You can test the MCP server outside of Claude:
 
 #### Protocol Details
 
-The server uses the official Rust MCP SDK (`rmcp`) over stdio and accepts
-every protocol version the SDK supports. Background indexing progress is
-reported by the `indexing_status` tool and on stderr.
+The server uses the official Rust MCP SDK (`rmcp`) for both transports.
+Background indexing progress is reported by the `indexing_status` tool and
+on stderr.
 
 - **Concurrency:** at most `--max-concurrent-requests` tool calls run at
   once (default 2). A call beyond that is refused immediately with JSON-RPC
   error `-32001` and `"data": {"retryable": true}`. A slot is held until
-  the call's work has stopped. Responses waiting to be written do not count
-  against the limit, and nothing bounds them: a client that stops reading
-  stdout while it keeps sending requests grows the server's memory.
+  the call's work has stopped. In HTTP mode, all clients share this limit.
+  For stdio, responses waiting to be written are unbounded, so a client that
+  stops reading stdout while it keeps sending requests grows server memory.
 - **Cancellation:** a cancelled call stops at its next wait for I/O, such as
   a database query, and its slot is then freed. Computation between those
   points runs to the end first.
 - **End of input:** when stdin closes, responses to calls already running
   are written for up to 5 seconds; then the server exits without waiting
   for the rest.
-- **Messages:** each JSON-RPC message is one line of at most 16 MiB; a
-  longer line is dropped without a reply. Lines that are not valid JSON-RPC
-  are ignored.
+- **Messages:** HTTP POST bodies are limited to 16 MiB. With stdio, each
+  JSON-RPC message is one line of at most 16 MiB. Longer lines and invalid
+  JSON-RPC lines are dropped without a reply.
 - **Stale index:** a query against an index written by an older semcode is
   refused with an `isError` result. Its text gives the rebuild command, and
   its `_meta` carries the same facts as fields: `index_stale` (`true`),
   `written_by` and `expected` (schema versions), and `command`.
 
-**Security Notes:**
-- The MCP server operates in read-only mode
-- It only accesses the pre-indexed database files
-- All queries are logged to stderr for debugging
+MCP tools can read data from the configured repository and database. The
+background indexer can write to the database.
 
 ### Model Setup (for vector search)
 
