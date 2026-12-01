@@ -164,10 +164,20 @@ jobs:
           ARGS=()
           i=0
           for t in "${TESTS[@]}"; do
-            if [ $((i % SHARD_COUNT)) -eq "$SHARD" ]; then
+            # Slow binaries pinned one per shard (measured PR #181 run
+            # 46698734302, 2026-12-01: calls_handover 336s,
+            # tu_callgraph_resolution 61s, macro_via 61s, rest <=14s).
+            # The remainder spreads round-robin; re-pin if the suite
+            # changes shape.
+            case "$t" in
+              calls_handover) s=0 ;;
+              tu_callgraph_resolution) s=1 ;;
+              macro_via) s=2 ;;
+              *) s=$((i % SHARD_COUNT)); i=$((i + 1)) ;;
+            esac
+            if [ "$s" -eq "$SHARD" ]; then
               ARGS+=(--test "$t")
             fi
-            i=$((i + 1))
           done
           if [ "${#ARGS[@]}" -eq 0 ]; then
             echo "shard $SHARD of $SHARD_COUNT holds no tests (${#TESTS[@]} files); fix the matrix"
