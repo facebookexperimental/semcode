@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::Parser;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, Implementation,
     ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use semcode::domain::{domain_of, kernel_arch, Context};
 use semcode::{
@@ -17,11 +20,13 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -2597,6 +2602,18 @@ struct Args {
         default_value = "default"
     )]
     include_profile: semcode::IncludeProfile,
+
+    /// Serve Streamable HTTP at /mcp on this IP:port (default: stdio)
+    #[arg(long, value_name = "IP:PORT")]
+    listen: Option<SocketAddr>,
+
+    /// Also accept this HTTP Host (HOST or HOST:PORT, repeatable)
+    #[arg(long, requires = "listen", value_name = "HOST")]
+    http_allowed_host: Vec<String>,
+
+    /// Accept this HTTP Origin when supplied by a client (repeatable)
+    #[arg(long, requires = "listen", value_name = "ORIGIN")]
+    http_allowed_origin: Vec<String>,
 }
 
 // Tool workers wait on I/O that also uses Tokio's blocking pool. Leave
@@ -6678,6 +6695,35 @@ where
     }
 }
 
+async fn serve_http(
+    handler: McpHandler,
+    listener: TcpListener,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let mut config = StreamableHttpServerConfig::default()
+        .with_max_request_body_bytes(rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH)
+        .with_allowed_origins(allowed_origins)
+        .enforce_origin_validation();
+    if !addr.ip().is_unspecified() {
+        config.allowed_hosts.push(addr.to_string());
+    }
+    config.allowed_hosts.extend(allowed_hosts);
+
+    // The same handler enforces the tool limit across all HTTP sessions.
+    let handler = Arc::new(handler);
+    let service = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let router = axum::Router::new().route_service("/mcp", service);
+    eprintln!("MCP server ready at http://{addr}/mcp");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run());
@@ -6707,7 +6753,14 @@ async fn run() -> Result<()> {
         "Lazy loading: {}",
         if args.lazy { "enabled" } else { "disabled" }
     );
-    eprintln!("Transport: stdio");
+    eprintln!(
+        "Transport: {}",
+        if args.listen.is_some() {
+            "Streamable HTTP"
+        } else {
+            "stdio"
+        }
+    );
     eprintln!(
         "Maximum concurrent tool calls: {}",
         args.max_concurrent_requests
@@ -6725,6 +6778,15 @@ async fn run() -> Result<()> {
             extra_roots: args.include_paths.clone(),
             profile: args.include_profile,
         });
+
+    let listener = match args.listen {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("Could not listen for MCP HTTP on {addr}"))?,
+        ),
+        None => None,
+    };
 
     // Spawn background task to index current commit if needed
     eprintln!("[Background] Spawning background indexing task");
@@ -6745,8 +6807,16 @@ async fn run() -> Result<()> {
         .await;
     });
 
-    // Run MCP server on stdio
     let handler = McpHandler::new(server, args.max_concurrent_requests)?;
+    if let Some(listener) = listener {
+        return serve_http(
+            handler,
+            listener,
+            args.http_allowed_host,
+            args.http_allowed_origin,
+        )
+        .await;
+    }
     let (stdin, stdout) = rmcp::transport::stdio_pipes();
     eprintln!("MCP server ready on stdin/stdout");
     serve(handler, stdin, stdout).await
