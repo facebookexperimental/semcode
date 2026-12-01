@@ -2720,9 +2720,22 @@ impl TreeSitterAnalyzer {
             for capture in call_match.captures() {
                 match queries.call_query.capture_names()[capture.index as usize] {
                     "function_name" => {
-                        if let Some(call) = Self::call_site_from_capture(capture.node, source_code)
-                        {
-                            extraction.calls.push(call);
+                        // An explicit operator call (`a.operator=(b)`)
+                        // parses as a plain call to the receiver, with the
+                        // operator in an ERROR sibling: it records a call
+                        // edge to the variable `a`, which names no
+                        // function. Drop it; the grammar yields no
+                        // operator node here.
+                        let is_operator_spelling = capture.node.parent().is_some_and(|call| {
+                            call.kind() == "call_expression"
+                                && Self::has_operator_error(call, "operator_name")
+                        });
+                        if !is_operator_spelling {
+                            if let Some(call) =
+                                Self::call_site_from_capture(capture.node, source_code)
+                            {
+                                extraction.calls.push(call);
+                            }
                         }
                     }
                     "rust_macro_call" => {
@@ -2917,6 +2930,17 @@ impl TreeSitterAnalyzer {
             // dispatch happens; what it can reach is resolved by joining
             // against the functions installed in that member.
             if let Some(member) = member {
+                // An explicit conversion call (`y.operator Foo()`) parses
+                // as a field_expression with the `operator` token inside
+                // an ERROR child: it stores a member row named `Foo`,
+                // which joins nothing. Drop it rather than store a row
+                // no definition can reach.
+                if member.parent().is_some_and(|field| {
+                    field.kind() == "field_expression"
+                        && Self::has_operator_error(field, "operator")
+                }) {
+                    continue;
+                }
                 // A member template spells its arguments (`tf<int>`); the
                 // row keeps the bare name the definition carries (`tf`),
                 // which is what the receiver-type join looks up. A
@@ -6101,6 +6125,31 @@ impl TreeSitterAnalyzer {
         }
 
         sites
+    }
+
+    /// Return true if a call or member node carries an explicit-operator
+    /// spelling: the grammar files the `operator` token under an ERROR
+    /// sibling instead of a callee node. `wanted` names the recovery
+    /// shape to look for (`operator_name` under a plain call, the
+    /// `operator` token under a member call); any other ERROR keeps
+    /// its rows.
+    fn has_operator_error(node: tree_sitter::Node, wanted: &str) -> bool {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).any(|child| {
+            if child.kind() != "ERROR" {
+                return false;
+            }
+            let mut stack = vec![child];
+            while let Some(next) = stack.pop() {
+                if next.kind() == wanted {
+                    return true;
+                }
+                let mut inner = next.walk();
+                stack.extend(next.children(&mut inner));
+            }
+            false
+        });
+        found
     }
 
     /// `a->m()` and `a.m()` differ only in the operator between receiver and
