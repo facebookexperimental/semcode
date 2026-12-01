@@ -642,6 +642,47 @@ async fn mcp_find_calls(dir: &Path, id: u64, arguments: serde_json::Value) -> St
             break;
         }
     }
+    // The server re-checks the index in the background on spawn and
+    // refuses queries while that runs: poll indexing_status until it
+    // reports completion instead of racing the first query against it.
+    // (A fresh server that is still checking answers "currently being
+    // indexed", which used to flake this test on loaded runners.)
+    let ready_tag = "\"id\":\"ready\"";
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let probe = serde_json::json!({
+            "jsonrpc": "2.0", "id": "ready", "method": "tools/call",
+            "params": {"name": "indexing_status", "arguments": {}}
+        });
+        stdin
+            .write_all(format!("{probe}\n").as_bytes())
+            .await
+            .unwrap();
+        let last_status: String;
+        loop {
+            let line = timeout(Duration::from_secs(60), lines.next_line())
+                .await
+                .expect("no reply")
+                .unwrap()
+                .unwrap();
+            if line.contains(ready_tag) {
+                last_status = line;
+                break;
+            }
+        }
+        if last_status.contains("Completed") {
+            break;
+        }
+        assert!(
+            !last_status.contains("Failed"),
+            "server index failed: {last_status}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server still indexing after 60s: {last_status}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let tool = serde_json::json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": "find_calls", "arguments": arguments}
