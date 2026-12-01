@@ -11,7 +11,7 @@ use semcode::callchain::{
     find_all_paths, show_callees_in, show_data_accesses, show_implementors, show_registrations,
 };
 use semcode::display::print_help;
-use semcode::file_survey::survey_file_json_with_references;
+use semcode::file_survey::{file_funcs_json, survey_file_json_with_references};
 use semcode::lore_writers::{
     decode_email_body, dig_lore_by_commit_to_writer, lore_get_by_message_id_to_writer,
     lore_search_multi_field_to_writer, lore_search_with_thread_to_writer,
@@ -884,6 +884,19 @@ pub async fn handle_command(
                     &git_sha,
                 )
                 .await?;
+                println!("{output}");
+            }
+        }
+        "file-funcs" => {
+            if parts.len() < 2 {
+                println!("{}", "Usage: file-funcs <path>".red());
+                println!("  Show functions defined in one source file");
+            } else {
+                let path = parts[1..].join(" ");
+                let output = file_funcs_json(
+                    std::path::Path::new(git_repo_path),
+                    std::path::Path::new(&path),
+                )?;
                 println!("{output}");
             }
         }

@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,8 +48,12 @@ struct SurveyBuilder {
     parse_errors: usize,
 }
 
-/// Parse a source file under `workspace_root` and return a compact syntactic survey.
-pub fn survey_file(workspace_root: &Path, requested_path: &Path) -> Result<FileSurvey> {
+/// Resolve `requested_path` under `workspace_root` to `(root, path)`.
+///
+/// Both sides canonicalize, so a symlink pointing out is refused like a
+/// literal outside path. The returned path is only resolved, never read:
+/// the caller reads it once and hands the bytes onward.
+fn resolve_source_path(workspace_root: &Path, requested_path: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = workspace_root
         .canonicalize()
         .with_context(|| format!("cannot resolve workspace '{}'", workspace_root.display()))?;
@@ -72,6 +76,12 @@ pub fn survey_file(workspace_root: &Path, requested_path: &Path) -> Result<FileS
     if !path.is_file() {
         bail!("'{}' is not a regular file", path.display());
     }
+    Ok((root, path))
+}
+
+/// Parse a source file under `workspace_root` and return a compact syntactic survey.
+pub fn survey_file(workspace_root: &Path, requested_path: &Path) -> Result<FileSurvey> {
+    let (root, path) = resolve_source_path(workspace_root, requested_path)?;
     // Grammar-based survey only: assembly reads through the line
     // scanner, which has no survey builder, so `.S` stays out here with
     // the same bail as every other unscanned extension.
@@ -628,6 +638,60 @@ pub async fn survey_file_json_with_references(
     Ok(serde_json::to_string(
         &survey_file_with_references(workspace_root, requested_path, db, git_sha).await?,
     )?)
+}
+
+/// One definition in a file, without the body: the `file-funcs` row.
+///
+/// Field order is the wire order (`name` first): `serde_json` preserves
+/// struct order, so the compact string reads the same way every run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct FileFuncEntry {
+    name: String,
+    body_hash: String,
+    line_start: u32,
+    line_end: u32,
+    guard: Option<String>,
+}
+
+/// The `file-funcs` verb: definitions in one file as compact JSON.
+///
+/// Resolution shares the survey prefix (canonicalize, workspace refusal,
+/// regular-file check, extension bail), never `survey_file` itself: the
+/// survey zeroes line numbers, which are the point here. The file is read
+/// once and the bytes go to `rows_from_bytes` with the resolved path as
+/// the language key, so the bytes and the language cannot disagree under
+/// a concurrent write. The `file` field is survey-style root-relative,
+/// never the raw request string.
+pub fn file_funcs_json(workspace_root: &Path, requested_path: &Path) -> Result<String> {
+    let (root, path) = resolve_source_path(workspace_root, requested_path)?;
+    if SurveyLanguage::from_path(&path).is_none() {
+        bail!(
+            "unsupported source file '{}'; expected C, C++, Rust, Python, or Zig",
+            path.display()
+        );
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("cannot read source file '{}'", path.display()))?;
+    let rows = crate::file_rows::rows_from_bytes(&bytes, &path)?;
+    let file = path
+        .strip_prefix(&root)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let functions: Vec<FileFuncEntry> = rows
+        .into_iter()
+        .map(|row| FileFuncEntry {
+            name: row.name,
+            body_hash: row.body_hash,
+            line_start: row.line_start,
+            line_end: row.line_end,
+            guard: row.guard,
+        })
+        .collect();
+    Ok(serde_json::to_string(&serde_json::json!({
+        "file": file,
+        "functions": functions,
+    }))?)
 }
 
 #[cfg(test)]
