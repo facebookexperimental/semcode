@@ -17,7 +17,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-# The check job only reads the tree and runs the build; least privilege.
+# Every job below only reads the tree and runs the build; least privilege.
 permissions:
   contents: read
 
@@ -28,11 +28,9 @@ env:
   RUSTC_WRAPPER: "sccache"
 
 jobs:
-  check:
-    name: fmt, clippy, tests
+  lint:
+    name: fmt, clippy
     runs-on: ubuntu-latest
-    # A cold build of the arrow and lance dependencies is long; this is a
-    # ceiling on a stuck run, not a target.
     timeout-minutes: 60
 
     steps:
@@ -81,10 +79,111 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      # Includes the doctests, which are compiled and run, and which have
-      # broken on their own before now.
-      - name: cargo test
-        run: cargo test
+      - name: sccache stats
+        run: sccache --show-stats
+        if: always()
+
+  test-unit:
+    name: tests (lib, bins, doctests)
+    runs-on: ubuntu-latest
+    # A cold build of the arrow and lance dependencies is long; this is a
+    # ceiling on a stuck run, not a target.
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler libprotobuf-dev \
+            pkg-config libssl-dev libcurl4-openssl-dev
+
+      - name: Install the toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache (registry + incremental build)
+        uses: Swatinem/rust-cache@v2
+
+      - name: sccache (compiler cache across Cargo.lock bumps)
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: cargo test (lib + bins)
+        run: cargo test --lib --bins
+
+      # Doctests are compiled and run, and have broken on their own before.
+      - name: cargo test (doctests)
+        run: cargo test --doc
+
+      - name: sccache stats
+        run: sccache --show-stats
+        if: always()
+
+  test-integration:
+    name: tests (integration, shard ${{ matrix.shard }} of 3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # SHARD_COUNT below must match the length of this list.
+        shard: [0, 1, 2]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler libprotobuf-dev \
+            pkg-config libssl-dev libcurl4-openssl-dev
+
+      - name: Install the toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache (registry + incremental build)
+        uses: Swatinem/rust-cache@v2
+
+      - name: sccache (compiler cache across Cargo.lock bumps)
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      # Integration binaries are the long pole (each links a ~1GB semcode
+      # binary), so they shard across jobs. The shard assignment is computed
+      # from the tracked test files at run time: a new tests/*.rs file joins
+      # a shard with no workflow edit. `git ls-files` (not `ls`) keeps local
+      # scratch files out of CI.
+      - name: cargo test (integration shard)
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: 3
+        run: |
+          mapfile -t TESTS < <(git ls-files 'tests/*.rs' | xargs -n1 basename | sed 's/\.rs$//' | sort)
+          ARGS=()
+          i=0
+          for t in "${TESTS[@]}"; do
+            # Slow binaries pinned one per shard (measured PR #181 run
+            # 46698734302, 2026-12-01: calls_handover 336s,
+            # tu_callgraph_resolution 61s, macro_via 61s, rest <=14s).
+            # The remainder spreads round-robin; re-pin if the suite
+            # changes shape.
+            case "$t" in
+              calls_handover) s=0 ;;
+              tu_callgraph_resolution) s=1 ;;
+              macro_via) s=2 ;;
+              *) s=$((i % SHARD_COUNT)); i=$((i + 1)) ;;
+            esac
+            if [ "$s" -eq "$SHARD" ]; then
+              ARGS+=(--test "$t")
+            fi
+          done
+          if [ "${#ARGS[@]}" -eq 0 ]; then
+            echo "shard $SHARD of $SHARD_COUNT holds no tests (${#TESTS[@]} files); fix the matrix"
+            exit 1
+          fi
+          cargo test "${ARGS[@]}"
 
       - name: sccache stats
         run: sccache --show-stats
