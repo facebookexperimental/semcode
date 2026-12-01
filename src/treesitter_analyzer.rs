@@ -1423,6 +1423,25 @@ impl TreeSitterAnalyzer {
                     field: (field_identifier) @member_name
                 )
             ) @method_call
+
+            ; A destructor call spells the class with a tilde (`t.~T()`),
+            ; and a member-template call spells its arguments
+            ; (`t.tf<int>(1)`). Both name a definition the bare member
+            ; reaches. Head-position `template_function`
+            ; (`parse<u8>(x)`) already has its own call arm above.
+            (call_expression
+                function: (field_expression
+                    argument: (_) @receiver
+                    field: (destructor_name) @member_name
+                )
+            ) @method_call
+
+            (call_expression
+                function: (field_expression
+                    argument: (_) @receiver
+                    field: (template_method) @member_name
+                )
+            ) @method_call
         "#,
         )?;
 
@@ -2898,7 +2917,19 @@ impl TreeSitterAnalyzer {
             // dispatch happens; what it can reach is resolved by joining
             // against the functions installed in that member.
             if let Some(member) = member {
-                let name = &source_code[member.byte_range()];
+                // A member template spells its arguments (`tf<int>`); the
+                // row keeps the bare name the definition carries (`tf`),
+                // which is what the receiver-type join looks up. A
+                // template with no name child records no row rather
+                // than a spelled row that would join nothing.
+                let name = if member.kind() == "template_method" {
+                    let Some(name_node) = member.child_by_field_name("name") else {
+                        continue;
+                    };
+                    &source_code[name_node.byte_range()]
+                } else {
+                    &source_code[member.byte_range()]
+                };
                 if name.is_empty() {
                     continue;
                 }
