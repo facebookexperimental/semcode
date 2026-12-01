@@ -727,17 +727,11 @@ impl FunctionStore {
         batches: &[RecordBatch],
     ) -> Result<Vec<FunctionInfo>> {
         let mut all_metadata = Vec::new();
-        let mut body_hashes = std::collections::HashSet::new();
 
         for batch in batches {
             for i in 0..batch.num_rows() {
                 match self.extract_function_metadata_from_batch(batch, i) {
-                    Ok(Some(meta)) => {
-                        if let Some(ref h) = meta.body_hash {
-                            body_hashes.insert(h.clone());
-                        }
-                        all_metadata.push(meta);
-                    }
+                    Ok(Some(meta)) => all_metadata.push(meta),
                     Ok(None) => {}
                     Err(e) => {
                         tracing::warn!("Skipping row {i} in batch: {e}");
@@ -746,37 +740,23 @@ impl FunctionStore {
             }
         }
 
-        let content_map = if !body_hashes.is_empty() {
-            let hash_vec: Vec<String> = body_hashes.into_iter().collect();
-            self.bulk_get_content(&hash_vec).await?
-        } else {
-            std::collections::HashMap::new()
-        };
+        self.load_function_bodies(all_metadata).await
+    }
 
-        let mut functions = Vec::with_capacity(all_metadata.len());
-        for meta in all_metadata {
-            let body = match meta.body_hash {
-                Some(ref h) => content_map.get(h).cloned().unwrap_or_default(),
-                None => String::new(),
-            };
-            functions.push(FunctionInfo {
-                name: meta.name,
-                file_path: meta.file_path,
-                git_file_hash: meta.git_file_hash,
-                line_start: meta.line_start,
-                line_end: meta.line_end,
-                return_type: meta.return_type,
-                parameters: meta.parameters,
-                body,
-                calls: meta.calls,
-                types: meta.types,
-                guard: meta.guard.clone(),
-                qualifier: meta.qualifier.clone(),
-                is_static: meta.is_static,
-            });
-        }
-
-        Ok(functions)
+    /// Fetch the bodies for the given metadata rows in bulk, preserving row order.
+    pub(crate) async fn load_function_bodies(
+        &self,
+        metadata: Vec<FunctionMetadata>,
+    ) -> Result<Vec<FunctionInfo>> {
+        let body_hashes = metadata
+            .iter()
+            .filter_map(|meta| meta.body_hash.clone())
+            .collect();
+        let content_map = self.fetch_bodies_for_hashes(body_hashes).await?;
+        Ok(metadata
+            .into_iter()
+            .map(|meta| Self::metadata_into_function(meta, &content_map))
+            .collect())
     }
 
     /// Get functions by a list of names (batch lookup) - optimized to minimize content
