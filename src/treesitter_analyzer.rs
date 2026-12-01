@@ -457,6 +457,16 @@ struct RawDispatchSite {
     /// How many arguments the call passes. Counted where the member block
     /// runs; the other constructions name no call, so they carry none.
     arity: Option<u32>,
+    /// The call's argument texts, in order, where the member block runs.
+    /// Read in the typing pass below: literals classify on their own, and
+    /// bare identifiers resolve through the declarations of the function
+    /// that holds the call.
+    /// Naming no call carries none, like the count.
+    arg_texts: Option<Vec<String>>,
+    /// The type of each argument, in order, filled in by the typing pass.
+    /// `None` where any argument stays unproven, so those sites keep the
+    /// count-only answer.
+    arg_types: Option<Vec<String>>,
     kind: DispatchKind,
     byte_start: usize,
     line: u32,
@@ -478,6 +488,7 @@ impl RawDispatchSite {
             receiver_field: self.receiver_field.clone(),
             receiver_bound: self.receiver_bound.clone(),
             arity: self.arity,
+            arg_types: self.arg_types.clone(),
             kind: self.kind,
             target: self.target.clone(),
         }
@@ -2796,6 +2807,8 @@ impl TreeSitterAnalyzer {
                                 receiver_field: None,
                                 receiver_bound: None,
                                 arity: None,
+                                arg_texts: None,
+                                arg_types: None,
                                 kind: DispatchKind::PointerDeref,
                                 byte_start: capture.node.start_byte(),
                                 line: capture.node.start_position().row as u32 + 1,
@@ -2841,6 +2854,8 @@ impl TreeSitterAnalyzer {
                     receiver_field: None,
                     receiver_bound: None,
                     arity: None,
+                    arg_texts: None,
+                    arg_types: None,
                     kind: DispatchKind::StaticCall,
                     byte_start: call.start_byte(),
                     line: call.start_position().row as u32 + 1,
@@ -2874,6 +2889,8 @@ impl TreeSitterAnalyzer {
                         receiver_field: None,
                         receiver_bound: None,
                         arity: None,
+                        arg_texts: None,
+                        arg_types: None,
                         kind: DispatchKind::ArrayElement,
                         byte_start: array.start_byte(),
                         line: array.start_position().row as u32 + 1,
@@ -2908,6 +2925,8 @@ impl TreeSitterAnalyzer {
                                     receiver_field: None,
                                     receiver_bound: None,
                                     arity: None,
+                                    arg_texts: None,
+                                    arg_types: None,
                                     kind,
                                     byte_start: hook.start_byte(),
                                     line: hook.start_position().row as u32 + 1,
@@ -2965,6 +2984,7 @@ impl TreeSitterAnalyzer {
                     ),
                     None => (None, DispatchKind::MemberArrow),
                 };
+                let arg_texts = Self::call_site_arg_texts(member, source_code);
 
                 extraction.member_sites.push(RawDispatchSite {
                     member: name.to_string(),
@@ -2973,7 +2993,11 @@ impl TreeSitterAnalyzer {
                     receiver_base_type: None,
                     receiver_field: None,
                     receiver_bound: None,
-                    arity: Self::call_site_arity(member),
+                    arity: arg_texts
+                        .as_ref()
+                        .and_then(|texts| u32::try_from(texts.len()).ok()),
+                    arg_texts,
+                    arg_types: None,
                     kind,
                     byte_start: member.start_byte(),
                     line: member.start_position().row as u32 + 1,
@@ -3238,6 +3262,8 @@ impl TreeSitterAnalyzer {
                         receiver_field: None,
                         receiver_bound: Some(bound),
                         arity: None,
+                        arg_texts: None,
+                        arg_types: None,
                         kind: DispatchKind::MemberDot,
                         byte_start: start,
                         line: head.start_position().row as u32 + 1,
@@ -3660,20 +3686,58 @@ impl TreeSitterAnalyzer {
         let file_scope = Self::declared_types_in(root, source, true);
 
         let mut scopes: Vec<(usize, usize, HashMap<String, Option<String>>)> = Vec::new();
+        let mut arg_scopes: Vec<(usize, usize, HashMap<String, Option<String>>)> = Vec::new();
         let mut visit = |node: tree_sitter::Node| -> bool {
-            if node.kind() != "function_definition" {
-                return true;
+            if node.kind() == "function_definition" {
+                scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_types_in(node, source, false),
+                ));
+                arg_scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_arg_types_in(node, source),
+                ));
+            } else if node.kind() == "lambda_expression" {
+                // A lambda body is its own argument scope: a call
+                // inside it must not read the enclosing function's
+                // names for a parameter the lambda shadows.
+                arg_scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_arg_types_in(node, source),
+                ));
             }
-            scopes.push((
-                node.start_byte(),
-                node.end_byte(),
-                Self::declared_types_in(node, source, false),
-            ));
             true
         };
         preorder_prune(root, &mut visit);
 
         for site in sites.iter_mut() {
+            // An argument reads only the type its own function gives the
+            // name, bare identifiers only: a site whose every argument
+            // the function proves carries their types, so the join can
+            // prefer the overload they spell. A name the function never
+            // declares proves nothing, even when a prototype elsewhere
+            // spells it; one unproven argument keeps the count-only
+            // answer instead of a half-typed list.
+            if let Some(texts) = site.arg_texts.as_deref() {
+                // Scopes nest, so the last containing scope wins: the
+                // walk pushes an enclosing scope before the scopes
+                // nested in it, and a call inside a nested scope reads
+                // the inner names that shadow the outer ones.
+                let scope = arg_scopes
+                    .iter()
+                    .rfind(|(start, end, _)| site.byte_start >= *start && site.byte_start < *end)
+                    .map(|(_, _, declared)| declared);
+                let declared_type = |name: &str| -> Option<String> {
+                    match scope.and_then(|declared| declared.get(name)) {
+                        Some(Some(type_name)) => Some(type_name.clone()),
+                        _ => None,
+                    }
+                };
+                site.arg_types = Self::call_argument_types(texts, &declared_type);
+            }
             // A table that named itself already has its container: asking
             // the declaration what `kvm_vmx_exit_handlers` is answers `int`,
             // which would replace the answer with a wrong one. A table held
@@ -3995,6 +4059,152 @@ impl TreeSitterAnalyzer {
         declared
     }
 
+    /// Names this function declares as an argument type reads them: a bare
+    /// identifier only. A pointer, reference, array or function declarator
+    /// proves nothing, so `Num *np` and `Num arr[2]` map to `None` where
+    /// the receiver lookup maps them to `Num`. Primitive types resolve
+    /// here (`int n` reads `int`); the receiver lookup leaves them
+    /// untyped.
+    ///
+    /// Only the function's own parameters and block locals feed it: a
+    /// name the function never declares proves nothing, even when a
+    /// prototype elsewhere spells it. A parameter list nested in the
+    /// body declares names for its own scope, so the walk stops at
+    /// nested parameter lists, lambdas, local classes, and nested
+    /// definitions instead of reading them. A lambda carries its own
+    /// parameters on an abstract declarator the lookup above does not
+    /// follow, so its own scope proves none of them: a call that
+    /// passes a lambda parameter keeps the count answer.
+    fn declared_arg_types_in(
+        node: tree_sitter::Node,
+        source: &str,
+    ) -> HashMap<String, Option<String>> {
+        let mut declared: HashMap<String, Option<String>> = HashMap::new();
+        // The function's own parameter list hangs off its declarator,
+        // where the pruned walk below never looks: record it first.
+        let mut declarator = node.child_by_field_name("declarator");
+        while let Some(current) = declarator {
+            if current.kind() == "function_declarator" {
+                if let Some(parameters) = current.child_by_field_name("parameters") {
+                    let mut cursor = parameters.walk();
+                    for child in parameters.named_children(&mut cursor) {
+                        if child.kind() == "parameter_declaration" {
+                            Self::record_arg_declaration(child, source, &mut declared);
+                        }
+                    }
+                }
+                break;
+            }
+            declarator = current.child_by_field_name("declarator");
+        }
+        let root = node.id();
+        let mut visit = |child: tree_sitter::Node| -> bool {
+            // Nested scopes declare names the enclosing function's
+            // callers never see: a lambda parameter, a block-scope
+            // prototype's parameters, and a local class member's
+            // parameters must not type the enclosing call, and a call
+            // inside a lambda keeps the count answer its own
+            // parameters cannot prove.
+            if child.id() != root
+                && matches!(
+                    child.kind(),
+                    "parameter_list"
+                        | "lambda_expression"
+                        | "field_declaration_list"
+                        | "function_definition"
+                )
+            {
+                return false;
+            }
+            if !matches!(child.kind(), "declaration" | "parameter_declaration") {
+                return true;
+            }
+            Self::record_arg_declaration(child, source, &mut declared);
+            true
+        };
+        preorder_prune(node, &mut visit);
+
+        declared
+    }
+
+    /// File one `declaration` or `parameter_declaration` under the names
+    /// it declares: a bare identifier reads as its declared type, while
+    /// a pointer, reference, array, or function declarator proves
+    /// nothing, so the name records null rather than the pointee or
+    /// element type. A name spelled twice with different types maps to
+    /// null the same way: the scope does not say which one a use
+    /// refers to.
+    fn record_arg_declaration(
+        node: tree_sitter::Node,
+        source: &str,
+        declared: &mut HashMap<String, Option<String>>,
+    ) {
+        let type_name = node
+            .child_by_field_name("type")
+            .and_then(|type_node| Self::arg_declared_type_name(type_node, source));
+
+        let mut cursor = node.walk();
+        for declarator in node.children_by_field_name("declarator", &mut cursor) {
+            let declarator = if declarator.kind() == "init_declarator" {
+                match declarator.child_by_field_name("declarator") {
+                    Some(inner) => inner,
+                    None => continue,
+                }
+            } else {
+                declarator
+            };
+
+            // Only a bare identifier carries its declared type into a
+            // call: anything wrapped proves nothing, so record null
+            // rather than the pointee or element type.
+            if declarator.kind() != "identifier" {
+                if let Some(name) = Self::innermost_declarator_name(declarator) {
+                    let name = source[name.byte_range()].to_string();
+                    if !name.is_empty() {
+                        declared
+                            .entry(name)
+                            .and_modify(|known| *known = None)
+                            .or_insert(None);
+                    }
+                }
+                continue;
+            }
+
+            let name = source[declarator.byte_range()].to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            declared
+                .entry(name)
+                .and_modify(|known| {
+                    if *known != type_name {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| type_name.clone());
+        }
+    }
+
+    /// The type an argument declaration spells, where an argument reads
+    /// one. Aggregate names read as they do for receivers; a primitive
+    /// type reads as written (`int`, `double`). A qualifier wrapper
+    /// reads through to the type it wraps.
+    fn arg_declared_type_name(type_node: tree_sitter::Node, source: &str) -> Option<String> {
+        if let Some(aggregate) = Self::aggregate_type_name(type_node, source) {
+            return Some(aggregate);
+        }
+        if type_node.kind() == "primitive_type" {
+            return Some(source[type_node.byte_range()].to_string());
+        }
+        if type_node.kind() == "type_descriptor" {
+            return type_node
+                .child_by_field_name("type")
+                .and_then(|inner| Self::arg_declared_type_name(inner, source));
+        }
+        None
+    }
+
     /// A struct has no member named `long`, because C will not allow one.
     /// Assembly written in a macro body reads as C that says otherwise:
     ///
@@ -4295,6 +4505,8 @@ impl TreeSitterAnalyzer {
                     receiver_field: None,
                     receiver_bound: None,
                     arity: None,
+                    arg_texts: None,
+                    arg_types: None,
                     kind: if var.is_parameter {
                         DispatchKind::PointerParam
                     } else {
@@ -6117,6 +6329,8 @@ impl TreeSitterAnalyzer {
                 receiver_field: None,
                 receiver_bound: None,
                 arity: None,
+                arg_texts: None,
+                arg_types: None,
                 kind: DispatchKind::MacroDeclared,
                 byte_start: candidate.start_byte(),
                 line: candidate.start_position().row as u32 + 1,
@@ -6165,11 +6379,11 @@ impl TreeSitterAnalyzer {
         }
     }
 
-    /// How many arguments the call around a member name passes: the count
-    /// the overload join prefers. `None` where no enclosing call spells
-    /// its arguments out, so those sites fall back to the first definition
-    /// in the tree.
-    fn call_site_arity(member: tree_sitter::Node) -> Option<u32> {
+    /// The argument texts of the call around a member name, in order.
+    /// `None` where no enclosing call spells its arguments out, so those
+    /// sites carry no count and no types, and fall back to the first
+    /// definition in the tree.
+    fn call_site_arg_texts(member: tree_sitter::Node, source: &str) -> Option<Vec<String>> {
         let mut node = member.parent()?;
         while matches!(node.kind(), "field_expression" | "attribute") {
             node = node.parent()?;
@@ -6187,7 +6401,129 @@ impl TreeSitterAnalyzer {
                 found?
             }
         };
-        u32::try_from(crate::call_actuals(arguments).len()).ok()
+        Some(
+            crate::call_actuals(arguments)
+                .iter()
+                .map(|actual| source[actual.byte_range()].to_string())
+                .collect(),
+        )
+    }
+
+    /// The type one call argument proves, where its function proves one. A
+    /// literal reads as the type it spells (`1` reads `int`, `1.5f` reads
+    /// `float`, `'c'` reads `char`, `"s"` reads `const char *`), and a
+    /// bare identifier reads as its declared type through `lookup`.
+    /// Anything else — a call result, arithmetic, an undeclared name,
+    /// or a name a pointer or array declarator declares — proves nothing.
+    fn call_argument_type(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let text = text.trim();
+        if matches!(text, "true" | "false") {
+            return Some("bool".to_string());
+        }
+        let mut chars = text.chars();
+        let first = chars.next()?;
+        if first == '\'' {
+            return Some("char".to_string());
+        }
+        if first == '"' || text.starts_with("R\"") {
+            return Some("const char *".to_string());
+        }
+        if first.is_ascii_digit()
+            || (first == '.' && chars.next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            return Self::cpp_number_type(text);
+        }
+        if is_plain_name(text) {
+            return lookup(text);
+        }
+        None
+    }
+
+    /// The types of a call's arguments, in order. `None` where any
+    /// argument proves nothing: a half-typed list would narrow the join
+    /// on a guess, so the site keeps the count-only answer instead.
+    fn call_argument_types(
+        texts: &[String],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Vec<String>> {
+        texts
+            .iter()
+            .map(|text| Self::call_argument_type(text, lookup))
+            .collect()
+    }
+
+    /// The type a C++ number literal spells. Integers take their suffix
+    /// (`1u` reads `unsigned int`, `1ll` reads `long long`); without one
+    /// the literal reads `int` only where its value fits, and a larger
+    /// value proves nothing rather than a narrowed type. Floating-point
+    /// takes its suffix the same way (`1.5f` reads `float`); without one
+    /// it reads `double`. Anything else — a user-defined suffix, a hex
+    /// float, a shape this list does not cover — proves nothing.
+    fn cpp_number_type(text: &str) -> Option<String> {
+        // Digit separators ride in the literal text; they are not type.
+        let digits: String = text.chars().filter(|&c| c != '\'').collect();
+        let text = digits.as_str();
+        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            let split = rest
+                .find(|c: char| !"0123456789abcdefABCDEF".contains(c))
+                .unwrap_or(rest.len());
+            let (digits, suffix) = rest.split_at(split);
+            if digits.is_empty() {
+                return None;
+            }
+            if suffix.is_empty() {
+                let value = u128::from_str_radix(digits, 16).ok()?;
+                return (value <= i32::MAX as u128).then(|| "int".to_string());
+            }
+            return Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string());
+        }
+        if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            let split = rest
+                .find(|c: char| c != '0' && c != '1')
+                .unwrap_or(rest.len());
+            let (digits, suffix) = rest.split_at(split);
+            if digits.is_empty() {
+                return None;
+            }
+            if suffix.is_empty() {
+                let value = u128::from_str_radix(digits, 2).ok()?;
+                return (value <= i32::MAX as u128).then(|| "int".to_string());
+            }
+            return Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string());
+        }
+        let split = text
+            .find(|c: char| !"0123456789.+-eE".contains(c))
+            .unwrap_or(text.len());
+        let (number, suffix) = text.split_at(split);
+        if !number.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if number.contains('.') || number.contains('e') || number.contains('E') {
+            return match suffix.to_ascii_lowercase().as_str() {
+                "" => Some("double".to_string()),
+                "f" => Some("float".to_string()),
+                "l" => Some("long double".to_string()),
+                _ => None,
+            };
+        }
+        if suffix.is_empty() {
+            let value = number.parse::<u128>().ok()?;
+            return (value <= i32::MAX as u128).then(|| "int".to_string());
+        }
+        Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string())
+    }
+
+    /// The type an integer suffix spells. The caller lowercases first,
+    /// so `1U` and `1u` read the same.
+    fn cpp_integer_suffix(suffix: &str) -> Option<&'static str> {
+        match suffix {
+            "u" => Some("unsigned int"),
+            "l" => Some("long"),
+            "ll" => Some("long long"),
+            "ul" | "lu" => Some("unsigned long"),
+            "ull" | "llu" => Some("unsigned long long"),
+            _ => None,
+        }
     }
 
     /// Turn one `function_name` capture into a call site: the called name and
@@ -13940,6 +14276,119 @@ mod rust_receiver_tests {
             "get",
         );
         assert_eq!(types, vec!["int".to_string()], "{types:?}");
+    }
+
+    #[test]
+    fn cpp_number_literal_types_cover_the_closed_list() {
+        // Every shape the extractor claims pins its reading here, and
+        // every shape outside the list proves nothing: a guessed type
+        // would narrow the overload join on a guess.
+        let cases = [
+            ("1", Some("int")),
+            ("1U", Some("unsigned int")),
+            ("1u", Some("unsigned int")),
+            ("1l", Some("long")),
+            ("1L", Some("long")),
+            ("1ll", Some("long long")),
+            ("1ul", Some("unsigned long")),
+            ("1lu", Some("unsigned long")),
+            ("1ull", Some("unsigned long long")),
+            ("1llu", Some("unsigned long long")),
+            ("0x1F", Some("int")),
+            ("0X1f", Some("int")),
+            ("0x1Fu", Some("unsigned int")),
+            ("0b101", Some("int")),
+            ("0B101l", Some("long")),
+            ("0755", Some("int")),
+            ("1'000", Some("int")),
+            ("1.5", Some("double")),
+            ("1.", Some("double")),
+            (".5", Some("double")),
+            ("1e5", Some("double")),
+            ("1E-3", Some("double")),
+            ("1.5f", Some("float")),
+            ("1.5F", Some("float")),
+            ("1e5f", Some("float")),
+            ("1.5l", Some("long double")),
+            ("1.5L", Some("long double")),
+            // A suffix-less value beyond `int` proves nothing: decimal
+            // `3000000000` reads `long`, and hex `0x80000000` reads
+            // `unsigned int`, so claiming `int` would narrow wrong.
+            ("3000000000", None),
+            ("0x80000000", None),
+            ("0xFFFFFFFF", None),
+            // Outside the closed list: user-defined suffixes, hex floats,
+            // and shapes no overload spells.
+            ("12_km", None),
+            ("1.5df", None),
+            ("0x1p3", None),
+            ("1f", None),
+            ("0x", None),
+            ("1__2", None),
+        ];
+        for (text, wanted) in cases {
+            assert_eq!(
+                TreeSitterAnalyzer::cpp_number_type(text).as_deref(),
+                wanted,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_call_argument_types_read_literals_and_declared_names() {
+        // Literals classify on their own; bare identifiers read through
+        // the mocked declarations; anything else (a call result,
+        // arithmetic, an unknown name) proves nothing, and one unproven
+        // argument drops the whole list.
+        let declared = |name: &str| match name {
+            "n" => Some("int".to_string()),
+            "d" => Some("double".to_string()),
+            _ => None,
+        };
+        let cases = [
+            ("1", Some("int")),
+            ("1.5", Some("double")),
+            ("1.5f", Some("float")),
+            ("'c'", Some("char")),
+            ("\"s\"", Some("const char *")),
+            ("R\"(s)\"", Some("const char *")),
+            ("true", Some("bool")),
+            ("false", Some("bool")),
+            ("n", Some("int")),
+            ("d", Some("double")),
+            ("unknown", None),
+            ("nullptr", None),
+            ("make()", None),
+            ("n + 1", None),
+            ("&n", None),
+            ("this", None),
+        ];
+        for (text, wanted) in cases {
+            assert_eq!(
+                TreeSitterAnalyzer::call_argument_type(text, &declared).as_deref(),
+                wanted,
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(&["1".to_string(), "n".to_string()], &declared),
+            Some(vec!["int".to_string(), "int".to_string()]),
+            "every argument proven keeps the list"
+        );
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(
+                &["1".to_string(), "unknown".to_string()],
+                &declared
+            ),
+            None,
+            "one unproven argument drops the list"
+        );
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(&[], &declared),
+            Some(vec![]),
+            "no arguments is a proven empty list"
+        );
     }
 
     #[test]

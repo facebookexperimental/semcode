@@ -2484,6 +2484,27 @@ impl DatabaseManager {
                     matching = same_count;
                 }
             }
+            // When every argument type is visible at a call site, match the
+            // exact function being called. If argument types are unknown,
+            // guess the called function, from among function overloads, by
+            // matching the number of arguments.
+            if let Some(types) = site.arg_types.as_deref() {
+                let same_signature: Vec<_> = matching
+                    .iter()
+                    .filter(|func| {
+                        func.parameters.len() == types.len()
+                            && func
+                                .parameters
+                                .iter()
+                                .zip(types)
+                                .all(|(param, wanted)| param.type_name == *wanted)
+                    })
+                    .copied()
+                    .collect();
+                if !same_signature.is_empty() {
+                    matching = same_signature;
+                }
+            }
             // Whichever definition comes first in the tree, so the answer
             // does not change with the order rows come back in.
             matching
@@ -10487,6 +10508,7 @@ mod tests {
             receiver_field: None,
             receiver_bound: None,
             arity: None,
+            arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };
@@ -10595,6 +10617,7 @@ mod tests {
             receiver_field: None,
             receiver_bound: None,
             arity: None,
+            arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         };

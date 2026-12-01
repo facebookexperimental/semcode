@@ -70,7 +70,12 @@ pub enum OptimizeOutcome {
 ///    files fill it as the extractor bump re-reads them.
 /// 17: `functions` adds non-nullable `is_static` (C/C++ internal linkage),
 ///    and `file_includes` stores per-file `#include` directives.
-pub const SCHEMA_VERSION: u32 = 17;
+/// 18: `dispatch_sites` gains a nullable `arg_types` column carrying the
+///    type of each argument, which the member join reads to prefer the
+///    same-signature overload. A version 17 index has no such column;
+///    its rows gain nulls, which take the count-only answer, so no file
+///    is read again and the extractor version stays put.
+pub const SCHEMA_VERSION: u32 = 18;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -138,6 +143,11 @@ impl SchemaManager {
                 ],
             )
             .await?;
+            // A version 17 table holds every column above but no argument
+            // types. Dropping the table would strand those rows: nothing
+            // re-reads their files, so the column is added with nulls
+            // instead, which take the count-only answer.
+            self.add_arg_types_column().await?;
         }
 
         if !table_names.iter().any(|n| n == "registrations") {
@@ -331,6 +341,10 @@ impl SchemaManager {
             // merge key for the same reason: old rows re-read with a
             // count merge against the same site.
             Field::new("arity", DataType::Int64, true),
+            // The type of each argument, as JSON. Nullable and off the
+            // merge key for the same reason: old rows keep a null and
+            // take the count-only answer.
+            Field::new("arg_types", DataType::Utf8, true),
             Field::new("kind", DataType::Utf8, false),
             // Part of the merge key, so it carries "" rather than null: a
             // null key column matches nothing and the row is dropped.
@@ -1151,6 +1165,37 @@ impl SchemaManager {
 
         tracing::info!("{name} predates {missing:?}: starting the table again");
         self.recreate_table(name).await
+    }
+
+    /// Add the `arg_types` column to a `dispatch_sites` table that predates
+    /// it, leaving the rows in place with nulls. A null takes the
+    /// count-only answer, so files are not re-read for it and the
+    /// extractor version stays put: new and changed files fill the
+    /// column as they are read.
+    async fn add_arg_types_column(&self) -> Result<()> {
+        let table = self
+            .connection
+            .open_table("dispatch_sites")
+            .execute()
+            .await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "arg_types")
+        {
+            return Ok(());
+        }
+        tracing::info!("dispatch_sites predates [\"arg_types\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("arg_types", DataType::Utf8, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
     }
 
     /// Drop a table and create it again empty, so rows an older build wrote

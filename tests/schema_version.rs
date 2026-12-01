@@ -924,3 +924,96 @@ async fn an_old_dispatch_table_is_refilled_by_reindex() {
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
 }
+
+#[tokio::test]
+async fn an_old_dispatch_table_gains_null_arg_types_in_place() {
+    // A version 16-shaped index holds dispatch rows without the arg_types
+    // column, and processed records naming the current extractor. Opening
+    // it adds the column with nulls and keeps every row: nothing re-reads
+    // their files, the index counts as current, and a null takes the
+    // count-only answer, so the member-call answer is unchanged. A drop
+    // here would strand the rows, since no stale record makes the files
+    // be read again.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("widget.cpp"),
+        "struct Gadget {\n\tvoid process(int v) { (void)v; }\n};\nvoid gad()\n{\n\tGadget g;\n\tg.process(1);\n}\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "member fixture"]);
+
+    let git_sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(manager(repo).await);
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["cpp".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Control: the fresh row carries its argument types.
+    let rows = db.find_dispatch_sites_by_caller("gad").await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].arg_types, Some(vec!["int".to_string()]), "{rows:?}");
+
+    // A version 16 dispatch table has no arg_types column. Dropping just
+    // the column keeps the rows and reaches the shape an older build
+    // leaves behind.
+    let table = db
+        .connection()
+        .open_table("dispatch_sites")
+        .execute()
+        .await
+        .unwrap();
+    table.drop_columns(&["arg_types"]).await.unwrap();
+    drop(db);
+
+    // Reopening adds the column with nulls, keeps the row, and trusts the
+    // index: the records name this build's extractor, so nothing is stale.
+    let db = Arc::new(manager(repo).await);
+    let table = db
+        .connection()
+        .open_table("dispatch_sites")
+        .execute()
+        .await
+        .unwrap();
+    assert!(
+        table
+            .schema()
+            .await
+            .unwrap()
+            .fields()
+            .iter()
+            .any(|field| field.name() == "arg_types"),
+        "the arg_types column did not come back with the reopen"
+    );
+    assert_eq!(
+        table.count_rows(None).await.unwrap(),
+        1,
+        "a row was lost adding the column"
+    );
+    let rows = db.find_dispatch_sites_by_caller("gad").await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].arg_types, None, "{rows:?}");
+    assert!(
+        !db.index_predates_reader().await.unwrap(),
+        "an index holding current-extractor rows was taken for an older one"
+    );
+
+    // The null row takes the count-only answer and still lists the
+    // caller under the one overload.
+    let callers = db
+        .find_indirect_callers("Gadget::process", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(callers.len(), 1, "{callers:?}");
+    assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
+}

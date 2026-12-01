@@ -625,8 +625,9 @@ impl ChosenDefinition {
 
     /// How the reader tells same-file, same-owner definitions apart: those
     /// are overloads, and the file and the configuration do not pick one.
-    /// Argument types do; only their count is recorded here, not the types
-    /// themselves. Anything else keeps the general wording.
+    /// The arguments do: the site row carries their count, and their types
+    /// where the calling function proves them. Anything else keeps the
+    /// general wording.
     fn overload_or_config_wording(&self) -> String {
         let unguarded = |guard: &Option<String>| guard.as_deref().unwrap_or_default().is_empty();
         let overloads = !self.others.is_empty()
@@ -638,7 +639,8 @@ impl ChosenDefinition {
             });
         if overloads {
             " Which overload a call site reaches depends on the arguments it \
-             passes; only the count is recorded here, not their types."
+             passes; the site row carries their count, and their types where \
+             the calling function proves them."
                 .to_string()
         } else {
             " Which one a call site reaches depends on the file it is written in \
@@ -1295,6 +1297,14 @@ pub struct DispatchSite {
     /// fall back to the first definition in the tree. Nullable and off
     /// the merge key, so a null keeps its row.
     pub arity: Option<u32>,
+    /// The type of each argument, in order, where the calling function
+    /// proves every one: literals read as the type they spell (`1` reads
+    /// `int`, `1.5` reads `double`), and a bare identifier reads as its
+    /// declared type. `None` where any argument stays unproven, so those
+    /// sites keep the count-only answer. Nullable and off the merge key
+    /// for the same reason: a null keeps its row and takes the
+    /// count-only answer.
+    pub arg_types: Option<Vec<String>>,
     pub kind: DispatchKind,
     /// A target the site itself names, such as a local pointer's initializer.
     pub target: Option<String>,

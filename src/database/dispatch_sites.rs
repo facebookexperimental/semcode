@@ -60,6 +60,7 @@ impl DispatchSiteStore {
         let mut receiver_field = StringBuilder::new();
         let mut receiver_bound = StringBuilder::new();
         let mut arity = Int64Builder::new();
+        let mut arg_types = StringBuilder::new();
         let mut kind = StringBuilder::new();
         let mut target = StringBuilder::new();
 
@@ -76,6 +77,12 @@ impl DispatchSiteStore {
             receiver_field.append_option(site.receiver_field.as_deref());
             receiver_bound.append_option(site.receiver_bound.as_deref());
             arity.append_option(site.arity.map(|count| count as i64));
+            let arg_types_json = site
+                .arg_types
+                .as_deref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            arg_types.append_option(arg_types_json.as_deref());
             kind.append_value(site.kind.as_str());
             target.append_value(site.target.as_deref().unwrap_or(""));
         }
@@ -111,6 +118,7 @@ impl DispatchSiteStore {
                 Arc::new(receiver_bound.finish()) as ArrayRef,
             ),
             ("arity", Arc::new(arity.finish()) as ArrayRef),
+            ("arg_types", Arc::new(arg_types.finish()) as ArrayRef),
             ("kind", Arc::new(kind.finish()) as ArrayRef),
             ("target", Arc::new(target.finish()) as ArrayRef),
         ])?;
@@ -248,6 +256,10 @@ impl DispatchSiteStore {
                 } else {
                     u32::try_from(column.value(row)).ok()
                 }
+            },
+            arg_types: {
+                let values = optional_text("arg_types")?;
+                values.map(|json| serde_json::from_str(&json)).transpose()?
             },
             kind,
             target: optional_text("target")?.filter(|t| !t.is_empty()),

@@ -719,6 +719,7 @@ mod tests {
             receiver_field: None,
             receiver_bound: None,
             arity: None,
+            arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
         }
