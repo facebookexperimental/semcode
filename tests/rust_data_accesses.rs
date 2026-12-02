@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Rust member-access capture. Each test files its rows through the
-// extractor; C and C++ rows land beside them, and Zig and Python
-// record zero rows. C reference rows: four touches of x and two of y,
-// all typed point.
+// extractor; C, C++ and Zig rows land beside them, and Python
+// records zero rows. C reference rows: four touches of x and two of
+// y, all typed point.
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -352,7 +352,8 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 /// The mixed tree: C rows hold four touches of `x` and two of `y`,
 /// all typed `point`; C++ rows land beside them typed `Box`; Rust
-/// rows land typed `S`; Zig and Python record zero rows.
+/// rows land typed `S`; the Zig fixture files one row typed `S`;
+/// Python records zero rows.
 #[tokio::test]
 async fn mixed_tree_rust_rows_typed_others_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -468,17 +469,26 @@ async fn mixed_tree_rust_rows_typed_others_kept() {
         "Rust x container: {all:?}"
     );
     // The same row answers the real `accesses <container> <name>` path.
+    // (`S` names types in two files now, so the container query is
+    // scoped to the Rust file.)
     let rust_by_container = db.find_data_accesses_by_container("S").await.unwrap();
+    let rust_named: Vec<_> = rust_by_container
+        .iter()
+        .filter(|a| a.file_path.ends_with("r.rs"))
+        .collect();
+    assert_eq!(rust_named.len(), 1, "Rust S rows: {rust_by_container:?}");
     assert_eq!(
-        rust_by_container.len(),
-        1,
+        rust_named[0].name, "x",
         "Rust S rows: {rust_by_container:?}"
     );
+    // The Zig fixture files one row typed `S`; Python records zero
+    // rows.
+    let zig_rows = in_file("z.zig");
+    assert_eq!(zig_rows.len(), 1, "Zig x row: {all:?}");
     assert_eq!(
-        rust_by_container[0].name, "x",
-        "Rust S rows: {rust_by_container:?}"
+        zig_rows[0].container_type.as_deref(),
+        Some("S"),
+        "Zig x container: {all:?}"
     );
-    // Zig and Python record zero rows.
-    assert!(in_file("z.zig").is_empty(), "Zig zero: {all:?}");
     assert!(in_file("p.py").is_empty(), "Python zero: {all:?}");
 }

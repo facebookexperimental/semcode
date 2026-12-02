@@ -72,7 +72,7 @@ pub const DATA_ACCESS_REVISION_C: u32 = 0;
 pub const DATA_ACCESS_REVISION_CPP: u32 = 1;
 pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
 pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
-pub const DATA_ACCESS_REVISION_ZIG: u32 = 0;
+pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
 
 /// The extractor version that reads a language: shared logic plus the
 /// grammar that language parses through, plus that language's
@@ -2059,17 +2059,21 @@ impl TreeSitterAnalyzer {
 
         // Call relationships are now embedded in function/macro JSON columns
 
-        // Field reads/writes need their own walk (C, C++, and Rust): the call-query
-        // extraction visits only call contexts, never assignments.
+        // Field reads/writes need their own walk (C, C++, Rust, and Zig):
+        // the call-query extraction visits only call contexts, never
+        // assignments.
         // Headers read as C++ under `headers_as_cpp` take the C++ path.
-        let data_accesses =
-            if language == Language::C || language == Language::Cpp || language == Language::Rust {
-                let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
-                Self::type_containers(tree.root_node(), source_code, &mut raw, language);
-                self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
-            } else {
-                Vec::new()
-            };
+        let data_accesses = if language == Language::C
+            || language == Language::Cpp
+            || language == Language::Rust
+            || language == Language::Zig
+        {
+            let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
+            Self::type_containers(tree.root_node(), source_code, &mut raw, language);
+            self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
+        } else {
+            Vec::new()
+        };
 
         Ok(FileAnalysis {
             functions,
@@ -3895,6 +3899,11 @@ impl TreeSitterAnalyzer {
     /// call, not a data access: it names the method the call runs, and
     /// the call chain logs it (see `classify_data_access`), and `self`
     /// types from the enclosing impl (see `type_containers`).
+    ///
+    /// Zig walks the same node under a third pair of names: the operand
+    /// is `object` and the member a plain `identifier`. Call heads stay
+    /// rows (see `classify_data_access`), and a statement writes the
+    /// accesses ahead of its `=` (see `classify_data_position`).
     fn collect_data_accesses(
         root: tree_sitter::Node,
         source: &str,
@@ -3939,10 +3948,20 @@ impl TreeSitterAnalyzer {
     /// `decltype` and `requires` bodies. `noexcept(x)` parses as a call
     /// through an identifier of that name, not as the operator node, so
     /// the call head is what gives it away; `noexcept` stays a legal C
-    /// identifier, so the call check runs on C++ only.
+    /// identifier, so the call check runs on C++ only. Zig names the
+    /// unevaluated builtin explicitly: `@TypeOf(s.x)` never evaluates
+    /// its operand, while the other builtins (`@sizeOf`, `@import`)
+    /// still file the reads inside them.
     fn is_unevaluated_operand(node: tree_sitter::Node, source: &str, language: Language) -> bool {
         match node.kind() {
             "sizeof_expression" | "decltype" | "requires_expression" => true,
+            "builtin_function" => {
+                let mut cursor = node.walk();
+                let is_typeof = node.named_children(&mut cursor).any(|child| {
+                    child.kind() == "builtin_identifier" && &source[child.byte_range()] == "@TypeOf"
+                });
+                is_typeof
+            }
             "call_expression" => {
                 language == Language::Cpp
                     && node.child_by_field_name("function").is_some_and(|head| {
@@ -3958,7 +3977,12 @@ impl TreeSitterAnalyzer {
         source: &str,
         language: Language,
     ) -> Option<RawDataAccess> {
-        let field_node = node.child_by_field_name("field")?;
+        // Zig names the member `member`; every other walked language
+        // names it `field`.
+        let field_node = match language {
+            Language::Zig => node.child_by_field_name("member")?,
+            _ => node.child_by_field_name("field")?,
+        };
         // A qualified name files under its leaf: `d.D::m` names `m`,
         // a member template under its bare name (`D::f<int>` names
         // `f`), and a destructor names nothing a field can hold.
@@ -3988,14 +4012,34 @@ impl TreeSitterAnalyzer {
                 }
                 (field_node, source[field_node.byte_range()].to_string())
             }
+            Language::Zig => {
+                // A constructed type names no data (`ns.Box{}` holds the
+                // type as a bare access), and neither does a type
+                // annotation at any depth (a parameter, variable, or
+                // return type, or a comptime length like `[s.len]u8`
+                // inside one). Call heads stay rows: a Zig fn-pointer
+                // field looks like a method call, so the syntax cannot
+                // tell the two apart.
+                if Self::is_zig_type_position(node) {
+                    return None;
+                }
+                if field_node.kind() != "identifier" {
+                    return None;
+                }
+                // Quoted members file as written (`s.@"error"` files
+                // `@"error"`), matching the types-table side.
+                (field_node, source[field_node.byte_range()].to_string())
+            }
             _ => (field_node, source[field_node.byte_range()].to_string()),
         };
         if name.is_empty() {
             return None;
         }
-        // Rust names the operand `value`; C and C++ name it `argument`.
+        // Rust names the operand `value`, Zig `object`; C and C++ name
+        // it `argument`.
         let operand = match language {
             Language::Rust => "value",
+            Language::Zig => "object",
             _ => "argument",
         };
         let argument = node.child_by_field_name(operand)?;
@@ -4103,6 +4147,32 @@ impl TreeSitterAnalyzer {
         false
     }
 
+    /// A Zig access that names a type, never data. `ns.Box{}` holds the
+    /// constructed type as a bare access under the initializer, and a
+    /// parameter, variable, or return annotation holds its type as an
+    /// access under a `type` edge at any depth (a comptime length like
+    /// `[s.len]u8` nests through `array_type` on the way there).
+    fn is_zig_type_position(node: tree_sitter::Node) -> bool {
+        if node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "struct_initializer")
+        {
+            return true;
+        }
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            let mut cursor = parent.walk();
+            let under_type = parent
+                .children_by_field_name("type", &mut cursor)
+                .any(|typed| typed == current);
+            if under_type {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     /// How one `field_expression` is touched: read, written, or
     /// address-taken, from the exact parent position. `s.f.g = x`
     /// writes only `g` (the outermost node is the assignment-left;
@@ -4114,6 +4184,14 @@ impl TreeSitterAnalyzer {
     /// writes its `left` (there is no `update_expression`: `s.x++` does
     /// not parse), and `reference_expression` address-takes its `value`
     /// (covering `&` and `&mut`).
+    ///
+    /// Zig spells both positions with its own nodes. A write is a
+    /// `variable_declaration` (`s.y = v` and `s.y += v` share the
+    /// node): every named child ahead of the assignment operator
+    /// writes, so a destructure (`s.x, s.y = ...`) writes both,
+    /// while a later access (`t.x` in `s.y = t.x`) stays a Read.
+    /// `&s.x` is a `unary_expression` whose `argument` the `&`
+    /// operator takes.
     fn classify_data_position(node: tree_sitter::Node, source: &str) -> AccessKind {
         let mut current = node;
         loop {
@@ -4175,6 +4253,39 @@ impl TreeSitterAnalyzer {
                         AccessKind::Read
                     };
                 }
+                // A Zig write holds every named child ahead of the
+                // assignment operator (`s.x, s.y = ...` writes both).
+                // A parent-kind test alone would misfile the
+                // right-hand side, so anything past the operator reads.
+                "variable_declaration" => {
+                    let mut cursor = parent.walk();
+                    let assign = parent
+                        .children(&mut cursor)
+                        .find(|child| !child.is_named() && child.kind().ends_with('='))
+                        .map(|child| child.start_byte());
+                    return if assign.is_some_and(|op| current.start_byte() < op) {
+                        AccessKind::Write
+                    } else {
+                        AccessKind::Read
+                    };
+                }
+                // Zig writes `&s.x` as a unary whose `argument` the `&`
+                // takes. C, C++ and Rust spell `&` with their own nodes,
+                // so their unaries are Reads.
+                "unary_expression" => {
+                    let is_addr = parent
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| &source[op.byte_range()] == "&");
+                    return if is_addr
+                        && parent
+                            .child_by_field_name("argument")
+                            .is_some_and(|argument| argument == current)
+                    {
+                        AccessKind::Addr
+                    } else {
+                        AccessKind::Read
+                    };
+                }
                 _ => return AccessKind::Read,
             }
         }
@@ -4225,6 +4336,14 @@ impl TreeSitterAnalyzer {
     /// scope per `function_item` (see `rust_access_scopes`): parameters
     /// and annotated locals type through `rust_type_name`, so a
     /// reference peels to the held type exactly as call receivers do.
+    ///
+    /// Zig opens one scope per `function_declaration` and
+    /// `test_declaration` (see `zig_access_scopes`): parameters and
+    /// identifier-left declarations type through `zig_type_name`, so a
+    /// pointer peels to the named struct exactly as written. A field-left
+    /// statement (`s.y = v`) declares nothing. Receivers shed one
+    /// trailing `.*` / `.?` before typing: deref of pointer-to-S is S's
+    /// storage, and unwrap of ?S is S.
     fn type_containers(
         root: tree_sitter::Node,
         source: &str,
@@ -4235,11 +4354,17 @@ impl TreeSitterAnalyzer {
             return;
         }
 
-        let file_scope = Self::declared_types_in(root, source, true);
+        let file_scope = if language == Language::Zig {
+            Self::zig_file_scope_types(root, source)
+        } else {
+            Self::declared_types_in(root, source, true)
+        };
 
         let mut scopes: Vec<AccessScope> = Vec::new();
         if language == Language::Rust {
             Self::rust_access_scopes(root, source, &mut scopes);
+        } else if language == Language::Zig {
+            Self::zig_access_scopes(root, source, &mut scopes);
         } else {
             let mut visit = |node: tree_sitter::Node| -> bool {
                 if node.kind() != "function_definition" {
@@ -4264,10 +4389,25 @@ impl TreeSitterAnalyzer {
             let Some(receiver) = site.receiver_expr.as_deref() else {
                 continue;
             };
+            // `p.*` and `o.?` read through S itself: shed the one
+            // trailing marker before typing, so the idiomatic paths
+            // type like the plain receiver does.
+            let stripped;
+            let receiver: &str = if language == Language::Zig {
+                stripped = receiver
+                    .strip_suffix(".*")
+                    .or_else(|| receiver.strip_suffix(".?"))
+                    .unwrap_or(receiver)
+                    .to_string();
+                &stripped
+            } else {
+                receiver
+            };
 
             // A site belongs to its narrowest enclosing function: Rust
-            // nests functions and impls inside functions. C and C++ keep
-            // the first enclosing scope so their rows stay as they are.
+            // nests functions and impls inside functions. C, C++, and
+            // Zig keep the first enclosing scope so their rows stay as
+            // they are.
             let scope = if language == Language::Rust {
                 scopes
                     .iter()
@@ -4345,6 +4485,122 @@ impl TreeSitterAnalyzer {
                 .map(|(name, ty)| (name, Some(ty)))
                 .collect();
             scopes.push((node.start_byte(), node.end_byte(), declared, None));
+        }
+    }
+
+    /// One scope per Zig function and test body: the parameters and
+    /// identifier-left declarations the body declares, typed through
+    /// `zig_type_name`. There is no `this` or `self`: methods take
+    /// explicit parameters (`s: *S`), so self-typing comes free from
+    /// the declaration walk.
+    fn zig_access_scopes(root: tree_sitter::Node, source: &str, scopes: &mut Vec<AccessScope>) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if !matches!(node.kind(), "function_declaration" | "test_declaration") {
+                return true;
+            }
+            let mut typed: HashMap<String, String> = HashMap::new();
+            Self::zig_declared_types_in(node, source, false, &mut typed);
+            let declared: HashMap<String, Option<String>> = typed
+                .into_iter()
+                .map(|(name, ty)| (name, Some(ty)))
+                .collect();
+            scopes.push((node.start_byte(), node.end_byte(), declared, None));
+            true
+        };
+        preorder_prune(root, &mut visit);
+    }
+
+    /// Names declared at Zig file scope: identifier-left declarations
+    /// outside every function and test body. A field-left statement
+    /// declares nothing, and an unannotated declaration (`const c =
+    /// ...`) states no type.
+    fn zig_file_scope_types(
+        root: tree_sitter::Node,
+        source: &str,
+    ) -> HashMap<String, Option<String>> {
+        let mut typed: HashMap<String, String> = HashMap::new();
+        Self::zig_declared_types_in(root, source, true, &mut typed);
+        typed
+            .into_iter()
+            .map(|(name, ty)| (name, Some(ty)))
+            .collect()
+    }
+
+    /// Names declared in this Zig subtree with the type each was
+    /// declared as. Parameters read `name`/`type`; declarations read
+    /// the identifier in the first slot plus the optional `type`
+    /// (a field-left statement like `s.y = v` declares nothing, so the
+    /// walk skips the whole node). `outer_only` keeps the walk out of
+    /// function and test bodies, which is how file scope is collected
+    /// without picking up another body's parameters and locals.
+    fn zig_declared_types_in(
+        node: tree_sitter::Node,
+        source: &str,
+        outer_only: bool,
+        out: &mut HashMap<String, String>,
+    ) {
+        let mut visit = |current: tree_sitter::Node| -> bool {
+            if outer_only && matches!(current.kind(), "function_declaration" | "test_declaration") {
+                return false;
+            }
+            if current.kind() == "parameter" {
+                let (Some(name_node), type_node) = (
+                    current.child_by_field_name("name"),
+                    current.child_by_field_name("type"),
+                ) else {
+                    return true;
+                };
+                if name_node.kind() != "identifier" {
+                    return true;
+                }
+                if let Some(type_name) = type_node.and_then(|ty| Self::zig_type_name(ty, source)) {
+                    out.insert(source[name_node.byte_range()].to_string(), type_name);
+                }
+                return true;
+            }
+            if current.kind() != "variable_declaration" {
+                return true;
+            }
+            let Some(first) = current.named_child(0) else {
+                return true;
+            };
+            if first.kind() != "identifier" {
+                return true;
+            }
+            let name = source[first.byte_range()].to_string();
+            if name.is_empty() {
+                return true;
+            }
+            if let Some(type_name) = current
+                .child_by_field_name("type")
+                .and_then(|ty| Self::zig_type_name(ty, source))
+            {
+                out.insert(name, type_name);
+            }
+            true
+        };
+        preorder_prune(node, &mut visit);
+    }
+
+    /// What a Zig type annotation names: the base `identifier` with
+    /// `*`, `?`, slices, and array markers peeled. Anything else (a
+    /// builtin, a namespaced qualifier, an error union) states no
+    /// named struct, so it files nothing.
+    fn zig_type_name(node: tree_sitter::Node, source: &str) -> Option<String> {
+        let mut node = node;
+        loop {
+            match node.kind() {
+                "pointer_type" | "nullable_type" | "slice_type" => {
+                    let mut cursor = node.walk();
+                    node = node.named_children(&mut cursor).next()?;
+                }
+                "array_type" => {
+                    let mut cursor = node.walk();
+                    node = node.named_children(&mut cursor).last()?;
+                }
+                "identifier" => return Some(source[node.byte_range()].to_string()),
+                _ => return None,
+            }
         }
     }
 
@@ -4759,14 +5015,73 @@ impl TreeSitterAnalyzer {
 
     /// A name no member access can file under, in this language: a keyword
     /// is a misread, not data. C++ adds its own keywords on top of the C
-    /// list; Rust filters only its own set, since C keywords like
-    /// `default` are legal Rust field names.
+    /// list; Rust and Zig each filter only their own set, since C keywords
+    /// like `default` are legal field names in both.
     fn is_member_keyword(language: Language, name: &str) -> bool {
         match language {
             Language::Cpp => Self::is_c_keyword(name) || Self::is_cpp_keyword(name),
             Language::Rust => Self::is_rust_keyword(name),
+            Language::Zig => Self::is_zig_keyword(name),
             _ => Self::is_c_keyword(name),
         }
+    }
+
+    /// A member name no Zig code can use: the keywords from the language
+    /// reference, matching the compiler's own tokenizer list. C keywords
+    /// (`default`, `int`, `static`) stay out: they are legal Zig field
+    /// names. A quoted member (`s.@"error"`) files as written, so it
+    /// never matches a keyword here.
+    fn is_zig_keyword(name: &str) -> bool {
+        const KEYWORDS: [&str; 46] = [
+            "addrspace",
+            "align",
+            "allowzero",
+            "and",
+            "anyframe",
+            "anytype",
+            "asm",
+            "break",
+            "callconv",
+            "catch",
+            "comptime",
+            "const",
+            "continue",
+            "defer",
+            "else",
+            "enum",
+            "errdefer",
+            "error",
+            "export",
+            "extern",
+            "fn",
+            "for",
+            "if",
+            "inline",
+            "noalias",
+            "noinline",
+            "nosuspend",
+            "opaque",
+            "or",
+            "orelse",
+            "packed",
+            "pub",
+            "resume",
+            "return",
+            "linksection",
+            "struct",
+            "suspend",
+            "switch",
+            "test",
+            "threadlocal",
+            "try",
+            "union",
+            "unreachable",
+            "var",
+            "volatile",
+            "while",
+        ];
+
+        KEYWORDS.contains(&name)
     }
 
     /// A member name no Rust code can use: the strict and reserved

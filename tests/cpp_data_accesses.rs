@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // C++ member-access capture. Each test files its rows through the
-// extractor; the Rust fixture files one row beside them, and Zig and
-// Python record zero rows. C reference rows: four touches of x and
-// two of y, all typed point.
+// extractor; the Rust and Zig fixtures file one row each beside
+// them, and Python records zero rows. C reference rows: four touches
+// of x and two of y, all typed point.
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -447,7 +447,8 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 /// The mixed tree: C rows hold four touches of `x` and two of `y`,
 /// all typed `point`; C++ rows land beside them typed `Box`; the Rust
-/// fixture files one row typed `S`; Zig and Python record zero rows.
+/// fixture files one row typed `S`; the Zig fixture files one row
+/// typed `S`; Python records zero rows.
 #[tokio::test]
 async fn mixed_tree_cpp_rows_typed_others_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -554,8 +555,8 @@ async fn mixed_tree_cpp_rows_typed_others_zero() {
             .all(|a| a.container_type.as_deref() == Some("point")),
         "C y containers: {y:?}"
     );
-    // The Rust fixture files one row typed `S`; Zig and Python record
-    // zero rows.
+    // The Rust fixture files one row typed `S`; the Zig fixture
+    // files one row typed `S`; Python records zero rows.
     let rust_rows = in_file("r.rs");
     assert_eq!(rust_rows.len(), 1, "Rust x row: {all:?}");
     assert_eq!(
@@ -563,6 +564,12 @@ async fn mixed_tree_cpp_rows_typed_others_zero() {
         Some("S"),
         "Rust x container: {all:?}"
     );
-    assert!(in_file("z.zig").is_empty(), "Zig zero: {all:?}");
+    let zig_rows = in_file("z.zig");
+    assert_eq!(zig_rows.len(), 1, "Zig x row: {all:?}");
+    assert_eq!(
+        zig_rows[0].container_type.as_deref(),
+        Some("S"),
+        "Zig x container: {all:?}"
+    );
     assert!(in_file("p.py").is_empty(), "Python zero: {all:?}");
 }
