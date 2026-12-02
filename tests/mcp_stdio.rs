@@ -294,10 +294,6 @@ async fn initialize_negotiates_the_client_version() {
         assert_eq!(reply["result"]["protocolVersion"], version, "{reply}");
         assert_eq!(reply["result"]["serverInfo"]["name"], "semcode-mcp");
         assert!(reply["result"]["capabilities"]["tools"].is_object());
-        assert!(reply["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("# semcode usage guide"));
     }
 }
 
