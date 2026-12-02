@@ -17,7 +17,7 @@ use anyhow::Result;
 use arrow::array::{Array, ArrayRef, Int64Builder, RecordBatch, StringArray, StringBuilder};
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
-use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::query::{ExecutableQuery, Query, QueryBase};
 use once_cell::sync::Lazy;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -267,21 +267,26 @@ impl CallEdgeStore {
     }
 
     /// Rows naming any of these callees: the indexed candidate set for one
-    /// reverse lookup. The caller applies the exact match rule and the
-    /// manifest check; this only bounds the scan to matching rows.
-    /// Returns (caller_name, caller_file, caller_file_hash, callee, owner, kind).
-    pub async fn rows_for_callees(
-        &self,
-        callees: &[String],
-    ) -> Result<Vec<(String, String, String, String, String, String)>> {
+    /// reverse lookup. The caller applies the manifest and match rules.
+    pub(super) async fn query_callees(&self, callees: &[String]) -> Result<Query> {
         let table = self.connection.open_table("call_edges").execute().await?;
         let list: Vec<String> = callees
             .iter()
             .map(|c| format!("'{}'", c.replace('\'', "''")))
             .collect();
-        let batches = table
+        Ok(table
             .query()
-            .only_if(format!("callee IN ({})", list.join(", ")))
+            .only_if(format!("callee IN ({})", list.join(", "))))
+    }
+
+    /// Returns (caller_name, caller_file, caller_file_hash, callee, owner, kind).
+    pub async fn rows_for_callees(
+        &self,
+        callees: &[String],
+    ) -> Result<Vec<(String, String, String, String, String, String)>> {
+        let batches = self
+            .query_callees(callees)
+            .await?
             .execute()
             .await?
             .try_collect::<Vec<_>>()
