@@ -7,10 +7,10 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{Parser, Query, QueryCursor, Tree};
 
 use crate::types::{
-    bare_use_site_target, AccessKind, ArgumentFunction, CallEdge, DataAccess, DispatchKind,
-    DispatchSite, FieldInfo, FileInclude, FunctionInfo, GlobalTypeRegistry, GlobalVariable,
-    MacroParams, ParameterInfo, Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER,
-    STATIC_CALL_MEMBER,
+    bare_use_site_target, AccessKind, ArgumentFunction, BaseClass, CallEdge, DataAccess,
+    DispatchKind, DispatchSite, FieldInfo, FileInclude, FunctionInfo, GlobalTypeRegistry,
+    GlobalVariable, MacroParams, ParameterInfo, ReceiverForm, Registration, RegistrationKind,
+    TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
 };
 // TemporaryCallRelationship import removed - call relationships are now embedded in function JSON columns
 use crate::hash::compute_file_hash;
@@ -218,6 +218,8 @@ pub struct FileAnalysis {
     pub globals: Vec<GlobalVariable>,
     /// `#include` and `#include_next` directives from C/C++ files.
     pub includes: Vec<FileInclude>,
+    /// Direct base classes each class names, as written.
+    pub base_classes: Vec<BaseClass>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -457,6 +459,21 @@ struct RawDispatchSite {
     /// How many arguments the call passes. Counted where the member block
     /// runs; the other constructions name no call, so they carry none.
     arity: Option<u32>,
+    /// The call's argument texts, in order, where the member block runs.
+    /// Read in the typing pass below: literals classify on their own, and
+    /// bare identifiers resolve through the declarations of the function
+    /// that holds the call.
+    /// Naming no call carries none, like the count.
+    arg_texts: Option<Vec<String>>,
+    /// The type of each argument, in order, filled in by the typing pass.
+    /// `None` where any argument stays unproven, so those sites keep the
+    /// count-only answer.
+    arg_types: Option<Vec<String>>,
+    /// How the receiver variable is declared, filled in by the typing
+    /// pass beside the type: `object` for a value, `indirect` for a
+    /// pointer or a reference. `None` where the declaration says nothing
+    /// usable, so the site keeps the static answer.
+    receiver_form: Option<ReceiverForm>,
     kind: DispatchKind,
     byte_start: usize,
     line: u32,
@@ -478,6 +495,8 @@ impl RawDispatchSite {
             receiver_field: self.receiver_field.clone(),
             receiver_bound: self.receiver_bound.clone(),
             arity: self.arity,
+            arg_types: self.arg_types.clone(),
+            receiver_form: self.receiver_form,
             kind: self.kind,
             target: self.target.clone(),
         }
@@ -1423,6 +1442,25 @@ impl TreeSitterAnalyzer {
                     field: (field_identifier) @member_name
                 )
             ) @method_call
+
+            ; A destructor call spells the class with a tilde (`t.~T()`),
+            ; and a member-template call spells its arguments
+            ; (`t.tf<int>(1)`). Both name a definition the bare member
+            ; reaches. Head-position `template_function`
+            ; (`parse<u8>(x)`) already has its own call arm above.
+            (call_expression
+                function: (field_expression
+                    argument: (_) @receiver
+                    field: (destructor_name) @member_name
+                )
+            ) @method_call
+
+            (call_expression
+                function: (field_expression
+                    argument: (_) @receiver
+                    field: (template_method) @member_name
+                )
+            ) @method_call
         "#,
         )?;
 
@@ -1912,6 +1950,7 @@ impl TreeSitterAnalyzer {
                 unresolved_edges: Vec::new(),
                 globals: Vec::new(),
                 includes: Vec::new(),
+                base_classes: Vec::new(),
             });
         }
 
@@ -1941,6 +1980,7 @@ impl TreeSitterAnalyzer {
             mut argument_functions,
             mut unresolved_edges,
             globals,
+            base_classes,
             // The field-expression walk fills this, not extraction.
             data_accesses: _,
             includes,
@@ -2012,6 +2052,7 @@ impl TreeSitterAnalyzer {
             unresolved_edges,
             globals,
             includes,
+            base_classes,
         })
     }
 
@@ -2625,6 +2666,14 @@ impl TreeSitterAnalyzer {
             unresolved_edges,
             globals,
             includes,
+            base_classes: self.extract_base_classes(
+                tree,
+                source_code,
+                file_path,
+                git_hash,
+                source_root,
+                language,
+            ),
         })
     }
 
@@ -2701,9 +2750,22 @@ impl TreeSitterAnalyzer {
             for capture in call_match.captures() {
                 match queries.call_query.capture_names()[capture.index as usize] {
                     "function_name" => {
-                        if let Some(call) = Self::call_site_from_capture(capture.node, source_code)
-                        {
-                            extraction.calls.push(call);
+                        // An explicit operator call (`a.operator=(b)`)
+                        // parses as a plain call to the receiver, with the
+                        // operator in an ERROR sibling: it records a call
+                        // edge to the variable `a`, which names no
+                        // function. Drop it; the grammar yields no
+                        // operator node here.
+                        let is_operator_spelling = capture.node.parent().is_some_and(|call| {
+                            call.kind() == "call_expression"
+                                && Self::has_operator_error(call, "operator_name")
+                        });
+                        if !is_operator_spelling {
+                            if let Some(call) =
+                                Self::call_site_from_capture(capture.node, source_code)
+                            {
+                                extraction.calls.push(call);
+                            }
                         }
                     }
                     "rust_macro_call" => {
@@ -2764,6 +2826,9 @@ impl TreeSitterAnalyzer {
                                 receiver_field: None,
                                 receiver_bound: None,
                                 arity: None,
+                                arg_texts: None,
+                                arg_types: None,
+                                receiver_form: None,
                                 kind: DispatchKind::PointerDeref,
                                 byte_start: capture.node.start_byte(),
                                 line: capture.node.start_position().row as u32 + 1,
@@ -2809,6 +2874,9 @@ impl TreeSitterAnalyzer {
                     receiver_field: None,
                     receiver_bound: None,
                     arity: None,
+                    arg_texts: None,
+                    arg_types: None,
+                    receiver_form: None,
                     kind: DispatchKind::StaticCall,
                     byte_start: call.start_byte(),
                     line: call.start_position().row as u32 + 1,
@@ -2842,6 +2910,9 @@ impl TreeSitterAnalyzer {
                         receiver_field: None,
                         receiver_bound: None,
                         arity: None,
+                        arg_texts: None,
+                        arg_types: None,
+                        receiver_form: None,
                         kind: DispatchKind::ArrayElement,
                         byte_start: array.start_byte(),
                         line: array.start_position().row as u32 + 1,
@@ -2876,6 +2947,9 @@ impl TreeSitterAnalyzer {
                                     receiver_field: None,
                                     receiver_bound: None,
                                     arity: None,
+                                    arg_texts: None,
+                                    arg_types: None,
+                                    receiver_form: None,
                                     kind,
                                     byte_start: hook.start_byte(),
                                     line: hook.start_position().row as u32 + 1,
@@ -2898,7 +2972,30 @@ impl TreeSitterAnalyzer {
             // dispatch happens; what it can reach is resolved by joining
             // against the functions installed in that member.
             if let Some(member) = member {
-                let name = &source_code[member.byte_range()];
+                // An explicit conversion call (`y.operator Foo()`) parses
+                // as a field_expression with the `operator` token inside
+                // an ERROR child: it stores a member row named `Foo`,
+                // which joins nothing. Drop it rather than store a row
+                // no definition can reach.
+                if member.parent().is_some_and(|field| {
+                    field.kind() == "field_expression"
+                        && Self::has_operator_error(field, "operator")
+                }) {
+                    continue;
+                }
+                // A member template spells its arguments (`tf<int>`); the
+                // row keeps the bare name the definition carries (`tf`),
+                // which is what the receiver-type join looks up. A
+                // template with no name child records no row rather
+                // than a spelled row that would join nothing.
+                let name = if member.kind() == "template_method" {
+                    let Some(name_node) = member.child_by_field_name("name") else {
+                        continue;
+                    };
+                    &source_code[name_node.byte_range()]
+                } else {
+                    &source_code[member.byte_range()]
+                };
                 if name.is_empty() {
                     continue;
                 }
@@ -2910,6 +3007,7 @@ impl TreeSitterAnalyzer {
                     ),
                     None => (None, DispatchKind::MemberArrow),
                 };
+                let arg_texts = Self::call_site_arg_texts(member, source_code);
 
                 extraction.member_sites.push(RawDispatchSite {
                     member: name.to_string(),
@@ -2918,7 +3016,12 @@ impl TreeSitterAnalyzer {
                     receiver_base_type: None,
                     receiver_field: None,
                     receiver_bound: None,
-                    arity: Self::call_site_arity(member),
+                    arity: arg_texts
+                        .as_ref()
+                        .and_then(|texts| u32::try_from(texts.len()).ok()),
+                    arg_texts,
+                    arg_types: None,
+                    receiver_form: None,
                     kind,
                     byte_start: member.start_byte(),
                     line: member.start_position().row as u32 + 1,
@@ -3183,6 +3286,9 @@ impl TreeSitterAnalyzer {
                         receiver_field: None,
                         receiver_bound: Some(bound),
                         arity: None,
+                        arg_texts: None,
+                        arg_types: None,
+                        receiver_form: None,
                         kind: DispatchKind::MemberDot,
                         byte_start: start,
                         line: head.start_position().row as u32 + 1,
@@ -3603,22 +3709,68 @@ impl TreeSitterAnalyzer {
 
         // Declarations outside every function, which any function can see.
         let file_scope = Self::declared_types_in(root, source, true);
+        let file_forms = Self::declared_forms_in(root, source, true);
 
         let mut scopes: Vec<(usize, usize, HashMap<String, Option<String>>)> = Vec::new();
+        let mut form_scopes: Vec<(usize, usize, HashMap<String, Option<ReceiverForm>>)> =
+            Vec::new();
+        let mut arg_scopes: Vec<(usize, usize, HashMap<String, Option<String>>)> = Vec::new();
         let mut visit = |node: tree_sitter::Node| -> bool {
-            if node.kind() != "function_definition" {
-                return true;
+            if node.kind() == "function_definition" {
+                scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_types_in(node, source, false),
+                ));
+                form_scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_forms_in(node, source, false),
+                ));
+                arg_scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_arg_types_in(node, source),
+                ));
+            } else if node.kind() == "lambda_expression" {
+                // A lambda body is its own argument scope: a call
+                // inside it must not read the enclosing function's
+                // names for a parameter the lambda shadows.
+                arg_scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_arg_types_in(node, source),
+                ));
             }
-            scopes.push((
-                node.start_byte(),
-                node.end_byte(),
-                Self::declared_types_in(node, source, false),
-            ));
             true
         };
         preorder_prune(root, &mut visit);
 
         for site in sites.iter_mut() {
+            // An argument reads only the type its own function gives the
+            // name, bare identifiers only: a site whose every argument
+            // the function proves carries their types, so the join can
+            // match the exact overload they spell. A name the function never
+            // declares proves nothing, even when a prototype elsewhere
+            // spells it; one unproven argument keeps the count-only
+            // answer instead of a half-typed list.
+            if let Some(texts) = site.arg_texts.as_deref() {
+                // Scopes nest, so the last containing scope wins: the
+                // walk pushes an enclosing scope before the scopes
+                // nested in it, and a call inside a nested scope reads
+                // the inner names that shadow the outer ones.
+                let scope = arg_scopes
+                    .iter()
+                    .rfind(|(start, end, _)| site.byte_start >= *start && site.byte_start < *end)
+                    .map(|(_, _, declared)| declared);
+                let declared_type = |name: &str| -> Option<String> {
+                    match scope.and_then(|declared| declared.get(name)) {
+                        Some(Some(type_name)) => Some(type_name.clone()),
+                        _ => None,
+                    }
+                };
+                site.arg_types = Self::call_argument_types(texts, &declared_type);
+            }
             // A table that named itself already has its container: asking
             // the declaration what `kvm_vmx_exit_handlers` is answers `int`,
             // which would replace the answer with a wrong one. A table held
@@ -3648,9 +3800,26 @@ impl TreeSitterAnalyzer {
                     _ => None,
                 }
             };
+            // The form comes from the same declaration the type does: the
+            // scope the type lookup reads decides the form too, so the two
+            // never disagree about which declaration the site reads.
+            let form_scope = form_scopes
+                .iter()
+                .find(|(start, end, _)| site.byte_start >= *start && site.byte_start < *end)
+                .map(|(_, _, declared)| declared);
+            let declared_form = |name: &str| -> Option<ReceiverForm> {
+                match form_scope
+                    .and_then(|declared| declared.get(name))
+                    .or_else(|| file_forms.get(name))
+                {
+                    Some(Some(form)) => Some(*form),
+                    _ => None,
+                }
+            };
 
             if is_plain_name(receiver) {
                 site.receiver_type = declared_type(receiver);
+                site.receiver_form = declared_form(receiver);
                 continue;
             }
 
@@ -3938,6 +4107,224 @@ impl TreeSitterAnalyzer {
         preorder_prune(node, &mut visit);
 
         declared
+    }
+
+    /// How each name in this subtree holds its value: by value or through
+    /// a pointer or a reference. The walk visits the same declarations the
+    /// type walk above reads, so a form and a type always come from the
+    /// same declaration. A name declared twice with different shapes maps
+    /// to `None`: the scope does not say which one a use refers to.
+    ///
+    /// `outer_only` keeps the walk out of functions entirely, which is how
+    /// file scope is collected without picking up another function's
+    /// parameters and locals.
+    fn declared_forms_in(
+        node: tree_sitter::Node,
+        source: &str,
+        outer_only: bool,
+    ) -> HashMap<String, Option<ReceiverForm>> {
+        let mut declared: HashMap<String, Option<ReceiverForm>> = HashMap::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            // File scope is what a function did not declare: parameters and
+            // locals belong to one function, and reading them as file scope
+            // types a receiver in a function that never declared it.
+            if outer_only && node.kind() == "function_definition" {
+                return false;
+            }
+
+            if !matches!(node.kind(), "declaration" | "parameter_declaration") {
+                return true;
+            }
+
+            let mut cursor = node.walk();
+            for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                let declarator = if declarator.kind() == "init_declarator" {
+                    match declarator.child_by_field_name("declarator") {
+                        Some(inner) => inner,
+                        None => continue,
+                    }
+                } else {
+                    declarator
+                };
+
+                // Only a bare identifier holds the value itself; a pointer
+                // or a reference holds it indirectly. Anything else wrapped
+                // (an array, a function) proves nothing about the form, so
+                // the name records null rather than a guess.
+                let form = match declarator.kind() {
+                    "identifier" => Some(ReceiverForm::Object),
+                    "pointer_declarator" | "reference_declarator" => Some(ReceiverForm::Indirect),
+                    _ => None,
+                };
+
+                let Some(name) = Self::innermost_declarator_name(declarator) else {
+                    continue;
+                };
+                let name = source[name.byte_range()].to_string();
+                if name.is_empty() {
+                    continue;
+                }
+
+                declared
+                    .entry(name)
+                    .and_modify(|known| {
+                        if *known != form {
+                            *known = None;
+                        }
+                    })
+                    .or_insert_with(|| form);
+            }
+            true
+        };
+        preorder_prune(node, &mut visit);
+
+        declared
+    }
+
+    /// Names this function declares as an argument type reads them: a bare
+    /// identifier only. A pointer, reference, array or function declarator
+    /// proves nothing, so `Num *np` and `Num arr[2]` map to `None` where
+    /// the receiver lookup maps them to `Num`. Primitive types resolve
+    /// here (`int n` reads `int`); the receiver lookup leaves them
+    /// untyped.
+    ///
+    /// Only the function's own parameters and block locals feed it: a
+    /// name the function never declares proves nothing, even when a
+    /// prototype elsewhere spells it. A parameter list nested in the
+    /// body declares names for its own scope, so the walk stops at
+    /// nested parameter lists, lambdas, local classes, and nested
+    /// definitions instead of reading them. A lambda carries its own
+    /// parameters on an abstract declarator the lookup above does not
+    /// follow, so its own scope proves none of them: a call that
+    /// passes a lambda parameter keeps the count answer.
+    fn declared_arg_types_in(
+        node: tree_sitter::Node,
+        source: &str,
+    ) -> HashMap<String, Option<String>> {
+        let mut declared: HashMap<String, Option<String>> = HashMap::new();
+        // The function's own parameter list hangs off its declarator,
+        // where the pruned walk below never looks: record it first.
+        let mut declarator = node.child_by_field_name("declarator");
+        while let Some(current) = declarator {
+            if current.kind() == "function_declarator" {
+                if let Some(parameters) = current.child_by_field_name("parameters") {
+                    let mut cursor = parameters.walk();
+                    for child in parameters.named_children(&mut cursor) {
+                        if child.kind() == "parameter_declaration" {
+                            Self::record_arg_declaration(child, source, &mut declared);
+                        }
+                    }
+                }
+                break;
+            }
+            declarator = current.child_by_field_name("declarator");
+        }
+        let root = node.id();
+        let mut visit = |child: tree_sitter::Node| -> bool {
+            // Nested scopes declare names the enclosing function's
+            // callers never see: a lambda parameter, a block-scope
+            // prototype's parameters, and a local class member's
+            // parameters must not type the enclosing call, and a call
+            // inside a lambda keeps the count answer its own
+            // parameters cannot prove.
+            if child.id() != root
+                && matches!(
+                    child.kind(),
+                    "parameter_list"
+                        | "lambda_expression"
+                        | "field_declaration_list"
+                        | "function_definition"
+                )
+            {
+                return false;
+            }
+            if !matches!(child.kind(), "declaration" | "parameter_declaration") {
+                return true;
+            }
+            Self::record_arg_declaration(child, source, &mut declared);
+            true
+        };
+        preorder_prune(node, &mut visit);
+
+        declared
+    }
+
+    /// File one `declaration` or `parameter_declaration` under the names
+    /// it declares: a bare identifier reads as its declared type, while
+    /// a pointer, reference, array, or function declarator proves
+    /// nothing, so the name records null rather than the pointee or
+    /// element type. A name spelled twice with different types maps to
+    /// null the same way: the scope does not say which one a use
+    /// refers to.
+    fn record_arg_declaration(
+        node: tree_sitter::Node,
+        source: &str,
+        declared: &mut HashMap<String, Option<String>>,
+    ) {
+        let type_name = node
+            .child_by_field_name("type")
+            .and_then(|type_node| Self::arg_declared_type_name(type_node, source));
+
+        let mut cursor = node.walk();
+        for declarator in node.children_by_field_name("declarator", &mut cursor) {
+            let declarator = if declarator.kind() == "init_declarator" {
+                match declarator.child_by_field_name("declarator") {
+                    Some(inner) => inner,
+                    None => continue,
+                }
+            } else {
+                declarator
+            };
+
+            // Only a bare identifier carries its declared type into a
+            // call: anything wrapped proves nothing, so record null
+            // rather than the pointee or element type.
+            if declarator.kind() != "identifier" {
+                if let Some(name) = Self::innermost_declarator_name(declarator) {
+                    let name = source[name.byte_range()].to_string();
+                    if !name.is_empty() {
+                        declared
+                            .entry(name)
+                            .and_modify(|known| *known = None)
+                            .or_insert(None);
+                    }
+                }
+                continue;
+            }
+
+            let name = source[declarator.byte_range()].to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            declared
+                .entry(name)
+                .and_modify(|known| {
+                    if *known != type_name {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| type_name.clone());
+        }
+    }
+
+    /// The type an argument declaration spells, where an argument reads
+    /// one. Aggregate names read as they do for receivers; a primitive
+    /// type reads as written (`int`, `double`). A qualifier wrapper
+    /// reads through to the type it wraps.
+    fn arg_declared_type_name(type_node: tree_sitter::Node, source: &str) -> Option<String> {
+        if let Some(aggregate) = Self::aggregate_type_name(type_node, source) {
+            return Some(aggregate);
+        }
+        if type_node.kind() == "primitive_type" {
+            return Some(source[type_node.byte_range()].to_string());
+        }
+        if type_node.kind() == "type_descriptor" {
+            return type_node
+                .child_by_field_name("type")
+                .and_then(|inner| Self::arg_declared_type_name(inner, source));
+        }
+        None
     }
 
     /// A struct has no member named `long`, because C will not allow one.
@@ -4240,6 +4627,9 @@ impl TreeSitterAnalyzer {
                     receiver_field: None,
                     receiver_bound: None,
                     arity: None,
+                    arg_texts: None,
+                    arg_types: None,
+                    receiver_form: None,
                     kind: if var.is_parameter {
                         DispatchKind::PointerParam
                     } else {
@@ -6062,6 +6452,9 @@ impl TreeSitterAnalyzer {
                 receiver_field: None,
                 receiver_bound: None,
                 arity: None,
+                arg_texts: None,
+                arg_types: None,
+                receiver_form: None,
                 kind: DispatchKind::MacroDeclared,
                 byte_start: candidate.start_byte(),
                 line: candidate.start_position().row as u32 + 1,
@@ -6070,6 +6463,31 @@ impl TreeSitterAnalyzer {
         }
 
         sites
+    }
+
+    /// Return true if a call or member node carries an explicit-operator
+    /// spelling: the grammar files the `operator` token under an ERROR
+    /// sibling instead of a callee node. `wanted` names the recovery
+    /// shape to look for (`operator_name` under a plain call, the
+    /// `operator` token under a member call); any other ERROR keeps
+    /// its rows.
+    fn has_operator_error(node: tree_sitter::Node, wanted: &str) -> bool {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).any(|child| {
+            if child.kind() != "ERROR" {
+                return false;
+            }
+            let mut stack = vec![child];
+            while let Some(next) = stack.pop() {
+                if next.kind() == wanted {
+                    return true;
+                }
+                let mut inner = next.walk();
+                stack.extend(next.children(&mut inner));
+            }
+            false
+        });
+        found
     }
 
     /// `a->m()` and `a.m()` differ only in the operator between receiver and
@@ -6085,11 +6503,11 @@ impl TreeSitterAnalyzer {
         }
     }
 
-    /// How many arguments the call around a member name passes: the count
-    /// the overload join prefers. `None` where no enclosing call spells
-    /// its arguments out, so those sites fall back to the first definition
-    /// in the tree.
-    fn call_site_arity(member: tree_sitter::Node) -> Option<u32> {
+    /// The argument texts of the call around a member name, in order.
+    /// `None` where no enclosing call spells its arguments out, so those
+    /// sites carry no count and no types, and fall back to the first
+    /// definition in the tree.
+    fn call_site_arg_texts(member: tree_sitter::Node, source: &str) -> Option<Vec<String>> {
         let mut node = member.parent()?;
         while matches!(node.kind(), "field_expression" | "attribute") {
             node = node.parent()?;
@@ -6107,7 +6525,129 @@ impl TreeSitterAnalyzer {
                 found?
             }
         };
-        u32::try_from(crate::call_actuals(arguments).len()).ok()
+        Some(
+            crate::call_actuals(arguments)
+                .iter()
+                .map(|actual| source[actual.byte_range()].to_string())
+                .collect(),
+        )
+    }
+
+    /// The type one call argument proves, where its function proves one. A
+    /// literal reads as the type it spells (`1` reads `int`, `1.5f` reads
+    /// `float`, `'c'` reads `char`, `"s"` reads `const char *`), and a
+    /// bare identifier reads as its declared type through `lookup`.
+    /// Anything else — a call result, arithmetic, an undeclared name,
+    /// or a name a pointer or array declarator declares — proves nothing.
+    fn call_argument_type(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let text = text.trim();
+        if matches!(text, "true" | "false") {
+            return Some("bool".to_string());
+        }
+        let mut chars = text.chars();
+        let first = chars.next()?;
+        if first == '\'' {
+            return Some("char".to_string());
+        }
+        if first == '"' || text.starts_with("R\"") {
+            return Some("const char *".to_string());
+        }
+        if first.is_ascii_digit()
+            || (first == '.' && chars.next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            return Self::cpp_number_type(text);
+        }
+        if is_plain_name(text) {
+            return lookup(text);
+        }
+        None
+    }
+
+    /// The types of a call's arguments, in order. `None` where any
+    /// argument proves nothing: a half-typed list would narrow the join
+    /// on a guess, so the site keeps the count-only answer instead.
+    fn call_argument_types(
+        texts: &[String],
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Vec<String>> {
+        texts
+            .iter()
+            .map(|text| Self::call_argument_type(text, lookup))
+            .collect()
+    }
+
+    /// The type a C++ number literal spells. Integers take their suffix
+    /// (`1u` reads `unsigned int`, `1ll` reads `long long`); without one
+    /// the literal reads `int` only where its value fits, and a larger
+    /// value proves nothing rather than a narrowed type. Floating-point
+    /// takes its suffix the same way (`1.5f` reads `float`); without one
+    /// it reads `double`. Anything else — a user-defined suffix, a hex
+    /// float, a shape this list does not cover — proves nothing.
+    fn cpp_number_type(text: &str) -> Option<String> {
+        // Digit separators ride in the literal text; they are not type.
+        let digits: String = text.chars().filter(|&c| c != '\'').collect();
+        let text = digits.as_str();
+        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            let split = rest
+                .find(|c: char| !"0123456789abcdefABCDEF".contains(c))
+                .unwrap_or(rest.len());
+            let (digits, suffix) = rest.split_at(split);
+            if digits.is_empty() {
+                return None;
+            }
+            if suffix.is_empty() {
+                let value = u128::from_str_radix(digits, 16).ok()?;
+                return (value <= i32::MAX as u128).then(|| "int".to_string());
+            }
+            return Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string());
+        }
+        if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            let split = rest
+                .find(|c: char| c != '0' && c != '1')
+                .unwrap_or(rest.len());
+            let (digits, suffix) = rest.split_at(split);
+            if digits.is_empty() {
+                return None;
+            }
+            if suffix.is_empty() {
+                let value = u128::from_str_radix(digits, 2).ok()?;
+                return (value <= i32::MAX as u128).then(|| "int".to_string());
+            }
+            return Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string());
+        }
+        let split = text
+            .find(|c: char| !"0123456789.+-eE".contains(c))
+            .unwrap_or(text.len());
+        let (number, suffix) = text.split_at(split);
+        if !number.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if number.contains('.') || number.contains('e') || number.contains('E') {
+            return match suffix.to_ascii_lowercase().as_str() {
+                "" => Some("double".to_string()),
+                "f" => Some("float".to_string()),
+                "l" => Some("long double".to_string()),
+                _ => None,
+            };
+        }
+        if suffix.is_empty() {
+            let value = number.parse::<u128>().ok()?;
+            return (value <= i32::MAX as u128).then(|| "int".to_string());
+        }
+        Self::cpp_integer_suffix(&suffix.to_ascii_lowercase()).map(|s| s.to_string())
+    }
+
+    /// The type an integer suffix spells. The caller lowercases first,
+    /// so `1U` and `1u` read the same.
+    fn cpp_integer_suffix(suffix: &str) -> Option<&'static str> {
+        match suffix {
+            "u" => Some("unsigned int"),
+            "l" => Some("long"),
+            "ll" => Some("long long"),
+            "ul" | "lu" => Some("unsigned long"),
+            "ull" | "llu" => Some("unsigned long long"),
+            _ => None,
+        }
     }
 
     /// Turn one `function_name` capture into a call site: the called name and
@@ -6398,6 +6938,18 @@ impl TreeSitterAnalyzer {
                 }),
                 _ => false,
             };
+            // Virtual-ness comes only from the declaration's own spelling:
+            // a declaration in another file that this definition answers
+            // carries the bit on its own row, and the join reads both.
+            let is_virtual = matches!(ctx.language, Language::Cpp)
+                && defined_at.is_some_and(Self::cpp_declares_virtual);
+            // The trailing qualifiers come from the same spelling: the
+            // declaration row and the definition row each carry their own.
+            let method_qualifiers = if matches!(ctx.language, Language::Cpp) {
+                defined_at.and_then(|node| Self::cpp_method_qualifiers(node, ctx.source))
+            } else {
+                None
+            };
             let func = FunctionInfo {
                 name: name.clone(),
                 file_path: relative_path.clone(),
@@ -6426,6 +6978,8 @@ impl TreeSitterAnalyzer {
                 }),
                 qualifier,
                 is_static,
+                is_virtual,
+                method_qualifiers,
             };
 
             if name == "btrfs_lookup_inode" {
@@ -6553,6 +7107,8 @@ impl TreeSitterAnalyzer {
                     // A macro-opened C function has no owner to record.
                     qualifier: None,
                     is_static: false,
+                    is_virtual: false,
+                    method_qualifiers: None,
                 });
             }
         }
@@ -6621,6 +7177,69 @@ impl TreeSitterAnalyzer {
         }
 
         LeadingComments::new(ctx.source, comments)
+    }
+
+    /// Every direct base each C++ class names, as written: `class Mid :
+    /// public Base` records (`Mid`, `Base`). Only direct bases: the
+    /// transitive closure is walked at query time, so re-reading one file
+    /// never leaves another file's closure behind. Only C++ spells bases;
+    /// every other language records nothing.
+    fn extract_base_classes(
+        &self,
+        tree: &Tree,
+        source: &str,
+        file_path: &Path,
+        git_hash: &str,
+        source_root: Option<&Path>,
+        language: Language,
+    ) -> Vec<BaseClass> {
+        if language != Language::Cpp {
+            return Vec::new();
+        }
+        let relative_path = self.make_relative_path(file_path, source_root);
+        let mut rows = Vec::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if !matches!(node.kind(), "class_specifier" | "struct_specifier") {
+                return true;
+            }
+            let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+            else {
+                return true;
+            };
+            let qualifier = Self::owner_qualifier(language, Some(node), source, &relative_path);
+            let child = crate::types::qualified_name(name, qualifier.as_deref());
+            let mut cursor = node.walk();
+            for child_node in node.children(&mut cursor) {
+                if child_node.kind() != "base_class_clause" {
+                    continue;
+                }
+                let mut clause = child_node.walk();
+                for base in child_node.children(&mut clause) {
+                    if !matches!(
+                        base.kind(),
+                        "type_identifier" | "qualified_identifier" | "template_type"
+                    ) {
+                        continue;
+                    }
+                    let spelling =
+                        Self::one_line_type(base.utf8_text(source.as_bytes()).unwrap_or_default());
+                    if spelling.is_empty() {
+                        continue;
+                    }
+                    rows.push(BaseClass {
+                        child: child.clone(),
+                        base: spelling,
+                        file_path: relative_path.clone(),
+                        git_file_hash: git_hash.to_string(),
+                    });
+                }
+            }
+            true
+        };
+        preorder_prune(tree.root_node(), &mut visit);
+        rows
     }
 
     fn extract_types(
@@ -8199,6 +8818,104 @@ impl TreeSitterAnalyzer {
         }
     }
 
+    /// True where a C++ declaration spells the method virtual: a `virtual`
+    /// keyword on the declaration, or an `override` or `final` specifier
+    /// on its declarator. Only the declaration's own spelling counts:
+    /// virtual-ness inherited from a base method is derived at query time,
+    /// since extraction reads one file at a time and a stored inherited
+    /// bit would go stale when only the base's file is re-read.
+    fn cpp_declares_virtual(defined_at: tree_sitter::Node) -> bool {
+        let mut stack = vec![defined_at];
+        while let Some(node) = stack.pop() {
+            // A body cannot spell virtual-ness; only the head decides.
+            if node.kind() == "compound_statement" || node.kind() == "try_statement" {
+                continue;
+            }
+            if node.kind() == "virtual" || node.kind() == "virtual_specifier" {
+                return true;
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        false
+    }
+
+    /// The method's trailing qualifiers as written: the cv-qualifiers
+    /// (`const`, `volatile`) and the ref-qualifier (`&`, `&&`) hanging
+    /// off the declarator, canonicalised to cv-then-ref order
+    /// (`"const volatile &&"`). `Some("")` where the method spells none.
+    /// `None` where no function declarator is found; the join treats a
+    /// null qualifier as matching nothing, so such a row never expands.
+    ///
+    /// Only the declarator's own children count: parameter qualifiers
+    /// live under the parameter list, and `virtual`/`override`/`final`
+    /// spell virtual-ness, not identity.
+    fn cpp_method_qualifiers(defined_at: tree_sitter::Node, source: &str) -> Option<String> {
+        // A declarator returning a pointer or a reference wraps the
+        // function one, the same walk the scope split reads through.
+        let mut declarator = defined_at.child_by_field_name("declarator")?;
+        loop {
+            match declarator.kind() {
+                "function_declarator" => break,
+                "pointer_declarator"
+                | "reference_declarator"
+                | "parenthesized_declarator"
+                | "attributed_declarator" => {
+                    declarator = declarator
+                        .child_by_field_name("declarator")
+                        .or_else(|| declarator.named_child(0))?;
+                }
+                _ => return None,
+            }
+        }
+        let mut has_const = false;
+        let mut has_volatile = false;
+        let mut ref_qualifier = String::new();
+        let mut cursor = declarator.walk();
+        for child in declarator.named_children(&mut cursor) {
+            match child.kind() {
+                "type_qualifier" => {
+                    for token in child
+                        .utf8_text(source.as_bytes())
+                        .unwrap_or_default()
+                        .split_whitespace()
+                    {
+                        match token {
+                            "const" => has_const = true,
+                            "volatile" => has_volatile = true,
+                            _ => {}
+                        }
+                    }
+                }
+                "ref_qualifier" => {
+                    ref_qualifier = child
+                        .utf8_text(source.as_bytes())
+                        .ok()
+                        .map(Self::one_line_type)
+                        .unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
+        let mut spelled = String::new();
+        if has_const {
+            spelled.push_str("const");
+        }
+        if has_volatile {
+            if !spelled.is_empty() {
+                spelled.push(' ');
+            }
+            spelled.push_str("volatile");
+        }
+        if !ref_qualifier.is_empty() {
+            if !spelled.is_empty() {
+                spelled.push(' ');
+            }
+            spelled.push_str(&ref_qualifier);
+        }
+        Some(spelled)
+    }
+
     /// The namespaces and classes enclosing a C++ definition, outermost
     /// first, as written. Template declarations are transparent: the class
     /// name carries its own arguments, or none for a primary template.
@@ -9572,74 +10289,45 @@ impl TreeSitterAnalyzer {
     /// the parameters (`baz()` beside `baz(void)`, `int a[]` beside
     /// `int *a`).
     ///
-    /// The match compares parameter types only, not the trailing const
-    /// qualifier: a declaration folds whatever const each side carries.
-    /// Definitions at different lines still survive beside each other, so
-    /// the const and plain bodies of one name coexist as two rows.
-    fn declaration_matches_any_definition(
+    /// The match compares parameter types and trailing qualifiers: a
+    /// `const` declaration folds into the `const` body, never the plain
+    /// one beside it, carrying the bit with it. A plain declaration is a
+    /// separate overload, not a prototype of the `const` body, so it
+    /// keeps its own row. Definitions at different lines still survive
+    /// beside each other, so the const and plain bodies of one name
+    /// coexist as two rows.
+    ///
+    /// A folding declaration carries its virtual-ness onto the definition
+    /// it announces: the declaration is the row that spells it, and
+    /// dropping the bit with the row would lose what the file proves.
+    /// Only the declaration's own spelling travels, onto the definition
+    /// spelling the same trailing qualifiers; nothing here inherits
+    /// from another class.
+    fn fold_declaration_into_definition(
         declaration: &FunctionInfo,
-        definitions: &[FunctionInfo],
+        definitions: &mut [FunctionInfo],
         match_parameters: bool,
     ) -> bool {
         if !match_parameters {
-            return !definitions.is_empty();
-        }
-        definitions.iter().any(|definition| {
-            Self::normalised_param_types(&declaration.parameters)
-                == Self::normalised_param_types(&definition.parameters)
-        })
-    }
-
-    /// One spelling for one type: `*`, `&` and `&&` bind with a space on
-    /// each side whatever the source wrote, so `const Box& o` meets
-    /// `const Box &o` and `void (**)(int)` meets itself. Whitespace
-    /// collapses with it, so this is the only normaliser the fold needs.
-    ///
-    /// A by-value parameter carries no top-level const or volatile in its
-    /// signature, so `int` meets `const int`. The strip applies only when
-    /// no pointer, reference, array or function shape is present: in
-    /// `const Box &` the const qualifies the pointee, not the parameter.
-    /// A trailing qualifier after the last `*` or `&` is top-level too,
-    /// so `char * const` meets `char *`.
-    fn canonical_param_type(raw: &str) -> String {
-        // `&&` first: spacing `&` apart would split the token in two.
-        const RREF: &str = "\u{1f}";
-        let squished = raw.replace("&&", RREF);
-        let spaced = squished.replace('*', " * ").replace('&', " & ");
-        let restored = spaced.replace(RREF, " && ");
-        let joined = restored.split_whitespace().collect::<Vec<_>>().join(" ");
-        if joined.contains(['*', '&', '[', '(']) {
-            let mut tokens: Vec<&str> = joined.split_whitespace().collect();
-            while tokens.len() > 1 {
-                let last = tokens[tokens.len() - 1];
-                if last != "const" && last != "volatile" {
-                    break;
+            let folded = !definitions.is_empty();
+            if folded {
+                for definition in definitions.iter_mut() {
+                    definition.is_virtual |= declaration.is_virtual;
                 }
-                if !tokens[..tokens.len() - 1]
-                    .iter()
-                    .any(|token| *token == "*" || *token == "&" || *token == "&&")
-                {
-                    break;
-                }
-                tokens.pop();
             }
-            return tokens.join(" ");
+            return folded;
         }
-        joined
-            .split_whitespace()
-            .filter(|token| *token != "const" && *token != "volatile")
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    /// Canonicalised parameter types, so `const Box& o` and
-    /// `const Box &o` compare equal while `int` and `const Box &` stay
-    /// apart.
-    fn normalised_param_types(parameters: &[crate::types::ParameterInfo]) -> Vec<String> {
-        parameters
-            .iter()
-            .map(|param| Self::canonical_param_type(&param.type_name))
-            .collect()
+        let mut folded = false;
+        for definition in definitions.iter_mut() {
+            if crate::types::normalised_param_types(&declaration.parameters)
+                == crate::types::normalised_param_types(&definition.parameters)
+                && declaration.method_qualifiers == definition.method_qualifiers
+            {
+                definition.is_virtual |= declaration.is_virtual;
+                folded = true;
+            }
+        }
+        folded
     }
 
     /// Extract the path from an `#include` argument, stopping at the closing `"` or `>`
@@ -9842,7 +10530,7 @@ impl TreeSitterAnalyzer {
                         is_static: func.is_static,
                         guard: func.guard.clone(),
                         param_types: match_parameters
-                            .then(|| Self::normalised_param_types(&func.parameters)),
+                            .then(|| crate::types::normalised_param_types(&func.parameters)),
                     });
             }
         }
@@ -9906,9 +10594,10 @@ impl TreeSitterAnalyzer {
             // Every definition survives. Same-line rows are the same
             // definition read twice, which the merge below would refuse, so
             // they collapse here by the old preference. A declaration folds
-            // only into the definition whose parameter types it announces;
-            // any declaration matching no definition is an overload with no
-            // body in this file and survives beside the definitions.
+            // only into the definition whose parameter types and trailing
+            // qualifiers it announces; any declaration matching no
+            // definition is an overload with no body in this file and
+            // survives beside the definitions.
             let mut by_line: HashMap<u32, Vec<FunctionInfo>> = HashMap::new();
             for definition in definitions {
                 by_line
@@ -9927,10 +10616,12 @@ impl TreeSitterAnalyzer {
                     if any_static_decl {
                         winner.is_static = true;
                     } else if match_parameters {
-                        let winner_params = Self::normalised_param_types(&winner.parameters);
+                        let winner_params =
+                            crate::types::normalised_param_types(&winner.parameters);
                         if declarations.iter().any(|d| {
                             d.is_static
-                                && Self::normalised_param_types(&d.parameters) == winner_params
+                                && crate::types::normalised_param_types(&d.parameters)
+                                    == winner_params
                         }) {
                             winner.is_static = true;
                         }
@@ -9942,7 +10633,7 @@ impl TreeSitterAnalyzer {
                             all_decls_by_sym.get(&(winner.name.clone(), winner.qualifier.clone()))
                         {
                             let winner_params = match_parameters
-                                .then(|| Self::normalised_param_types(&winner.parameters));
+                                .then(|| crate::types::normalised_param_types(&winner.parameters));
                             let matching_prior: Vec<&DeclLinkage> = decls
                                 .iter()
                                 .filter(|d| {
@@ -9964,9 +10655,9 @@ impl TreeSitterAnalyzer {
                 }
             }
             for declaration in declarations {
-                if !Self::declaration_matches_any_definition(
+                if !Self::fold_declaration_into_definition(
                     &declaration,
-                    &surviving_definitions,
+                    &mut surviving_definitions,
                     match_parameters,
                 ) {
                     surviving_definitions.push(declaration);
@@ -10558,6 +11249,236 @@ mod tests {
             .analyze_source_with_metadata(source, Path::new(path), "testhash", None)
             .unwrap();
         (analysis.functions, analysis.dispatch_sites)
+    }
+
+    fn analyze_cpp(source: &str) -> FileAnalysis {
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        analyzer
+            .analyze_source_with_metadata(source, Path::new("test.cpp"), "testhash", None)
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_virtual_spelling_marks_the_method() {
+        // `virtual`, `override` and `final` each spell it; a plain
+        // declaration never does, however virtual its base is. The Mid
+        // bit below comes from its own `override`, never from Base.
+        let analysis = analyze_cpp(
+            "struct Base { virtual void v(); void w(); virtual ~Base(); };\n\
+             struct Mid : public Base { void v() override; void u() override final; void w(); };\n",
+        );
+        let bit = |owner: &str, name: &str| {
+            analysis
+                .functions
+                .iter()
+                .find(|f| f.qualifier.as_deref() == Some(owner) && f.name == name)
+                .unwrap_or_else(|| panic!("no {owner}::{name}"))
+                .is_virtual
+        };
+        assert!(bit("Base", "v"), "virtual keyword");
+        assert!(!bit("Base", "w"), "plain declaration");
+        assert!(bit("Base", "~Base"), "virtual destructor");
+        assert!(bit("Mid", "v"), "override");
+        assert!(bit("Mid", "u"), "override final");
+        assert!(!bit("Mid", "w"), "plain override-free declaration");
+    }
+
+    #[test]
+    fn a_folding_declaration_carries_virtual_onto_its_definition() {
+        // The declaration is the row that spells it; dropping the bit with
+        // the folded row would lose what the file proves.
+        let analysis = analyze_cpp("struct Base { virtual void v(); };\nvoid Base::v() {}\n");
+        let rows: Vec<_> = analysis
+            .functions
+            .iter()
+            .filter(|f| f.qualifier.as_deref() == Some("Base") && f.name == "v")
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].is_virtual, "{rows:?}");
+    }
+
+    #[test]
+    fn an_out_of_line_definition_alone_is_not_virtual() {
+        // No declaration in this file spells it, so the row carries no
+        // bit: the declaration row in another file carries its own.
+        let analysis = analyze_cpp("struct Base {};\nvoid Base::v() {}\n");
+        let row = analysis
+            .functions
+            .iter()
+            .find(|f| f.qualifier.as_deref() == Some("Base") && f.name == "v")
+            .expect("no Base::v");
+        assert!(!row.is_virtual);
+    }
+
+    #[test]
+    fn trailing_cv_and_ref_qualifiers_are_recorded() {
+        // The join tells an override from a hiding overload by these: a
+        // plain method hides its `const` base namesake, while a top-level
+        // parameter `const` still overrides.
+        let analysis = analyze_cpp(
+            "struct Base { virtual void c() const; virtual void r(int); };\n\
+             struct Leaf : public Base { void c(); void r(const int); };\n\
+             void Base::c() const {}\n\
+             void Base::r(int) {}\n\
+             void Leaf::c() {}\n\
+             void Leaf::r(const int) {}\n",
+        );
+        let qualifiers = |owner: &str, name: &str| {
+            analysis
+                .functions
+                .iter()
+                .filter(|f| f.qualifier.as_deref() == Some(owner) && f.name == name)
+                .map(|f| f.method_qualifiers.clone())
+                .collect::<Vec<_>>()
+        };
+        // Each row carries its own spelling, declaration or definition.
+        assert_eq!(
+            qualifiers("Base", "c"),
+            vec![Some("const".to_string())],
+            "{:?}",
+            analysis.functions
+        );
+        assert_eq!(qualifiers("Leaf", "c"), vec![Some(String::new())]);
+        assert_eq!(qualifiers("Base", "r"), vec![Some(String::new())]);
+        assert_eq!(qualifiers("Leaf", "r"), vec![Some(String::new())]);
+    }
+
+    #[test]
+    fn volatile_and_ref_qualifiers_canonicalise() {
+        // Whatever order the file spells them, the stored form reads
+        // cv-then-ref: `const volatile &&`, never `volatile const &&`.
+        let analysis = analyze_cpp(
+            "struct V {\n\
+             \tvoid a() volatile;\n\
+             \tvoid b() volatile const;\n\
+             \tvoid c() &;\n\
+             \tvoid d() &&;\n\
+             \tvoid e() const &;\n\
+             \tvoid f();\n\
+             };\n",
+        );
+        let qualifier = |name: &str| {
+            analysis
+                .functions
+                .iter()
+                .find(|f| f.qualifier.as_deref() == Some("V") && f.name == name)
+                .unwrap_or_else(|| panic!("no V::{name}"))
+                .method_qualifiers
+                .clone()
+        };
+        assert_eq!(qualifier("a"), Some("volatile".to_string()));
+        assert_eq!(qualifier("b"), Some("const volatile".to_string()));
+        assert_eq!(qualifier("c"), Some("&".to_string()));
+        assert_eq!(qualifier("d"), Some("&&".to_string()));
+        assert_eq!(qualifier("e"), Some("const &".to_string()));
+        assert_eq!(qualifier("f"), Some(String::new()));
+    }
+
+    #[test]
+    fn non_cpp_functions_carry_no_qualifiers() {
+        // Only C++ methods spell trailing qualifiers. A C++ free function
+        // still reads as spelled-empty, never as unknown, while a C
+        // function carries no qualifier column value at all.
+        let (functions, _) = analyze("void f(void) {}\n", "test.c");
+        assert_eq!(functions.len(), 1);
+        assert_eq!(functions[0].method_qualifiers, None);
+        let analysis = analyze_cpp("void g() {}\n");
+        let row = analysis
+            .functions
+            .iter()
+            .find(|f| f.name == "g")
+            .expect("no g");
+        assert_eq!(row.method_qualifiers, Some(String::new()));
+    }
+
+    #[test]
+    fn receiver_form_follows_the_declarator_shape() {
+        // Pointers and references hold the value indirectly, even where
+        // the call itself spells a dot; values hold it directly. An
+        // undeclared receiver proves nothing either way.
+        let (_functions, sites) = analyze(
+            "struct Base {};\n\
+             void calls(Base *b, Base &r, Base v) { b->v(); r.v(); v.v(); }\n\
+             void objs() { Base o; o.v(); Base *p = nullptr; p->v(); }\n\
+             void u() { q->v(); }\n",
+            "test.cpp",
+        );
+        let mut forms: Vec<(String, Option<ReceiverForm>)> = sites
+            .iter()
+            .map(|s| (s.caller_name.clone(), s.receiver_form))
+            .collect();
+        // Sites attribute per function, so callers may arrive out of
+        // source order; the sort is stable, keeping each function's own
+        // calls in the order it wrote them.
+        forms.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            forms,
+            vec![
+                ("calls".to_string(), Some(ReceiverForm::Indirect)),
+                ("calls".to_string(), Some(ReceiverForm::Indirect)),
+                ("calls".to_string(), Some(ReceiverForm::Object)),
+                ("objs".to_string(), Some(ReceiverForm::Object)),
+                ("objs".to_string(), Some(ReceiverForm::Indirect)),
+                ("u".to_string(), None),
+            ],
+            "{sites:?}"
+        );
+    }
+
+    #[test]
+    fn base_clauses_record_direct_bases_as_written() {
+        let analysis = analyze_cpp(
+            "struct A {};\n\
+             struct B : public A {};\n\
+             struct C : private B, public A {};\n\
+             struct F : virtual public B {};\n\
+             namespace ns { struct D {}; struct E : public D {}; }\n",
+        );
+        let mut edges: Vec<(&str, &str)> = analysis
+            .base_classes
+            .iter()
+            .map(|row| (row.child.as_str(), row.base.as_str()))
+            .collect();
+        edges.sort();
+        assert_eq!(
+            edges,
+            vec![
+                ("B", "A"),
+                ("C", "A"),
+                ("C", "B"),
+                ("F", "B"),
+                ("ns::E", "D"),
+            ]
+        );
+    }
+
+    #[test]
+    fn template_bases_keep_their_arguments() {
+        let analysis = analyze_cpp(
+            "template <typename T> struct TBase {};\nstruct G : public TBase<int> {};\n",
+        );
+        assert_eq!(
+            analysis.base_classes.len(),
+            1,
+            "{:?}",
+            analysis.base_classes
+        );
+        assert_eq!(analysis.base_classes[0].child, "G");
+        assert_eq!(analysis.base_classes[0].base, "TBase<int>");
+    }
+
+    #[test]
+    fn c_files_record_no_bases() {
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(
+                "struct s { int x; };\n",
+                Path::new("test.c"),
+                "testhash",
+                None,
+            )
+            .unwrap();
+        assert!(analysis.base_classes.is_empty());
     }
 
     #[test]
@@ -13863,6 +14784,119 @@ mod rust_receiver_tests {
     }
 
     #[test]
+    fn cpp_number_literal_types_cover_the_closed_list() {
+        // Every shape the extractor claims pins its reading here, and
+        // every shape outside the list proves nothing: a guessed type
+        // would narrow the overload join on a guess.
+        let cases = [
+            ("1", Some("int")),
+            ("1U", Some("unsigned int")),
+            ("1u", Some("unsigned int")),
+            ("1l", Some("long")),
+            ("1L", Some("long")),
+            ("1ll", Some("long long")),
+            ("1ul", Some("unsigned long")),
+            ("1lu", Some("unsigned long")),
+            ("1ull", Some("unsigned long long")),
+            ("1llu", Some("unsigned long long")),
+            ("0x1F", Some("int")),
+            ("0X1f", Some("int")),
+            ("0x1Fu", Some("unsigned int")),
+            ("0b101", Some("int")),
+            ("0B101l", Some("long")),
+            ("0755", Some("int")),
+            ("1'000", Some("int")),
+            ("1.5", Some("double")),
+            ("1.", Some("double")),
+            (".5", Some("double")),
+            ("1e5", Some("double")),
+            ("1E-3", Some("double")),
+            ("1.5f", Some("float")),
+            ("1.5F", Some("float")),
+            ("1e5f", Some("float")),
+            ("1.5l", Some("long double")),
+            ("1.5L", Some("long double")),
+            // A suffix-less value beyond `int` proves nothing: decimal
+            // `3000000000` reads `long`, and hex `0x80000000` reads
+            // `unsigned int`, so claiming `int` would narrow wrong.
+            ("3000000000", None),
+            ("0x80000000", None),
+            ("0xFFFFFFFF", None),
+            // Outside the closed list: user-defined suffixes, hex floats,
+            // and shapes no overload spells.
+            ("12_km", None),
+            ("1.5df", None),
+            ("0x1p3", None),
+            ("1f", None),
+            ("0x", None),
+            ("1__2", None),
+        ];
+        for (text, wanted) in cases {
+            assert_eq!(
+                TreeSitterAnalyzer::cpp_number_type(text).as_deref(),
+                wanted,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpp_call_argument_types_read_literals_and_declared_names() {
+        // Literals classify on their own; bare identifiers read through
+        // the mocked declarations; anything else (a call result,
+        // arithmetic, an unknown name) proves nothing, and one unproven
+        // argument drops the whole list.
+        let declared = |name: &str| match name {
+            "n" => Some("int".to_string()),
+            "d" => Some("double".to_string()),
+            _ => None,
+        };
+        let cases = [
+            ("1", Some("int")),
+            ("1.5", Some("double")),
+            ("1.5f", Some("float")),
+            ("'c'", Some("char")),
+            ("\"s\"", Some("const char *")),
+            ("R\"(s)\"", Some("const char *")),
+            ("true", Some("bool")),
+            ("false", Some("bool")),
+            ("n", Some("int")),
+            ("d", Some("double")),
+            ("unknown", None),
+            ("nullptr", None),
+            ("make()", None),
+            ("n + 1", None),
+            ("&n", None),
+            ("this", None),
+        ];
+        for (text, wanted) in cases {
+            assert_eq!(
+                TreeSitterAnalyzer::call_argument_type(text, &declared).as_deref(),
+                wanted,
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(&["1".to_string(), "n".to_string()], &declared),
+            Some(vec!["int".to_string(), "int".to_string()]),
+            "every argument proven keeps the list"
+        );
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(
+                &["1".to_string(), "unknown".to_string()],
+                &declared
+            ),
+            None,
+            "one unproven argument drops the list"
+        );
+        assert_eq!(
+            TreeSitterAnalyzer::call_argument_types(&[], &declared),
+            Some(vec![]),
+            "no arguments is a proven empty list"
+        );
+    }
+
+    #[test]
     fn cpp_mixed_defaulted_parameters_still_count_every_parameter() {
         // `f(int a, int b = 0)` declares two parameters, not one: the
         // defaulted tail still counts, so the declaration meets the
@@ -15699,37 +16733,34 @@ mod macro_defined_tests {
         // `&&` must survive as one token: spacing `&` apart first would
         // split it in two.
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("const Box&"),
+            crate::types::canonical_param_type("const Box&"),
             "const Box &"
         );
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("const Box &&o"),
+            crate::types::canonical_param_type("const Box &&o"),
             "const Box && o"
         );
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("void (**)(int)"),
+            crate::types::canonical_param_type("void (**)(int)"),
             "void ( * * )(int)"
         );
-        assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("char [16]"),
-            "char [16]"
-        );
+        assert_eq!(crate::types::canonical_param_type("char [16]"), "char [16]");
         // Top-level const on a by-value parameter is not part of the
         // signature: `int get(int x)` and `get(const int x)` declare the
         // same function. The strip stops at any pointer, reference,
         // array or function shape, where the const qualifies what the
         // parameter points at rather than the parameter itself.
-        assert_eq!(TreeSitterAnalyzer::canonical_param_type("const int"), "int");
+        assert_eq!(crate::types::canonical_param_type("const int"), "int");
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("volatile unsigned int"),
+            crate::types::canonical_param_type("volatile unsigned int"),
             "unsigned int"
         );
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("const Box &"),
+            crate::types::canonical_param_type("const Box &"),
             "const Box &"
         );
         assert_eq!(
-            TreeSitterAnalyzer::canonical_param_type("const char *"),
+            crate::types::canonical_param_type("const char *"),
             "const char *"
         );
     }
@@ -16554,6 +17585,8 @@ mod config_variant_tests {
             guard: guard.map(str::to_string),
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 

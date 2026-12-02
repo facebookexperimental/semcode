@@ -574,6 +574,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         };
         let versions = CallEdgeStore::versions_of(&[
             function("b.c", "h1", "x"),

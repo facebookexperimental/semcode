@@ -553,6 +553,8 @@ pub fn scan(source: &str, relative_path: &str, git_hash: &str) -> Vec<FunctionIn
                 guard: None,
                 qualifier: None,
                 is_static: false,
+                is_virtual: false,
+                method_qualifiers: None,
             }
         })
         .collect()

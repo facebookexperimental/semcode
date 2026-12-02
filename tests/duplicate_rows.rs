@@ -77,8 +77,10 @@ async fn a_batch_holding_one_dispatch_site_twice_still_inserts() {
         receiver_field: None,
         receiver_bound: None,
         arity: None,
+        arg_types: None,
         kind: semcode::DispatchKind::MemberArrow,
         target: None,
+        receiver_form: None,
     };
 
     db.insert_dispatch_sites(vec![site.clone()]).await.unwrap();
@@ -106,8 +108,10 @@ async fn a_generic_bound_survives_the_round_trip() {
         receiver_field: None,
         receiver_bound: Some("Display".into()),
         arity: Some(2),
+        arg_types: Some(vec!["int".into(), "double".into()]),
         kind: semcode::DispatchKind::MemberArrow,
         target: None,
+        receiver_form: None,
     };
     db.insert_dispatch_sites(vec![site]).await.unwrap();
 
@@ -120,6 +124,11 @@ async fn a_generic_bound_survives_the_round_trip() {
         "{found:?}"
     );
     assert_eq!(found[0].arity, Some(2), "{found:?}");
+    assert_eq!(
+        found[0].arg_types,
+        Some(vec!["int".to_string(), "double".to_string()]),
+        "{found:?}"
+    );
 }
 
 #[tokio::test]
@@ -143,6 +152,8 @@ async fn two_definitions_at_different_lines_both_insert() {
         guard: None,
         qualifier: Some("ns::Box".into()),
         is_static: false,
+        is_virtual: false,
+        method_qualifiers: None,
     };
     db.insert_functions(vec![
         definition(5, "int get() { return 1; }"),

@@ -731,6 +731,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 
@@ -749,6 +751,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 

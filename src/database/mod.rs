@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pub mod argument_functions;
+pub mod base_classes;
 pub mod branches;
 pub mod call_edges;
 pub mod callee_resolution;
