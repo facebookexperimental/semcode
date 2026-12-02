@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // C++ member-access capture. Each test files its rows through the
-// extractor; Rust, Zig and Python record zero rows. C reference rows:
-// four touches of x and two of y, all typed point.
+// extractor; the Rust fixture files one row beside them, and Zig and
+// Python record zero rows. C reference rows: four touches of x and
+// two of y, all typed point.
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -445,8 +446,8 @@ fn git_run(repo: &Path, args: &[&str]) {
 }
 
 /// The mixed tree: C rows hold four touches of `x` and two of `y`,
-/// all typed `point`; C++ rows land beside them typed `Box`; Rust,
-/// Zig and Python record zero rows.
+/// all typed `point`; C++ rows land beside them typed `Box`; the Rust
+/// fixture files one row typed `S`; Zig and Python record zero rows.
 #[tokio::test]
 async fn mixed_tree_cpp_rows_typed_others_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,8 +554,15 @@ async fn mixed_tree_cpp_rows_typed_others_zero() {
             .all(|a| a.container_type.as_deref() == Some("point")),
         "C y containers: {y:?}"
     );
-    // Rust, Zig and Python record zero rows.
-    assert!(in_file("r.rs").is_empty(), "Rust zero: {all:?}");
+    // The Rust fixture files one row typed `S`; Zig and Python record
+    // zero rows.
+    let rust_rows = in_file("r.rs");
+    assert_eq!(rust_rows.len(), 1, "Rust x row: {all:?}");
+    assert_eq!(
+        rust_rows[0].container_type.as_deref(),
+        Some("S"),
+        "Rust x container: {all:?}"
+    );
     assert!(in_file("z.zig").is_empty(), "Zig zero: {all:?}");
     assert!(in_file("p.py").is_empty(), "Python zero: {all:?}");
 }

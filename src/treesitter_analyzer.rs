@@ -70,7 +70,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 /// so no revision here moves them.
 pub const DATA_ACCESS_REVISION_C: u32 = 0;
 pub const DATA_ACCESS_REVISION_CPP: u32 = 1;
-pub const DATA_ACCESS_REVISION_RUST: u32 = 0;
+pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
 pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
 pub const DATA_ACCESS_REVISION_ZIG: u32 = 0;
 
@@ -2059,16 +2059,17 @@ impl TreeSitterAnalyzer {
 
         // Call relationships are now embedded in function/macro JSON columns
 
-        // Field reads/writes need their own walk (C and C++): the call-query
+        // Field reads/writes need their own walk (C, C++, and Rust): the call-query
         // extraction visits only call contexts, never assignments.
         // Headers read as C++ under `headers_as_cpp` take the C++ path.
-        let data_accesses = if language == Language::C || language == Language::Cpp {
-            let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
-            Self::type_containers(tree.root_node(), source_code, &mut raw, language);
-            self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
-        } else {
-            Vec::new()
-        };
+        let data_accesses =
+            if language == Language::C || language == Language::Cpp || language == Language::Rust {
+                let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
+                Self::type_containers(tree.root_node(), source_code, &mut raw, language);
+                self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
+            } else {
+                Vec::new()
+            };
 
         Ok(FileAnalysis {
             functions,
@@ -3887,6 +3888,13 @@ impl TreeSitterAnalyzer {
     /// keywords, and `this` names no member), the member-name reduction
     /// (see `classify_data_access`), and `this` typing (see
     /// `type_containers`).
+    ///
+    /// Rust walks the same node under different field names: the operand
+    /// is `value`, and only a `field_identifier` member names data (a
+    /// tuple index is a position, not a name). A head position is a
+    /// call, not a data access: it names the method the call runs, and
+    /// the call chain logs it (see `classify_data_access`), and `self`
+    /// types from the enclosing impl (see `type_containers`).
     fn collect_data_accesses(
         root: tree_sitter::Node,
         source: &str,
@@ -3962,12 +3970,35 @@ impl TreeSitterAnalyzer {
                 let name_node = Self::member_name_node(field_node)?;
                 (name_node, source[name_node.byte_range()].to_string())
             }
+            Language::Rust => {
+                // A call head is a call, not a data access: `s.m(2)`
+                // names the method the call runs, and the call chain
+                // logs it. A turbofish head (`s.foo::<u8>()`) is always
+                // a method call — the compiler rejects a turbofish on a
+                // function-pointer field — so it lives in the call chain
+                // only. A parenthesized head (`(s.cb)(1)`) stays a row:
+                // the access names a field the call reads through.
+                if Self::is_rust_method_head(node) {
+                    return None;
+                }
+                // Only a named member names data: a tuple index (`t.0`)
+                // is a position, not a name, so it files nothing.
+                if field_node.kind() != "field_identifier" {
+                    return None;
+                }
+                (field_node, source[field_node.byte_range()].to_string())
+            }
             _ => (field_node, source[field_node.byte_range()].to_string()),
         };
         if name.is_empty() {
             return None;
         }
-        let argument = node.child_by_field_name("argument")?;
+        // Rust names the operand `value`; C and C++ name it `argument`.
+        let operand = match language {
+            Language::Rust => "value",
+            _ => "argument",
+        };
+        let argument = node.child_by_field_name(operand)?;
         let access = Self::classify_data_position(node, source);
         let mut receiver = collapse_whitespace(&source[argument.byte_range()]);
         if receiver.chars().count() > 120 {
@@ -4040,12 +4071,49 @@ impl TreeSitterAnalyzer {
         misparsed_star
     }
 
+    /// A call head is a call, not a data access. `s.m(2)` names the
+    /// method the call runs and the call chain logs it; a turbofish head
+    /// holds the same name one level deeper, as the `function` of a
+    /// `generic_function`. Either wrapping means the name reaches a call,
+    /// so the accesses table files nothing; a name under any other parent
+    /// (including a parenthesized head) still files.
+    fn is_rust_method_head(node: tree_sitter::Node) -> bool {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if parent.kind() == "call_expression" {
+            return parent
+                .child_by_field_name("function")
+                .is_some_and(|head| head == node);
+        }
+        if parent.kind() == "generic_function" {
+            let is_wrapped = parent
+                .child_by_field_name("function")
+                .is_some_and(|head| head == node);
+            if !is_wrapped {
+                return false;
+            }
+            return parent.parent().is_some_and(|grandparent| {
+                grandparent.kind() == "call_expression"
+                    && grandparent
+                        .child_by_field_name("function")
+                        .is_some_and(|head| head == parent)
+            });
+        }
+        false
+    }
+
     /// How one `field_expression` is touched: read, written, or
     /// address-taken, from the exact parent position. `s.f.g = x`
     /// writes only `g` (the outermost node is the assignment-left;
     /// inner `s.f` is a read); `&s->f` is `addr` only at the node
     /// that is the `&` operand (parens transparent).
     /// Read+write at one site (`x.f += 1`, `x.f++`) files as write.
+    ///
+    /// Rust adds two arms with the same rule: `compound_assignment_expr`
+    /// writes its `left` (there is no `update_expression`: `s.x++` does
+    /// not parse), and `reference_expression` address-takes its `value`
+    /// (covering `&` and `&mut`).
     fn classify_data_position(node: tree_sitter::Node, source: &str) -> AccessKind {
         let mut current = node;
         loop {
@@ -4066,6 +4134,18 @@ impl TreeSitterAnalyzer {
                         AccessKind::Read
                     };
                 }
+                // `s.x += 1` writes `x`: the compound form assigns its
+                // left exactly like the plain form does.
+                "compound_assignment_expr" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        AccessKind::Write
+                    } else {
+                        AccessKind::Read
+                    };
+                }
                 "update_expression" => return AccessKind::Write,
                 "pointer_expression" => {
                     let is_addr = parent
@@ -4076,6 +4156,19 @@ impl TreeSitterAnalyzer {
                         && parent
                             .child_by_field_name("argument")
                             .is_some_and(|argument| argument == current)
+                    {
+                        AccessKind::Addr
+                    } else {
+                        AccessKind::Read
+                    };
+                }
+                // `&s.x` address-takes `x`: the reference wraps its
+                // `value` (an optional `mutable_specifier` marks `&mut`).
+                // `*b` (`unary_expression`) dereferences: a read.
+                "reference_expression" => {
+                    return if parent
+                        .child_by_field_name("value")
+                        .is_some_and(|value| value == current)
                     {
                         AccessKind::Addr
                     } else {
@@ -4127,6 +4220,11 @@ impl TreeSitterAnalyzer {
     /// in a namespace the two spellings of one member file under
     /// different keys (`this->m` under `outer::Box`, `p->m` under
     /// `Box`).
+    ///
+    /// Rust instead types `self` from the enclosing impl and opens one
+    /// scope per `function_item` (see `rust_access_scopes`): parameters
+    /// and annotated locals type through `rust_type_name`, so a
+    /// reference peels to the held type exactly as call receivers do.
     fn type_containers(
         root: tree_sitter::Node,
         source: &str,
@@ -4140,32 +4238,48 @@ impl TreeSitterAnalyzer {
         let file_scope = Self::declared_types_in(root, source, true);
 
         let mut scopes: Vec<AccessScope> = Vec::new();
-        let mut visit = |node: tree_sitter::Node| -> bool {
-            if node.kind() != "function_definition" {
-                return true;
-            }
-            let owner = match language {
-                Language::Cpp => Self::owner_qualifier(language, Some(node), source, ""),
-                _ => None,
+        if language == Language::Rust {
+            Self::rust_access_scopes(root, source, &mut scopes);
+        } else {
+            let mut visit = |node: tree_sitter::Node| -> bool {
+                if node.kind() != "function_definition" {
+                    return true;
+                }
+                let owner = match language {
+                    Language::Cpp => Self::owner_qualifier(language, Some(node), source, ""),
+                    _ => None,
+                };
+                scopes.push((
+                    node.start_byte(),
+                    node.end_byte(),
+                    Self::declared_types_in(node, source, false),
+                    owner,
+                ));
+                true
             };
-            scopes.push((
-                node.start_byte(),
-                node.end_byte(),
-                Self::declared_types_in(node, source, false),
-                owner,
-            ));
-            true
-        };
-        preorder_prune(root, &mut visit);
+            preorder_prune(root, &mut visit);
+        }
 
         for site in sites.iter_mut() {
             let Some(receiver) = site.receiver_expr.as_deref() else {
                 continue;
             };
 
-            let scope = scopes
-                .iter()
-                .find(|(start, end, _, _)| site.byte_start >= *start && site.byte_start < *end);
+            // A site belongs to its narrowest enclosing function: Rust
+            // nests functions and impls inside functions. C and C++ keep
+            // the first enclosing scope so their rows stay as they are.
+            let scope = if language == Language::Rust {
+                scopes
+                    .iter()
+                    .filter(|(start, end, _, _)| {
+                        site.byte_start >= *start && site.byte_start < *end
+                    })
+                    .min_by_key(|(start, end, _, _)| end - start)
+            } else {
+                scopes
+                    .iter()
+                    .find(|(start, end, _, _)| site.byte_start >= *start && site.byte_start < *end)
+            };
             let declared = scope.map(|(_, _, declared, _)| declared);
             let owner = scope.and_then(|(_, _, _, owner)| owner.as_deref());
             let declared_type = |name: &str| -> Option<String> {
@@ -4194,6 +4308,43 @@ impl TreeSitterAnalyzer {
                     site.container_field = Some(fields);
                 }
             }
+        }
+    }
+
+    /// One scope per Rust function body: the parameters and annotated
+    /// locals the body declares, with `self` bound to the enclosing
+    /// impl's type. Reads the same declarations call-receiver typing
+    /// reads (see `rust_declared_types_in`), so a receiver types here
+    /// exactly as a dispatch receiver does there.
+    fn rust_access_scopes(root: tree_sitter::Node, source: &str, scopes: &mut Vec<AccessScope>) {
+        let mut cursor = root.walk();
+        let mut stack = vec![(root, None::<String>)];
+        while let Some((node, self_type)) = stack.pop() {
+            // `impl S { ... }` is what `self` means inside.
+            let self_type = if node.kind() == "impl_item" {
+                node.child_by_field_name("type")
+                    .and_then(|ty| Self::rust_type_name(ty, source))
+                    .or(self_type)
+            } else {
+                self_type
+            };
+            cursor.reset(node);
+            for child in node.children(&mut cursor) {
+                stack.push((child, self_type.clone()));
+            }
+            if node.kind() != "function_item" {
+                continue;
+            }
+            let mut typed: HashMap<String, String> = HashMap::new();
+            if let Some(self_type) = &self_type {
+                typed.insert("self".to_string(), self_type.clone());
+            }
+            Self::rust_declared_types_in(node, source, &mut typed);
+            let declared: HashMap<String, Option<String>> = typed
+                .into_iter()
+                .map(|(name, ty)| (name, Some(ty)))
+                .collect();
+            scopes.push((node.start_byte(), node.end_byte(), declared, None));
         }
     }
 
@@ -4607,12 +4758,35 @@ impl TreeSitterAnalyzer {
     }
 
     /// A name no member access can file under, in this language: a keyword
-    /// is a misread, not data.
+    /// is a misread, not data. C++ adds its own keywords on top of the C
+    /// list; Rust filters only its own set, since C keywords like
+    /// `default` are legal Rust field names.
     fn is_member_keyword(language: Language, name: &str) -> bool {
-        if Self::is_c_keyword(name) {
-            return true;
+        match language {
+            Language::Cpp => Self::is_c_keyword(name) || Self::is_cpp_keyword(name),
+            Language::Rust => Self::is_rust_keyword(name),
+            _ => Self::is_c_keyword(name),
         }
-        matches!(language, Language::Cpp) && Self::is_cpp_keyword(name)
+    }
+
+    /// A member name no Rust code can use: the strict and reserved
+    /// keywords from the language reference. Raw identifiers (`r#type`)
+    /// spell the prefix as written, so they never match a keyword here
+    /// and file as written, matching the types-table side. Weak keywords
+    /// (`union`, `raw`, `safe`) and C keywords (`default`) stay out:
+    /// they are legal field names. `self`, `super`, `crate`, and `Self`
+    /// name no member either.
+    fn is_rust_keyword(name: &str) -> bool {
+        const KEYWORDS: [&str; 51] = [
+            "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
+            "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+            "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+            "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become",
+            "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual",
+            "yield", "try",
+        ];
+
+        KEYWORDS.contains(&name)
     }
 
     /// Every `.member = target` in the file whose container type the file
