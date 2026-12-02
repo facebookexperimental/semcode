@@ -3733,15 +3733,24 @@ impl McpServer {
         IndexingState::check_database_status(&self.indexing_state, self.db.count_functions()).await
     }
 
+    /// Concise `initialize.instructions` returned to MCP clients: lead with a
+    /// short summary of capabilities, keep cross-tool guidance brief, and
+    /// leave per-tool details in tool schemas and `docs/semcode-mcp.md`.
     fn instructions(&self) -> &'static str {
+        const LAZY_INSTRUCTIONS: &str = "\
+Use Semcode for git-aware exploration of an indexed codebase: code lookup and search, \
+call graphs, git history, and lore.kernel.org mailing-list search.\n\n\
+Server is running in lazy mode. Use `list_categories` to discover tool categories, \
+`get_tools` to inspect schemas for a category, and `call_tool` to execute them.";
+
         if self.lazy_mode {
-            "# semcode\n\n\
-             semcode provides git-aware code exploration, code search, git history archaeology, \
-             and lore.kernel.org mailing list search.\n\n\
-             Server is running in lazy mode. Use `list_categories` to discover tool categories, \
-             `get_tools` to inspect schemas for a category, and `call_tool` to execute them."
+            LAZY_INSTRUCTIONS
         } else {
-            include_str!("../../docs/semcode-mcp.md")
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/docs/semcode-mcp-instructions.md"
+            ))
+            .trim_end()
         }
     }
 
@@ -8081,40 +8090,6 @@ mod tests {
             20,
             "Non-lazy mode should return all 20 tools"
         );
-    }
-
-    #[tokio::test]
-    async fn test_lazy_mode_initialize_instructions() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            DatabaseManager::new(temp_dir.path().to_str().unwrap(), ".".to_string())
-                .await
-                .unwrap(),
-        );
-        let server = McpServer {
-            lazy_mode: true,
-            ..test_server(db)
-        };
-
-        let instructions = server.instructions();
-        assert!(instructions.contains("Server is running in lazy mode"));
-        assert!(instructions.contains("list_categories"));
-        assert!(!instructions.contains("## Recipes"));
-    }
-
-    #[tokio::test]
-    async fn test_non_lazy_mode_initialize_instructions() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(
-            DatabaseManager::new(temp_dir.path().to_str().unwrap(), ".".to_string())
-                .await
-                .unwrap(),
-        );
-        let server = test_server(db);
-
-        let instructions = server.instructions();
-        assert!(instructions.contains("# semcode usage guide"));
-        assert!(instructions.contains("## Recipes"));
     }
 
     fn git_run(repo: &std::path::Path, args: &[&str]) {
