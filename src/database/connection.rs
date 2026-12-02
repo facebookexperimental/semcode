@@ -4630,10 +4630,13 @@ impl DatabaseManager {
             });
         let git_manifest = self.git_manifest_cached(git_sha).await?;
 
-        if !git_manifest.is_empty() && !function_names.is_empty() {
+        if !git_manifest.is_empty() && !function_targets.is_empty() {
+            // A file can define a name more than once (`#ifdef` arms, impl
+            // methods); query each name once.
+            let callees: Vec<String> = function_targets.iter().cloned().collect();
             let mut batches = self
                 .call_edge_store
-                .query_callees(function_names)
+                .query_callees(&callees)
                 .await?
                 .select(lancedb::query::Select::columns(&[
                     "callee",
