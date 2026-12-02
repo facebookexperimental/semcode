@@ -521,11 +521,15 @@ impl WorkdirIndex {
             .flatten()
         {
             if let Some(calls) = &function.calls {
-                for target in calls
+                // A plain and a tagged edge can share a callee name
+                // (`helper()` beside `self.helper()`); the function still
+                // counts once, as the database side does.
+                let targets: HashSet<&str> = calls
                     .iter()
                     .map(|edge| edge.callee())
                     .filter(|name| function_names.contains(*name))
-                {
+                    .collect();
+                for target in targets {
                     *function_counts.entry(target.to_string()).or_default() += 1;
                 }
             }
@@ -1108,6 +1112,58 @@ int compute(int x) {
         let callers = index.find_callers("add");
         assert!(!callers.is_empty());
         assert!(callers.iter().any(|f| f.name == "compute"));
+    }
+
+    #[test]
+    fn test_distinct_reference_counts_counts_each_caller_once() {
+        let (_tmpdir, repo_path) = create_test_repo();
+
+        fs::write(repo_path.join("lib.rs"), "pub fn target() {}\n").unwrap();
+        git_commit(&repo_path, "add lib.rs");
+
+        // `caller_one` calls `target` both bare and through `self`, which
+        // records a plain and a tagged edge with the same callee name.
+        fs::write(
+            repo_path.join("lib.rs"),
+            r#"
+pub struct Widget;
+
+pub fn target() {}
+
+impl Widget {
+    pub fn target(&self) {}
+
+    pub fn caller_one(&self) {
+        target();
+        self.target();
+    }
+}
+
+pub fn caller_two() {
+    target();
+}
+"#,
+        )
+        .unwrap();
+
+        let index = WorkdirIndex::build(&repo_path).unwrap();
+        let caller_one = index
+            .functions
+            .values()
+            .flatten()
+            .find(|f| f.name == "caller_one")
+            .expect("caller_one indexed");
+        let callees: Vec<&str> = caller_one
+            .calls
+            .iter()
+            .flatten()
+            .map(|edge| edge.callee())
+            .collect();
+        assert_eq!(callees, ["target", "target"], "setup: two edges, one name");
+
+        let targets: HashSet<String> = ["target".to_string()].into_iter().collect();
+        let (function_counts, _) = index.distinct_reference_counts(&targets, &HashSet::new());
+        assert_eq!(function_counts.get("target"), Some(&2));
     }
 
     #[test]
