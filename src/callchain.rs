@@ -1955,9 +1955,13 @@ fn show_indirect_callers(
     // A typed-member row is a direct call to a definition, not a call
     // through a function pointer: it stands under its own header, never
     // under the pointer one.
-    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) = confident
-        .iter()
-        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) =
+        confident.iter().partition(|caller| {
+            matches!(
+                caller.evidence,
+                Evidence::TypedMethod { .. } | Evidence::Override { .. }
+            )
+        });
 
     // The header goes up whenever anything indirect was found, including the
     // case where all of it is member-name evidence: a bare `Note:` hanging
@@ -2047,7 +2051,7 @@ fn show_indirect_callers(
                     confidence.bright_black()
                 )?;
             }
-            Evidence::TypedMethod { .. } => {
+            Evidence::TypedMethod { .. } | Evidence::Override { .. } => {
                 unreachable!("typed row partitioned out of the pointer section");
             }
         }
@@ -2094,6 +2098,28 @@ fn show_indirect_callers(
                     definition_line,
                     definitions.bright_black(),
                     "receiver type matches".bright_black()
+                )?;
+            }
+            Evidence::Override {
+                owner,
+                definition_file,
+                definition_line,
+                definition_count,
+                static_owner,
+            } => {
+                let definitions = match definition_count {
+                    1 => "1 definition".to_string(),
+                    n => format!("{n} definitions"),
+                };
+                writeln!(
+                    writer,
+                    "     defined in {}::{} at {}:{}, {} ({})",
+                    owner.cyan(),
+                    caller.member.cyan(),
+                    definition_file.bright_black(),
+                    definition_line,
+                    definitions.bright_black(),
+                    format!("overrides {static_owner}::{}", caller.member).bright_black()
                 )?;
             }
             Evidence::StatedAtSite | Evidence::Registered { .. } => {
@@ -3052,9 +3078,12 @@ pub async fn write_indirect_reverse_chain(
     // A typed-member row is a direct call to a definition, not a call
     // through a function pointer: each side gets its own section below,
     // mirroring show_indirect_callers.
-    let (typed, via_pointer): (Vec<_>, Vec<_>) = confident
-        .into_iter()
-        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+    let (typed, via_pointer): (Vec<_>, Vec<_>) = confident.into_iter().partition(|caller| {
+        matches!(
+            caller.evidence,
+            Evidence::TypedMethod { .. } | Evidence::Override { .. }
+        )
+    });
     let (order, sites) = group_reverse_chain_sites(&via_pointer);
     let (typed_order, typed_sites) = group_reverse_chain_sites(&typed);
 
@@ -3106,7 +3135,7 @@ pub async fn write_indirect_reverse_chain(
         let group = &typed_sites[key];
         let first = group[0];
         let owner = match &first.evidence {
-            Evidence::TypedMethod { owner, .. } => owner,
+            Evidence::TypedMethod { owner, .. } | Evidence::Override { owner, .. } => owner,
             _ => unreachable!("typed section holds only typed rows"),
         };
         let verb = format!("calls {}::{}", owner.cyan(), first.member.cyan());

@@ -60,10 +60,11 @@ pub use treesitter_analyzer::{
 pub use types::Handover;
 pub use types::{
     path_is_other_program, path_language, qualified_name, row_defines_the_function, under,
-    AccessKind, ArgumentFunction, CallEdge, ChosenDefinition, DataAccess, DefinitionSite,
-    DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FileInclude, FunctionInfo, GitCommitInfo,
-    GitFileEntry, GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo, ParameterInfo,
-    Registration, RegistrationKind, Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
+    AccessKind, ArgumentFunction, BaseClass, CallEdge, ChosenDefinition, DataAccess,
+    DefinitionSite, DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FileInclude, FunctionInfo,
+    GitCommitInfo, GitFileEntry, GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo,
+    ParameterInfo, ReceiverForm, Registration, RegistrationKind, Resolution, Surface, TypeInfo,
+    TypedefInfo, UnresolvedEdge,
 };
 pub use vectorizer::CodeVectorizer;
 pub use workdir::WorkdirIndex;

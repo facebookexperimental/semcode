@@ -454,16 +454,17 @@ async fn a_bare_overload_answer_keeps_the_other_overloads_caller() {
 }
 
 #[tokio::test]
-async fn a_static_receiver_does_not_join_the_derived_method() {
+async fn an_indirect_receiver_joins_the_overriding_method() {
     let (_dir, db, git_sha) = index_fixture().await;
 
-    // The receiver is `Base *b`: joining without the owner check would
-    // hand vuser to Derived::v.
+    // The receiver is `Base *b` and `v` is virtual, so the call may
+    // dispatch to `Derived::v`: the override set answers it. An object
+    // receiver would keep the static answer instead.
     let callers = db
         .find_indirect_callers("Derived::v", &git_sha)
         .await
         .unwrap();
-    assert!(!caller_names(&callers).contains(&"vuser"), "{callers:?}");
+    assert!(caller_names(&callers).contains(&"vuser"), "{callers:?}");
 
     // Positive control: the same site does reach the method it names.
     let callers = db.find_indirect_callers("Base::v", &git_sha).await.unwrap();

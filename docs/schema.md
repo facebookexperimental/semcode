@@ -43,7 +43,8 @@ The database consists of the following tables:
 14. **registrations** - Functions installed in a struct member
 15. **unresolved_edges** - Edges that cannot be recorded, and where to look
 16. **file_includes** - Per-file `#include` / `#include_next` directives extracted from C/C++ files
-17. **schema_meta** - What wrote the index
+17. **base_classes** - Each class's direct bases, as written
+18. **schema_meta** - What wrote the index
 
 ## Table Schemas
 
@@ -69,6 +70,8 @@ types               (Utf8, nullable)     - JSON array of type names used by this
 guard               (Utf8, NOT NULL)     - Preprocessor arm holding the definition, "" at file scope
 qualifier           (Utf8, NOT NULL)     - Owning entity (`module::Type` for a Rust method), "" where the name stands alone
 is_static           (Boolean, NOT NULL)  - True for C/C++ internal-linkage functions (file-scope `static` or C++ anonymous namespace; note: preprocessor-hidden `STATIC` macros are not expanded)
+is_virtual          (Boolean, nullable)  - Set where a C++ declaration spells the method virtual
+method_qualifiers   (Utf8, nullable)     - The method's trailing cv and ref qualifiers (`const`, `volatile`, `&`, `&&`), canonicalised; `""` where a C++ method spells none, null where the row is not a C++ method or predates the column
 ```
 
 The `functions` merge key is `(name, file_path, git_file_hash, guard, qualifier, line_start)`.
@@ -461,6 +464,9 @@ receiver_bound      (Utf8, nullable)     - Bound of a receiver typed as a generi
                                            for `impl`/`dyn` parameters
 receiver_base_type  (Utf8, nullable)     - For `base->field->m()`, the type of the base
 receiver_field      (Utf8, nullable)     - For `base->field->m()`, the field read from it
+arity               (Int64, nullable)    - How many arguments the call passes
+arg_types           (Utf8, nullable)     - JSON array of the type of each argument, where proven
+receiver_form       (Utf8, nullable)     - How the receiver is declared: `object` or `indirect`
 kind                (Utf8, NOT NULL)     - member_arrow, member_dot, pointer_param, pointer_local,
                                            pointer_deref, macro_declared
 target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise
@@ -612,7 +618,29 @@ The `file_includes` merge key is `(file_path, git_file_hash, line, target, is_sy
 **Indices:**
 - BTree on `file_path`
 
-### 17. schema_meta
+### 17. base_classes
+
+Each class's direct bases, as the file spells them: one row per
+`class Child : ... Base` edge. The transitive closure is walked at query
+time against the `functions` table's virtual flags, so this holds only
+what each file proves about its own classes.
+
+**Schema:**
+```
+child               (Utf8, NOT NULL)     - The class naming the base, qualified
+base                (Utf8, NOT NULL)     - The base as written in the base clause
+file_path           (Utf8, NOT NULL)     - File containing the class
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+```
+
+**Notes:**
+- A row is keyed by `(child, base, file_path, git_file_hash)`, so
+  re-indexing unchanged content merges rather than duplicates
+
+**Indices:**
+- BTree on `child` and `base`
+
+### 18. schema_meta
 
 What wrote the index.
 

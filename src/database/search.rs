@@ -218,6 +218,8 @@ impl SearchManager {
                         .map(|array| array.value(i).to_string())
                         .filter(|qualifier| !qualifier.is_empty()),
                     is_static: crate::database::bool_column(batch, i, "is_static"),
+                    is_virtual: false,
+                    method_qualifiers: None,
                 });
             }
         }
@@ -412,6 +414,8 @@ impl SearchManager {
                             .map(|array| array.value(i).to_string())
                             .filter(|qualifier| !qualifier.is_empty()),
                         is_static: crate::database::bool_column(batch, i, "is_static"),
+                        is_virtual: false,
+                        method_qualifiers: None,
                     });
                 }
             }
@@ -1652,6 +1656,8 @@ impl SearchManager {
                         .map(|array| array.value(i).to_string())
                         .filter(|qualifier| !qualifier.is_empty()),
                     is_static: crate::database::bool_column(batch, i, "is_static"),
+                    is_virtual: false,
+                    method_qualifiers: None,
                 });
             }
         }
@@ -1832,6 +1838,8 @@ impl SearchManager {
                             .map(|array| array.value(i).to_string())
                             .filter(|qualifier| !qualifier.is_empty()),
                         is_static: crate::database::bool_column(batch, i, "is_static"),
+                        is_virtual: false,
+                        method_qualifiers: None,
                     });
                 }
             }
@@ -2362,6 +2370,8 @@ impl VectorSearchManager {
                     guard: meta.guard,
                     qualifier: meta.qualifier,
                     is_static: meta.is_static,
+                    is_virtual: meta.is_virtual,
+                    method_qualifiers: meta.method_qualifiers,
                 },
                 similarity_score,
             });

@@ -80,6 +80,20 @@ pub enum Evidence {
         definition_line: u32,
         definition_count: usize,
     },
+    /// The site reaches the definition through virtual dispatch: the call
+    /// statically reaches another owner's method, and this definition
+    /// overrides it. `owner` names the override's owner the way
+    /// `TypedMethod` names the static one; `static_owner` names the owner
+    /// of the statically reached method, so the row says why it answers
+    /// a query about this definition instead of claiming the receiver
+    /// type matches.
+    Override {
+        owner: String,
+        definition_file: String,
+        definition_line: u32,
+        definition_count: usize,
+        static_owner: String,
+    },
 }
 
 impl Evidence {
@@ -87,6 +101,7 @@ impl Evidence {
         match self {
             Evidence::StatedAtSite => true,
             Evidence::TypedMethod { .. } => true,
+            Evidence::Override { .. } => true,
             Evidence::Registered { type_matched, .. } => *type_matched,
         }
     }
@@ -722,6 +737,7 @@ mod tests {
             arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
+            receiver_form: None,
         }
     }
 

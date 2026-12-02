@@ -611,9 +611,13 @@ async fn write_indirect_callers(
     // A typed-member row is a direct call to a definition, not a call
     // through a function pointer: it stands under its own header, never
     // under the pointer one.
-    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) = confident
-        .iter()
-        .partition(|caller| matches!(caller.evidence, Evidence::TypedMethod { .. }));
+    let (typed, via_pointer): (Vec<&&IndirectCaller>, Vec<&&IndirectCaller>) =
+        confident.iter().partition(|caller| {
+            matches!(
+                caller.evidence,
+                Evidence::TypedMethod { .. } | Evidence::Override { .. }
+            )
+        });
 
     // A section with pointer rows is headed Indirect Callers; a section
     // with only direct calls keeps the neutral Callers heading.
@@ -670,7 +674,7 @@ async fn write_indirect_callers(
                         if *registration_count == 1 { "" } else { "s" }
                     )?;
                 }
-                Evidence::TypedMethod { .. } => {
+                Evidence::TypedMethod { .. } | Evidence::Override { .. } => {
                     unreachable!("typed row partitioned out of the pointer section");
                 }
             }
@@ -715,6 +719,29 @@ async fn write_indirect_callers(
                         } else {
                             format!("{definition_count} definitions")
                         }
+                    )?;
+                }
+                Evidence::Override {
+                    owner,
+                    definition_file,
+                    definition_line,
+                    definition_count,
+                    static_owner,
+                } => {
+                    writeln!(
+                        buffer,
+                        "     defined in {}::{} at {}:{}, {} (overrides {}::{})",
+                        owner,
+                        caller.member,
+                        definition_file,
+                        definition_line,
+                        if *definition_count == 1 {
+                            "1 definition".to_string()
+                        } else {
+                            format!("{definition_count} definitions")
+                        },
+                        static_owner,
+                        caller.member,
                     )?;
                 }
                 Evidence::StatedAtSite | Evidence::Registered { .. } => {
@@ -7184,6 +7211,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         };
         assert!(semcode::is_macro_row(&row(
             "kernel/fork.c",

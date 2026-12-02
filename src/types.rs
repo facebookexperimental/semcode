@@ -1090,6 +1090,25 @@ pub struct FunctionInfo {
     /// `#define STATIC static` is not detected because Tree-sitter does not preprocess.
     #[serde(default)]
     pub is_static: bool,
+    /// True where the declaration spells the method virtual: a `virtual`
+    /// keyword, or `override` or `final`, which both mark an overriding
+    /// method virtual. Never inherited from a base method: extraction
+    /// reads one file at a time, so an inherited bit would go stale when
+    /// only the base's file is re-read. Whether a call dispatches through
+    /// an override is decided at query time from these bits and the
+    /// recorded bases.
+    #[serde(default)]
+    pub is_virtual: bool,
+    /// The method's trailing qualifiers as written: the cv-qualifiers
+    /// (`const`, `volatile`) and the ref-qualifier (`&`, `&&`), in that
+    /// order, space-separated (`"const &"`). `Some("")` where a C++ method
+    /// spells none, `None` where the row is not a C++ method and where a
+    /// row predates the column. An override spells the same qualifiers
+    /// as the method it overrides, so the join compares these beside
+    /// the parameter types; a null never matches a spelled qualifier,
+    /// which keeps the static answer for old rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_qualifiers: Option<String>,
 }
 
 /// One `#include` or `#include_next` directive from a C/C++ file.
@@ -1169,6 +1188,8 @@ impl FunctionInfo {
             // A macro is reached by its bare name; no owner qualifies it.
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 
@@ -1226,6 +1247,62 @@ pub struct ParameterInfo {
     pub type_file_path: Option<String>, // File where type is defined
     #[serde(default)]
     pub type_git_file_hash: Option<String>, // Hash of file containing type definition
+}
+
+/// One spelling for one type: `*`, `&` and `&&` bind with a space on
+/// each side whatever the source wrote, so `const Box& o` meets
+/// `const Box &o` and `void (**)(int)` meets itself. Whitespace
+/// collapses with it.
+///
+/// A by-value parameter carries no top-level const or volatile in its
+/// signature, so `int` meets `const int`. The strip applies only when
+/// no pointer, reference, array or function shape is present: in
+/// `const Box &` the const qualifies the pointee, not the parameter.
+/// A trailing qualifier after the last `*` or `&` is top-level too,
+/// so `char * const` meets `char *`.
+///
+/// Shared by the declaration fold and the virtual-dispatch join: whether
+/// two definitions spell the same signature must not depend on which
+/// side asks.
+pub fn canonical_param_type(raw: &str) -> String {
+    // `&&` first: spacing `&` apart would split the token in two.
+    const RREF: &str = "\u{1f}";
+    let squished = raw.replace("&&", RREF);
+    let spaced = squished.replace('*', " * ").replace('&', " & ");
+    let restored = spaced.replace(RREF, " && ");
+    let joined = restored.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.contains(['*', '&', '[', '(']) {
+        let mut tokens: Vec<&str> = joined.split_whitespace().collect();
+        while tokens.len() > 1 {
+            let last = tokens[tokens.len() - 1];
+            if last != "const" && last != "volatile" {
+                break;
+            }
+            if !tokens[..tokens.len() - 1]
+                .iter()
+                .any(|token| *token == "*" || *token == "&" || *token == "&&")
+            {
+                break;
+            }
+            tokens.pop();
+        }
+        return tokens.join(" ");
+    }
+    joined
+        .split_whitespace()
+        .filter(|token| *token != "const" && *token != "volatile")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonicalised parameter types, so `const Box& o` and
+/// `const Box &o` compare equal while `int` and `const Box &` stay
+/// apart.
+pub fn normalised_param_types(parameters: &[ParameterInfo]) -> Vec<String> {
+    parameters
+        .iter()
+        .map(|param| canonical_param_type(&param.type_name))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1305,6 +1382,13 @@ pub struct DispatchSite {
     /// for the same reason: a null keeps its row and takes the
     /// count-only answer.
     pub arg_types: Option<Vec<String>>,
+    /// How the receiver variable is declared: `object` where it holds the
+    /// value itself (`Base b`), `indirect` where it holds it through a
+    /// pointer or a reference (`Base *b`, `Base &b`). Only an indirect
+    /// receiver can observe a dynamic type, so an object or unknown form
+    /// keeps the static answer. Nullable and off the merge key: a null
+    /// keeps its row and takes the static answer.
+    pub receiver_form: Option<ReceiverForm>,
     pub kind: DispatchKind,
     /// A target the site itself names, such as a local pointer's initializer.
     pub target: Option<String>,
@@ -1487,6 +1571,37 @@ impl DispatchKind {
     }
 }
 
+/// How the receiver variable is declared: by value or through a
+/// pointer or a reference. Stored, so values are append-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiverForm {
+    /// The receiver holds the value itself (`Base b`).
+    Object,
+    /// The receiver holds it through a pointer or a reference
+    /// (`Base *b`, `Base &b`).
+    Indirect,
+}
+
+impl ReceiverForm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReceiverForm::Object => "object",
+            ReceiverForm::Indirect => "indirect",
+        }
+    }
+
+    /// Parse a stored `receiver_form`. An unknown value is an error for
+    /// the caller rather than a silent default: a newer writer must not
+    /// read as a static call.
+    pub fn from_column_value(text: &str) -> Option<Self> {
+        match text {
+            "object" => Some(ReceiverForm::Object),
+            "indirect" => Some(ReceiverForm::Indirect),
+            _ => None,
+        }
+    }
+}
+
 /// A function installed in a struct member: the other half of a dispatch
 /// site. `.read = my_read` in a `struct file_operations` initializer says
 /// that a call through `file_operations::read` can reach `my_read`.
@@ -1517,6 +1632,20 @@ pub struct Registration {
     /// could not be read from the file directly.
     pub container_base_type: Option<String>,
     pub container_field: Option<String>,
+}
+
+/// One direct base of one class, as the file spells it: `class Mid :
+/// public Base` records (`Mid`, `Base`). Only direct bases: the
+/// transitive closure is walked at query time, so re-reading one file
+/// never leaves another file's closure behind.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BaseClass {
+    /// The class naming the base, in its qualified spelling.
+    pub child: String,
+    /// The base as written in the base clause.
+    pub base: String,
+    pub file_path: String,
+    pub git_file_hash: String,
 }
 
 /// A file-scope variable of aggregate type.
@@ -1845,6 +1974,8 @@ mod ambiguity_note_tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 

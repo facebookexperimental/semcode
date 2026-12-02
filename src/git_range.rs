@@ -43,6 +43,7 @@ struct GitTupleResults {
     unresolved_edges: Vec<crate::types::UnresolvedEdge>,
     globals: Vec<GlobalVariable>,
     file_includes: Vec<crate::types::FileInclude>,
+    base_classes: Vec<crate::types::BaseClass>,
     processed_files: Vec<ProcessedFileRecord>,
     files_processed: usize,
 }
@@ -61,6 +62,7 @@ impl GitTupleResults {
             unresolved_edges,
             globals,
             file_includes,
+            base_classes,
             processed_files,
             files_processed,
         } = other;
@@ -73,6 +75,7 @@ impl GitTupleResults {
         self.unresolved_edges.extend(unresolved_edges);
         self.globals.extend(globals);
         self.file_includes.extend(file_includes);
+        self.base_classes.extend(base_classes);
         self.processed_files.extend(processed_files);
         self.files_processed += files_processed;
     }
@@ -484,6 +487,7 @@ fn process_git_file_tuple_with_repo(
         unresolved_edges,
         globals,
         file_includes,
+        base_classes,
     ) = (
         analysis.functions,
         analysis.types,
@@ -494,6 +498,7 @@ fn process_git_file_tuple_with_repo(
         analysis.unresolved_edges,
         analysis.globals,
         analysis.includes,
+        analysis.base_classes,
     );
     let macros = analysis.macros;
 
@@ -529,6 +534,7 @@ fn process_git_file_tuple_with_repo(
         unresolved_edges,
         globals,
         file_includes,
+        base_classes,
         processed_files: vec![processed_file_record],
         files_processed: 1,
     };
@@ -716,6 +722,7 @@ async fn insert_batch_and_mark(
         unresolved_edges,
         globals,
         file_includes,
+        base_classes,
         processed_files,
         files_processed: _,
     } = batch;
@@ -735,6 +742,7 @@ async fn insert_batch_and_mark(
         unresolved_edge_result,
         global_result,
         file_include_result,
+        base_class_result,
     ) = tokio::join!(
         async {
             if !functions.is_empty() {
@@ -799,6 +807,13 @@ async fn insert_batch_and_mark(
                 Ok(())
             }
         },
+        async {
+            if !base_classes.is_empty() {
+                db.insert_base_classes(base_classes).await
+            } else {
+                Ok(())
+            }
+        },
     );
 
     // Check results and update counters
@@ -857,6 +872,13 @@ async fn insert_batch_and_mark(
     if let Err(e) = file_include_result {
         error!(
             "Inserter {} failed to insert file includes: {}",
+            inserter_id, e
+        );
+        insertion_successful = false;
+    }
+    if let Err(e) = base_class_result {
+        error!(
+            "Inserter {} failed to insert base classes: {}",
             inserter_id, e
         );
         insertion_successful = false;
@@ -2111,6 +2133,8 @@ mod tests {
                 guard: None,
                 qualifier: None,
                 is_static: false,
+                is_virtual: false,
+                method_qualifiers: None,
             }],
             types: vec![TypeInfo {
                 name: "a_struct".to_string(),
@@ -2140,6 +2164,7 @@ mod tests {
                 arg_types: None,
                 kind: crate::types::DispatchKind::MemberArrow,
                 target: None,
+                receiver_form: None,
             }],
             data_accesses: vec![crate::types::DataAccess {
                 caller_name: "marked_only_on_success".to_string(),
@@ -2211,6 +2236,12 @@ mod tests {
                 is_computed: false,
                 is_guarded: false,
             }],
+            base_classes: vec![crate::types::BaseClass {
+                child: "a_struct".to_string(),
+                base: "base_struct".to_string(),
+                file_path: "a.c".to_string(),
+                git_file_hash: "abc123".to_string(),
+            }],
             processed_files: vec![ProcessedFileRecord {
                 file: "a.c".to_string(),
                 git_sha: None,
@@ -2258,6 +2289,7 @@ mod tests {
             "unresolved_edges",
             "globals",
             "file_includes",
+            "base_classes",
         ] {
             let (_dir, db) = test_db().await;
             db.connection().drop_table(table, &[]).await.unwrap();

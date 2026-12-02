@@ -75,7 +75,19 @@ pub enum OptimizeOutcome {
 ///    same-signature overload. A version 17 index has no such column;
 ///    its rows gain nulls, which take the count-only answer, so no file
 ///    is read again and the extractor version stays put.
-pub const SCHEMA_VERSION: u32 = 18;
+/// 19: `functions` gains a nullable `is_virtual` flag set where the
+///    declaration spells the method virtual, a nullable
+///    `method_qualifiers` column carrying the method's trailing cv and
+///    ref qualifiers, `dispatch_sites` gains a
+///    nullable `receiver_form` column carrying whether the receiver is
+///    declared by value or through a pointer or a reference, and a new
+///    `base_classes` table holds each class's direct bases. The member
+///    join reads all four to expand a virtual call to its override set.
+///    A version 18 index has none of them: old rows gain nulls in place
+///    and keep the static answer, and the base table starts empty. New
+///    rows fill every column as the extractor bump (13) re-reads the
+///    files, so an old index needs re-extraction for dispatch answers.
+pub const SCHEMA_VERSION: u32 = 19;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -107,6 +119,16 @@ impl SchemaManager {
             // recreate it cleanly.
             self.recreate_without_columns("functions", &["guard", "qualifier", "is_static"])
                 .await?;
+            // A version 18 table holds every column above but no virtual
+            // flag. Dropping the table would strand those rows until the
+            // re-read reaches them, so the column is added with nulls
+            // instead, which read as non-virtual and keep the static
+            // answer.
+            self.add_is_virtual_column().await?;
+            // The same table predates the qualifier column too, which the
+            // same version bump adds: a null never matches a spelled
+            // qualifier, so old rows keep the static answer here as well.
+            self.add_method_qualifiers_column().await?;
         }
 
         if !table_names.iter().any(|n| n == "types") {
@@ -148,6 +170,10 @@ impl SchemaManager {
             // re-reads their files, so the column is added with nulls
             // instead, which take the count-only answer.
             self.add_arg_types_column().await?;
+            // A version 18 table holds every column above but no receiver
+            // form. The rows stay for the same reason, with nulls that
+            // take the static answer.
+            self.add_receiver_form_column().await?;
         }
 
         if !table_names.iter().any(|n| n == "registrations") {
@@ -181,6 +207,13 @@ impl SchemaManager {
         // bump re-reads their files.
         if !table_names.iter().any(|n| n == "data_accesses") {
             self.create_data_accesses_table().await?;
+        }
+
+        // New in version 19: no migration, only creation. Existing
+        // indexes gain an empty table that fills as the extractor
+        // bump re-reads their files.
+        if !table_names.iter().any(|n| n == "base_classes") {
+            self.create_base_classes_table().await?;
         }
 
         if !table_names.iter().any(|n| n == "call_edges") {
@@ -299,6 +332,15 @@ impl SchemaManager {
             Field::new("qualifier", DataType::Utf8, false),
             // C/C++ internal linkage; appended last to preserve positional column indices.
             Field::new("is_static", DataType::Boolean, false),
+            // True where the declaration spells the method virtual. Nullable
+            // and off the merge key, so an older row keeps a null and reads
+            // as non-virtual, which takes the static answer.
+            Field::new("is_virtual", DataType::Boolean, true),
+            // The method's trailing cv and ref qualifiers, canonicalised.
+            // Nullable and off the merge key, so an older row keeps a null
+            // and never matches a spelled qualifier, which takes the
+            // static answer.
+            Field::new("method_qualifiers", DataType::Utf8, true),
         ]));
 
         let empty_batch = RecordBatch::new_empty(schema.clone());
@@ -345,6 +387,11 @@ impl SchemaManager {
             // merge key for the same reason: old rows keep a null and
             // take the count-only answer.
             Field::new("arg_types", DataType::Utf8, true),
+            // Whether the receiver is declared by value or through a
+            // pointer or a reference. Nullable and off the merge key for
+            // the same reason: old rows keep a null and take the static
+            // answer.
+            Field::new("receiver_form", DataType::Utf8, true),
             Field::new("kind", DataType::Utf8, false),
             // Part of the merge key, so it carries "" rather than null: a
             // null key column matches nothing and the row is dropped.
@@ -422,6 +469,43 @@ impl SchemaManager {
                 "BTree index on data_accesses.container_type",
             ),
             (["caller_name"], "BTree index on data_accesses.caller_name"),
+        ] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
+    /// One direct base per row: which class names which base, as written.
+    /// The transitive closure is walked at query time, so this holds only
+    /// what each file proves about its own classes.
+    pub async fn create_base_classes_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // The class naming the base, in its qualified spelling.
+            Field::new("child", DataType::Utf8, false),
+            // The base as written in the base clause. Part of the merge
+            // key with the file: a null key column matches nothing, and
+            // the extractor never records an empty base.
+            Field::new("base", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("base_classes", vec![empty_batch])
+            .execute()
+            .await?;
+
+        // Indices belong with the table, not in create_scalar_indices(): that
+        // one returns as soon as the database holds rows, so anything added
+        // there reaches neither an existing index nor a fresh one, which
+        // fills before it runs.
+        for (columns, what) in [
+            (["child"], "BTree index on base_classes.child"),
+            (["base"], "BTree index on base_classes.base"),
         ] {
             self.try_create_index(&table, &columns, what).await;
         }
@@ -1198,6 +1282,88 @@ impl SchemaManager {
         Ok(())
     }
 
+    /// Add the `receiver_form` column to a `dispatch_sites` table that
+    /// predates it, leaving the rows in place with nulls. A null takes the
+    /// static answer: new and changed files fill the column as they are
+    /// read.
+    async fn add_receiver_form_column(&self) -> Result<()> {
+        let table = self
+            .connection
+            .open_table("dispatch_sites")
+            .execute()
+            .await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "receiver_form")
+        {
+            return Ok(());
+        }
+        tracing::info!("dispatch_sites predates [\"receiver_form\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("receiver_form", DataType::Utf8, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// Add the `is_virtual` column to a `functions` table that predates
+    /// it, leaving the rows in place with nulls. A null reads as
+    /// non-virtual and takes the static answer: new and changed files
+    /// fill the column as they are read.
+    async fn add_is_virtual_column(&self) -> Result<()> {
+        let table = self.connection.open_table("functions").execute().await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "is_virtual")
+        {
+            return Ok(());
+        }
+        tracing::info!("functions predates [\"is_virtual\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("is_virtual", DataType::Boolean, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// Add the `method_qualifiers` column to a `functions` table that
+    /// predates it, leaving the rows in place with nulls. A null never
+    /// matches a spelled qualifier and takes the static answer: new and
+    /// changed files fill the column as they are read.
+    async fn add_method_qualifiers_column(&self) -> Result<()> {
+        let table = self.connection.open_table("functions").execute().await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "method_qualifiers")
+        {
+            return Ok(());
+        }
+        tracing::info!("functions predates [\"method_qualifiers\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("method_qualifiers", DataType::Utf8, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
+    }
+
     /// Drop a table and create it again empty, so rows an older build wrote
     /// cannot be merged with what this one writes.
     ///
@@ -1217,6 +1383,7 @@ impl SchemaManager {
             "registrations" => self.create_registrations_table().await,
             "dispatch_sites" => self.create_dispatch_sites_table().await,
             "data_accesses" => self.create_data_accesses_table().await,
+            "base_classes" => self.create_base_classes_table().await,
             other => Err(anyhow::anyhow!("no way to recreate {other}")),
         }?;
 

@@ -35,6 +35,15 @@ pub(crate) struct FunctionMetadata {
     pub qualifier: Option<String>,
     /// True for C/C++ functions with internal linkage.
     pub is_static: bool,
+    /// True where the declaration spells the method virtual. Stored
+    /// nullable; a missing column or a null reads as non-virtual.
+    pub is_virtual: bool,
+    /// The method's trailing cv and ref qualifiers, canonicalised
+    /// (`"const &"`), `Some("")` where a C++ method spells none, `None`
+    /// where the row is not a C++ method or predates the column. Stored
+    /// nullable; a missing column or a null never matches a spelled
+    /// qualifier, which keeps the static answer for old rows.
+    pub method_qualifiers: Option<String>,
 }
 
 pub struct FunctionStore {
@@ -172,6 +181,8 @@ impl FunctionStore {
         let mut guard_builder = StringBuilder::new();
         let mut qualifier_builder = StringBuilder::new();
         let mut is_static_builder = BooleanBuilder::new();
+        let mut is_virtual_builder = arrow::array::BooleanBuilder::new();
+        let mut method_qualifiers_builder = StringBuilder::new();
 
         for func in functions {
             name_builder.append_value(&func.name);
@@ -196,6 +207,13 @@ impl FunctionStore {
                 types_builder.append_value(serde_json::to_string(types)?);
             } else {
                 types_builder.append_null();
+            }
+
+            is_virtual_builder.append_value(func.is_virtual);
+            if let Some(ref qualifiers) = func.method_qualifiers {
+                method_qualifiers_builder.append_value(qualifiers);
+            } else {
+                method_qualifiers_builder.append_null();
             }
         }
 
@@ -249,6 +267,14 @@ impl FunctionStore {
                 "is_static",
                 Arc::new(is_static_builder.finish()) as ArrayRef,
             ),
+            (
+                "is_virtual",
+                Arc::new(is_virtual_builder.finish()) as ArrayRef,
+            ),
+            (
+                "method_qualifiers",
+                Arc::new(method_qualifiers_builder.finish()) as ArrayRef,
+            ),
         ])?;
 
         // Use merge_insert to handle duplicates
@@ -287,6 +313,8 @@ impl FunctionStore {
         let mut guard_builder = StringBuilder::new();
         let mut qualifier_builder = StringBuilder::new();
         let mut is_static_builder = BooleanBuilder::new();
+        let mut is_virtual_builder = arrow::array::BooleanBuilder::new();
+        let mut method_qualifiers_builder = StringBuilder::new();
 
         for func in functions {
             name_builder.append_value(&func.name);
@@ -316,6 +344,12 @@ impl FunctionStore {
             guard_builder.append_value(func.guard.as_deref().unwrap_or_default());
             qualifier_builder.append_value(func.qualifier.as_deref().unwrap_or_default());
             is_static_builder.append_value(func.is_static);
+            is_virtual_builder.append_value(func.is_virtual);
+            if let Some(ref qualifiers) = func.method_qualifiers {
+                method_qualifiers_builder.append_value(qualifiers);
+            } else {
+                method_qualifiers_builder.append_null();
+            }
         }
 
         // Create body_hash StringArray (non-nullable for metadata-only)
@@ -367,6 +401,14 @@ impl FunctionStore {
             (
                 "is_static",
                 Arc::new(is_static_builder.finish()) as ArrayRef,
+            ),
+            (
+                "is_virtual",
+                Arc::new(is_virtual_builder.finish()) as ArrayRef,
+            ),
+            (
+                "method_qualifiers",
+                Arc::new(method_qualifiers_builder.finish()) as ArrayRef,
             ),
         ])?;
 
@@ -544,6 +586,8 @@ impl FunctionStore {
                             guard: func_data.guard.clone(),
                             qualifier: func_data.qualifier.clone(),
                             is_static: func_data.is_static,
+                            is_virtual: func_data.is_virtual,
+                            method_qualifiers: func_data.method_qualifiers.clone(),
                         });
                     }
                 }
@@ -632,6 +676,8 @@ impl FunctionStore {
                 guard: func_data.guard.clone(),
                 qualifier: func_data.qualifier.clone(),
                 is_static: func_data.is_static,
+                is_virtual: func_data.is_virtual,
+                method_qualifiers: func_data.method_qualifiers.clone(),
             });
         }
 
@@ -666,6 +712,26 @@ impl FunctionStore {
             .and_then(|column| column.as_any().downcast_ref::<StringArray>())
             .map(|array| array.value(row).to_string())
             .filter(|qualifier| !qualifier.is_empty());
+        // A table predating the column has none, and a null reads as
+        // non-virtual: both take the static answer.
+        let is_virtual = batch
+            .column_by_name("is_virtual")
+            .and_then(|column| column.as_any().downcast_ref::<arrow::array::BooleanArray>())
+            .map(|array| !array.is_null(row) && array.value(row))
+            .unwrap_or(false);
+        // A row predating the qualifier column, and a null in it, both
+        // read as unknown: neither matches a spelled qualifier, so both
+        // keep the static answer the same way a null receiver form does.
+        let method_qualifiers = batch
+            .column_by_name("method_qualifiers")
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .and_then(|array| {
+                if array.is_null(row) {
+                    None
+                } else {
+                    Some(array.value(row).to_string())
+                }
+            });
 
         let is_static = crate::database::bool_column(batch, row, "is_static");
 
@@ -706,6 +772,8 @@ impl FunctionStore {
             guard,
             qualifier,
             is_static,
+            is_virtual,
+            method_qualifiers,
         }))
     }
 
@@ -899,6 +967,8 @@ impl FunctionStore {
             guard: func_data.guard.clone(),
             qualifier: func_data.qualifier.clone(),
             is_static: func_data.is_static,
+            is_virtual: func_data.is_virtual,
+            method_qualifiers: func_data.method_qualifiers,
         }
     }
 }

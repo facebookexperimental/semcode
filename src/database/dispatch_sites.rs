@@ -61,6 +61,7 @@ impl DispatchSiteStore {
         let mut receiver_bound = StringBuilder::new();
         let mut arity = Int64Builder::new();
         let mut arg_types = StringBuilder::new();
+        let mut receiver_form = StringBuilder::new();
         let mut kind = StringBuilder::new();
         let mut target = StringBuilder::new();
 
@@ -83,6 +84,7 @@ impl DispatchSiteStore {
                 .map(serde_json::to_string)
                 .transpose()?;
             arg_types.append_option(arg_types_json.as_deref());
+            receiver_form.append_option(site.receiver_form.map(|form| form.as_str()));
             kind.append_value(site.kind.as_str());
             target.append_value(site.target.as_deref().unwrap_or(""));
         }
@@ -119,6 +121,10 @@ impl DispatchSiteStore {
             ),
             ("arity", Arc::new(arity.finish()) as ArrayRef),
             ("arg_types", Arc::new(arg_types.finish()) as ArrayRef),
+            (
+                "receiver_form",
+                Arc::new(receiver_form.finish()) as ArrayRef,
+            ),
             ("kind", Arc::new(kind.finish()) as ArrayRef),
             ("target", Arc::new(target.finish()) as ArrayRef),
         ])?;
@@ -237,6 +243,19 @@ impl DispatchSiteStore {
         let kind = DispatchKind::from_column_value(&kind_text)
             .ok_or_else(|| anyhow::anyhow!("unknown dispatch kind '{kind_text}'"))?;
 
+        // A table predating the column has none, and a null never
+        // expands: both take the static answer.
+        let receiver_form = batch
+            .column_by_name("receiver_form")
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .filter(|column| !column.is_null(row))
+            .map(|column| column.value(row).to_string())
+            .map(|form| {
+                crate::types::ReceiverForm::from_column_value(&form)
+                    .ok_or_else(|| anyhow::anyhow!("unknown receiver form '{form}'"))
+            })
+            .transpose()?;
+
         Ok(DispatchSite {
             caller_name: text("caller_name")?,
             file_path: text("file_path")?,
@@ -261,6 +280,7 @@ impl DispatchSiteStore {
                 let values = optional_text("arg_types")?;
                 values.map(|json| serde_json::from_str(&json)).transpose()?
             },
+            receiver_form,
             kind,
             target: optional_text("target")?.filter(|t| !t.is_empty()),
         })

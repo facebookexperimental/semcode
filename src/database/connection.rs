@@ -24,7 +24,7 @@ use crate::database::processed_files::{ProcessedFileRecord, ProcessedFileStore};
 use crate::database::vectors::VectorStore;
 use crate::treesitter_analyzer::TreeSitterAnalyzer;
 use crate::types::{
-    ChosenDefinition, DefinitionSite, FunctionInfo, Resolution, TypeInfo, TypedefInfo,
+    ChosenDefinition, DefinitionSite, FunctionInfo, ReceiverForm, Resolution, TypeInfo, TypedefInfo,
 };
 use crate::vectorizer::CodeVectorizer;
 use crate::workdir::WorkdirIndex;
@@ -270,6 +270,7 @@ pub struct DatabaseManager {
     content_store: ContentStore,
     dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore,
     data_access_store: crate::database::data_accesses::DataAccessStore,
+    base_class_store: crate::database::base_classes::BaseClassStore,
     registration_store: crate::database::registrations::RegistrationStore,
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
@@ -370,6 +371,9 @@ impl DatabaseManager {
                 connection.clone(),
             ),
             data_access_store: crate::database::data_accesses::DataAccessStore::new(
+                connection.clone(),
+            ),
+            base_class_store: crate::database::base_classes::BaseClassStore::new(
                 connection.clone(),
             ),
             registration_store: crate::database::registrations::RegistrationStore::new(
@@ -1362,6 +1366,11 @@ impl DatabaseManager {
         caller_name: &str,
     ) -> Result<Vec<crate::types::DataAccess>> {
         self.data_access_store.find_by_caller(caller_name).await
+    }
+
+    /// Record direct base-class edges.
+    pub async fn insert_base_classes(&self, rows: Vec<crate::types::BaseClass>) -> Result<()> {
+        self.base_class_store.insert_batch(rows).await
     }
 
     /// Record functions installed in struct members.
@@ -2373,6 +2382,11 @@ impl DatabaseManager {
                         definition_file,
                         definition_line,
                         ..
+                    } | crate::database::resolution::Evidence::Override {
+                        owner,
+                        definition_file,
+                        definition_line,
+                        ..
                     } if Some(owner.as_str()) == about.function.qualifier.as_deref()
                         && *definition_file == about.function.file_path
                         && *definition_line != about.function.line_start)
@@ -2442,6 +2456,25 @@ impl DatabaseManager {
             })
             .collect();
 
+        // All rows carrying the member name, declarations included: the
+        // virtual-ness check reads declaration rows a definition-only
+        // lookup never returns, since `virtual` is usually spelled on the
+        // in-class declaration while the definition sits in another file.
+        let named = at_revision(
+            self.function_store
+                .find_all_by_name_unfiltered(member)
+                .await?,
+            manifest,
+            |f| (f.file_path.as_str(), f.git_file_hash.as_str()),
+        );
+        // Every direct base edge at this revision. The two sides spell
+        // classes differently (the child qualified, the base as written),
+        // so per-step equality would miss, and the table holds one row per
+        // edge: read once and walked in memory below.
+        let bases = at_revision(self.base_class_store.get_all().await?, manifest, |r| {
+            (r.file_path.as_str(), r.git_file_hash.as_str())
+        });
+
         let mut found = Vec::new();
         for site in &sites {
             let Some(receiver_type) = site.receiver_type.as_deref() else {
@@ -2455,81 +2488,366 @@ impl DatabaseManager {
                 site.member.clone(),
                 site.kind.as_str().to_string(),
             );
-            if !occupied.insert(key) {
+            if !occupied.insert(key.clone()) {
                 continue;
             }
-            let mut matching: Vec<_> = addressed
-                .iter()
-                .filter(|func| {
-                    func.qualifier.as_deref().is_some_and(|qualifier| {
-                        crate::types::qualifier_matches_path(qualifier, receiver_type)
-                    })
-                })
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            // An overload set answers one member under one owner: where the
-            // site carries its argument count, the definition choice prefers
-            // the same-count overload. Uncounted sites, and counted sites
-            // with no same-count answer, fall back to the first definition
-            // in the tree, so a default argument or a pack still reaches.
-            if let Some(wanted) = site.arity {
-                let same_count: Vec<_> = matching
-                    .iter()
-                    .filter(|func| func.parameters.len() == wanted as usize)
-                    .copied()
-                    .collect();
-                if !same_count.is_empty() {
-                    matching = same_count;
-                }
-            }
-            // When every argument type is visible at a call site, match the
-            // exact function being called. If argument types are unknown,
-            // guess the called function, from among function overloads, by
-            // matching the number of arguments.
-            if let Some(types) = site.arg_types.as_deref() {
-                let same_signature: Vec<_> = matching
+            // An overload set answers one member under one owner: match
+            // the overload with the same argument count. Sites with no
+            // count, and counts no overload has, fall back to the first
+            // definition in the tree, so a default argument or a pack
+            // still reaches.
+            //
+            // Compare each override against the overload the call would
+            // statically reach: pick that reference from the definitions
+            // the query is not about.
+            let mut matching: Vec<_> = Self::prefer_overload(
+                addressed
                     .iter()
                     .filter(|func| {
-                        func.parameters.len() == types.len()
-                            && func
-                                .parameters
-                                .iter()
-                                .zip(types)
-                                .all(|(param, wanted)| param.type_name == *wanted)
+                        func.qualifier.as_deref().is_some_and(|qualifier| {
+                            crate::types::qualifier_matches_path(qualifier, receiver_type)
+                        })
                     })
-                    .copied()
-                    .collect();
-                if !same_signature.is_empty() {
-                    matching = same_signature;
-                }
+                    .collect(),
+                site.arity,
+                site.arg_types.as_deref(),
+            );
+            if matching.is_empty() && site.receiver_form != Some(ReceiverForm::Indirect) {
+                continue;
             }
             // Whichever definition comes first in the tree, so the answer
             // does not change with the order rows come back in.
             matching
                 .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
-            let exemplar = matching[0];
-            found.push(IndirectCaller {
-                caller_name: site.caller_name.clone(),
-                site_file: site.file_path.clone(),
-                site_line: site.line,
-                site_byte_start: site.byte_start,
-                member: site.member.clone(),
-                site_kind: site.kind.as_str().to_string(),
-                evidence: Evidence::TypedMethod {
-                    owner: exemplar
-                        .qualifier
-                        .clone()
-                        .expect("typed join only keeps qualified definitions"),
-                    definition_file: exemplar.file_path.clone(),
-                    definition_line: exemplar.line_start,
-                    definition_count: matching.len(),
-                },
-            });
+            if !matching.is_empty() {
+                let exemplar = matching[0];
+                found.push(IndirectCaller {
+                    caller_name: site.caller_name.clone(),
+                    site_file: site.file_path.clone(),
+                    site_line: site.line,
+                    site_byte_start: site.byte_start,
+                    member: site.member.clone(),
+                    site_kind: site.kind.as_str().to_string(),
+                    evidence: Evidence::TypedMethod {
+                        owner: exemplar
+                            .qualifier
+                            .clone()
+                            .expect("typed join only keeps qualified definitions"),
+                        definition_file: exemplar.file_path.clone(),
+                        definition_line: exemplar.line_start,
+                        definition_count: matching.len(),
+                    },
+                });
+            }
+            // A call through a pointer or a reference observes the dynamic
+            // type, so where the statically reached method is virtual the
+            // site also reaches the transitive override set. An object or
+            // unproven receiver keeps the static answer above: no dynamic
+            // type can show through it.
+            if site.receiver_form != Some(ReceiverForm::Indirect) {
+                continue;
+            }
+            // `matching` holds definitions only, so a declaration-only
+            // overload never expands. Where more than one overload shape
+            // remains, the site cannot pick one and the call keeps the
+            // static answer.
+            let Some(static_ref) = Self::statically_reached_definition(
+                &named,
+                &bases,
+                receiver_type,
+                site.arity,
+                site.arg_types.as_deref(),
+            ) else {
+                continue;
+            };
+            if !Self::dispatch_is_virtual(&named, &bases, static_ref) {
+                continue;
+            }
+            // Overrides of the overload the call reaches statically:
+            // subclass definitions spelling the same parameters. The
+            // answer lists each one separately, the way it lists the
+            // static row.
+            let mut overrides: Vec<&FunctionInfo> = addressed
+                .iter()
+                .filter(|func| {
+                    func.qualifier.as_deref().is_some_and(|qualifier| {
+                        !Self::class_spellings_match(qualifier, receiver_type)
+                            && Self::is_transitive_subclass(&bases, receiver_type, qualifier)
+                            && Self::overrides_signature(func, static_ref)
+                    })
+                })
+                .collect();
+            overrides
+                .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            // One row per override: the heading the query is about keeps
+            // the row evidencing the definition it chose, the way the
+            // static scoping below keeps the static row. The row carries
+            // the statically reached owner with it, so the display can say
+            // why the override answers instead of claiming a type match.
+            type OverrideKey = (SiteKey, String, String, u32);
+            let static_owner = static_ref
+                .qualifier
+                .clone()
+                .expect("typed join only keeps qualified definitions");
+            let mut override_done: std::collections::HashSet<OverrideKey> =
+                std::collections::HashSet::new();
+            for func in &overrides {
+                let owner = func
+                    .qualifier
+                    .clone()
+                    .expect("typed join only keeps qualified definitions");
+                let definition_count = overrides
+                    .iter()
+                    .filter(|other| other.qualifier.as_deref() == Some(owner.as_str()))
+                    .count();
+                let override_key: OverrideKey = (
+                    key.clone(),
+                    owner.clone(),
+                    func.file_path.clone(),
+                    func.line_start,
+                );
+                if !override_done.insert(override_key) {
+                    continue;
+                }
+                found.push(IndirectCaller {
+                    caller_name: site.caller_name.clone(),
+                    site_file: site.file_path.clone(),
+                    site_line: site.line,
+                    site_byte_start: site.byte_start,
+                    member: site.member.clone(),
+                    site_kind: site.kind.as_str().to_string(),
+                    evidence: Evidence::Override {
+                        owner,
+                        definition_file: func.file_path.clone(),
+                        definition_line: func.line_start,
+                        definition_count,
+                        static_owner: static_owner.clone(),
+                    },
+                });
+            }
         }
 
         Ok(found)
+    }
+
+    /// When every argument type is visible at a call site, match the
+    /// exact function being called. If argument types are unknown,
+    /// guess the called function, from among function overloads, by
+    /// matching the number of arguments.
+    fn prefer_overload<'a>(
+        rows: Vec<&'a FunctionInfo>,
+        arity: Option<u32>,
+        arg_types: Option<&[String]>,
+    ) -> Vec<&'a FunctionInfo> {
+        let mut rows = rows;
+        if let Some(wanted) = arity {
+            let same_count: Vec<_> = rows
+                .iter()
+                .filter(|func| func.parameters.len() == wanted as usize)
+                .copied()
+                .collect();
+            if !same_count.is_empty() {
+                rows = same_count;
+            }
+        }
+        if let Some(types) = arg_types {
+            let same_signature: Vec<_> = rows
+                .iter()
+                .filter(|func| {
+                    func.parameters.len() == types.len()
+                        && func
+                            .parameters
+                            .iter()
+                            .zip(types)
+                            .all(|(param, wanted)| param.type_name == *wanted)
+                })
+                .copied()
+                .collect();
+            if !same_signature.is_empty() {
+                rows = same_signature;
+            }
+        }
+        rows
+    }
+
+    /// Whether the overload preference left a single shape: every row
+    /// spells the same normalised parameter types with trailing
+    /// qualifiers that compare equal. A const/plain pair, or same-count
+    /// overloads an unproven argument cannot tell apart, leaves more than
+    /// one shape; expanding from the tree-first row would follow an
+    /// overload the call may not reach, so the site keeps the static
+    /// answer instead. One row always agrees with itself.
+    fn overload_shapes_agree(rows: &[&FunctionInfo]) -> bool {
+        let Some((first, rest)) = rows.split_first() else {
+            return false;
+        };
+        let wanted = crate::types::normalised_param_types(&first.parameters);
+        rest.iter().all(|func| {
+            crate::types::normalised_param_types(&func.parameters) == wanted
+                && Self::same_method_qualifiers(func, first)
+        })
+    }
+
+    /// The definition a call through the receiver would statically reach:
+    /// the receiver's own rows for the member where it declares any,
+    /// else the nearest ancestor's, each run through the overload
+    /// preference the caller passes in. `None` where no class on the
+    /// chain declares the member, so there is nothing to dispatch from,
+    /// and where the preference leaves more than one shape at the first
+    /// class declaring it, so the site cannot pick an overload.
+    fn statically_reached_definition<'a>(
+        named: &'a [FunctionInfo],
+        bases: &[crate::types::BaseClass],
+        receiver_type: &str,
+        arity: Option<u32>,
+        arg_types: Option<&[String]>,
+    ) -> Option<&'a FunctionInfo> {
+        let mut chain = vec![receiver_type.to_string()];
+        chain.extend(Self::transitive_ancestors(bases, receiver_type));
+        for class in chain {
+            let rows: Vec<&FunctionInfo> = named
+                .iter()
+                .filter(|func| {
+                    func.qualifier.as_deref().is_some_and(|qualifier| {
+                        crate::types::qualifier_matches_path(qualifier, &class)
+                    })
+                })
+                .collect();
+            let mut rows = Self::prefer_overload(rows, arity, arg_types);
+            if rows.is_empty() {
+                continue;
+            }
+            // Where the preference leaves more than one shape, the site
+            // cannot pick an overload, and an ancestor's row hides behind
+            // this level's overloads: there is no static target to expand
+            // from, so the call keeps the static answer.
+            if !Self::overload_shapes_agree(&rows) {
+                return None;
+            }
+            rows.sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            return Some(rows[0]);
+        }
+        None
+    }
+
+    /// Whether two rows spell the same trailing qualifiers: both sides
+    /// must spell them, so a null on either side never matches. Rows
+    /// that predate the column read null, and so does a row whose
+    /// declarator the extractor could not find; neither ever expands.
+    fn same_method_qualifiers(first: &FunctionInfo, second: &FunctionInfo) -> bool {
+        match (&first.method_qualifiers, &second.method_qualifiers) {
+            (Some(first), Some(second)) => first == second,
+            _ => false,
+        }
+    }
+
+    /// Whether the statically reached method dispatches virtually: its own
+    /// row spells it virtual, or an ancestor's row spells the same
+    /// signature virtual. The name alone is not enough: an overload set
+    /// can hold a virtual and a non-virtual side by side, and reaching
+    /// the non-virtual one observes no dynamic type. The inheritance is
+    /// derived here, at query time: storing it at extraction would leave
+    /// a stale bit behind when only the base's file is re-read.
+    ///
+    /// The same signature means the same parameter types and the same
+    /// trailing qualifiers: a `const` ancestor is not virtual for a call
+    /// the static target reaches without it.
+    fn dispatch_is_virtual(
+        named: &[FunctionInfo],
+        bases: &[crate::types::BaseClass],
+        static_ref: &FunctionInfo,
+    ) -> bool {
+        if static_ref.is_virtual {
+            return true;
+        }
+        let owner = static_ref.qualifier.as_deref().unwrap_or_default();
+        let mut chain = vec![owner.to_string()];
+        chain.extend(Self::transitive_ancestors(bases, owner));
+        let wanted = crate::types::normalised_param_types(&static_ref.parameters);
+        named.iter().any(|func| {
+            func.is_virtual
+                && crate::types::normalised_param_types(&func.parameters) == wanted
+                && Self::same_method_qualifiers(func, static_ref)
+                && func.qualifier.as_deref().is_some_and(|qualifier| {
+                    chain
+                        .iter()
+                        .any(|class| crate::types::qualifier_matches_path(qualifier, class))
+                })
+        })
+    }
+
+    /// Whether an addressed definition overrides the statically reached
+    /// one: the same normalised parameter types and the same trailing
+    /// qualifiers. An overload with a different shape hides rather than
+    /// overrides, so it never joins -- and whether it does depends only
+    /// on the two definitions, never on what the call site proves. A
+    /// top-level `const` on a by-value parameter is not part of the
+    /// shape, so it still overrides; a `const` method qualifier is, so
+    /// it hides instead. Both sides must spell their qualifiers: a null
+    /// on either side hides too, so rows predating the column keep the
+    /// static answer.
+    fn overrides_signature(func: &FunctionInfo, static_ref: &FunctionInfo) -> bool {
+        crate::types::normalised_param_types(&func.parameters)
+            == crate::types::normalised_param_types(&static_ref.parameters)
+            && Self::same_method_qualifiers(func, static_ref)
+    }
+
+    /// Whether two class spellings name the same class: the qualified
+    /// rule both ways, so a base written bare meets a qualifier written
+    /// with its namespaces (`Base` meets `ns::Base`). Suffix-only, so
+    /// `XBase` never meets `Base`.
+    fn class_spellings_match(first: &str, second: &str) -> bool {
+        crate::types::qualifier_matches_path(first, second)
+            || crate::types::qualifier_matches_path(second, first)
+    }
+
+    /// Every ancestor of the class, nearest first, walking the recorded
+    /// direct bases transitively. Spellings meet loosely: the child is
+    /// stored qualified while a base reads as written.
+    fn transitive_ancestors(bases: &[crate::types::BaseClass], class: &str) -> Vec<String> {
+        let mut ancestors = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(class.to_string());
+        let mut stack = vec![class.to_string()];
+        while let Some(current) = stack.pop() {
+            for row in bases
+                .iter()
+                .filter(|row| Self::class_spellings_match(&row.child, &current))
+            {
+                if seen.insert(row.base.clone()) {
+                    ancestors.push(row.base.clone());
+                    stack.push(row.base.clone());
+                }
+            }
+        }
+        ancestors
+    }
+
+    /// Whether `class` is a transitive subclass of `receiver`, walking the
+    /// recorded direct bases down. The receiver itself is not its own
+    /// subclass: its rows answer statically above.
+    fn is_transitive_subclass(
+        bases: &[crate::types::BaseClass],
+        receiver: &str,
+        class: &str,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(receiver.to_string());
+        let mut stack = vec![receiver.to_string()];
+        while let Some(current) = stack.pop() {
+            for row in bases
+                .iter()
+                .filter(|row| Self::class_spellings_match(&row.base, &current))
+            {
+                if Self::class_spellings_match(&row.child, class) {
+                    return true;
+                }
+                if seen.insert(row.child.clone()) {
+                    stack.push(row.child.clone());
+                }
+            }
+        }
+        false
     }
 
     /// The definitions a typed site reaches through its receiver's type.
@@ -10182,6 +10500,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }
     }
 
@@ -10511,6 +10831,7 @@ mod tests {
             arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
+            receiver_form: None,
         };
 
         db.insert_dispatch_sites(vec![
@@ -10620,6 +10941,7 @@ mod tests {
             arg_types: None,
             kind: DispatchKind::MemberArrow,
             target: None,
+            receiver_form: None,
         };
 
         db.insert_dispatch_sites(vec![site.clone()]).await.unwrap();
@@ -10752,6 +11074,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         };
         let other_definition = FunctionInfo {
             line_start: 4,
@@ -10776,6 +11100,8 @@ mod tests {
                 guard: None,
                 qualifier: None,
                 is_static: false,
+                is_virtual: false,
+                method_qualifiers: None,
             },
         ])
         .await
@@ -10855,6 +11181,8 @@ mod tests {
             guard: None,
             qualifier: None,
             is_static: false,
+            is_virtual: false,
+            method_qualifiers: None,
         }])
         .await
         .unwrap();

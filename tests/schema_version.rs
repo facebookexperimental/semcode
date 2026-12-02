@@ -282,6 +282,8 @@ async fn tables_written_before_the_key_columns_are_started_again() {
         guard: Some("defined(CONFIG_A)".to_string()),
         qualifier: None,
         is_static: false,
+        is_virtual: false,
+        method_qualifiers: None,
     }])
     .await
     .unwrap();
@@ -310,6 +312,8 @@ async fn tables_are_started_again_across_the_v12_bump() {
         guard: None,
         qualifier: Some("ns::Box".to_string()),
         is_static: false,
+        is_virtual: false,
+        method_qualifiers: None,
     }])
     .await
     .unwrap();
@@ -407,6 +411,8 @@ async fn tables_are_started_again_across_the_v12_bump() {
         guard: None,
         qualifier: Some("ns::Box".to_string()),
         is_static: false,
+        is_virtual: false,
+        method_qualifiers: None,
     }])
     .await
     .unwrap();
@@ -442,6 +448,8 @@ async fn a_real_v11_index_starts_functions_and_types_again() {
         guard: None,
         qualifier: None,
         is_static: false,
+        is_virtual: false,
+        method_qualifiers: None,
     }])
     .await
     .unwrap();
@@ -1016,4 +1024,147 @@ async fn an_old_dispatch_table_gains_null_arg_types_in_place() {
         .unwrap();
     assert_eq!(callers.len(), 1, "{callers:?}");
     assert_eq!(callers[0].caller_name, "gad", "{callers:?}");
+}
+
+#[tokio::test]
+async fn a_pre_hierarchy_index_answers_static_until_reextracted() {
+    // A version 17-shaped index holds no base rows and no receiver forms:
+    // `Base::v` is virtual, but nothing records that `Mid` derives from
+    // it. Under this build it answers statically; re-extracting fills the
+    // storage and the override set appears. A join that read absent
+    // storage as overrides would list the indirect caller under `Mid::v`
+    // before the re-extract.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("base.hpp"),
+        "struct Base {\n\tvirtual void v();\n};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("main.cpp"),
+        "#include \"base.hpp\"\n\
+         struct Mid : public Base {\n\
+         \tvoid v() override;\n\
+         };\n\
+         void Base::v() { (void)0; }\n\
+         void Mid::v() { (void)0; }\n\
+         void vbase()\n\
+         {\n\
+         \tBase *b = nullptr;\n\
+         \tb->v();\n\
+         }\n\
+         void vmid()\n\
+         {\n\
+         \tMid *m = nullptr;\n\
+         \tm->v();\n\
+         }\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "hierarchy fixture"]);
+
+    let git_sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(manager(repo).await);
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["cpp".to_string(), "hpp".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Control: the fresh index joins the indirect call to the override.
+    let callers = db.find_indirect_callers("Mid::v", &git_sha).await.unwrap();
+    let mut names: Vec<_> = callers.iter().map(|c| c.caller_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["vbase", "vmid"], "{callers:?}");
+
+    // Backdate the processed records to name the previous extractor, the
+    // way a version 17 index reads: same files and hashes, older reader.
+    // The "12" is the extractor this bump replaces; the grammar suffix
+    // comes from this build so the shape never drifts from the lockfile.
+    let current = extractor_version(Language::Cpp);
+    let previous = current.replacen(&format!("{EXTRACTOR_VERSION}+"), "12+", 1);
+    // Without the bump previous == current: the records stay current, the
+    // reopen below trusts them, and the staleness assert fails. That is the
+    // bug this test pins: only the bump makes these records stale.
+    let mut records: Vec<ProcessedFileRecord> = db.get_all_processed_files().await.unwrap();
+    assert!(!records.is_empty(), "the index recorded no files");
+    for record in &mut records {
+        record.extractor_version = Some(previous.clone());
+    }
+    db.mark_files_processed(records).await.unwrap();
+
+    // A version 17 index has no base table, no receiver form, and no
+    // virtual flag or qualifier column. Dropping them reaches the shape
+    // an older build leaves behind; the rows themselves stay.
+    db.connection()
+        .drop_table("base_classes", &[])
+        .await
+        .unwrap();
+    let dispatch = db
+        .connection()
+        .open_table("dispatch_sites")
+        .execute()
+        .await
+        .unwrap();
+    dispatch.drop_columns(&["receiver_form"]).await.unwrap();
+    let functions = db
+        .connection()
+        .open_table("functions")
+        .execute()
+        .await
+        .unwrap();
+    functions
+        .drop_columns(&["is_virtual", "method_qualifiers"])
+        .await
+        .unwrap();
+    drop(db);
+
+    // Reopening creates the base table empty and adds all three columns
+    // with nulls, keeping every row. The stale records refuse to trust
+    // the index until the tree is read again, and until then every
+    // answer is the static one.
+    let db = Arc::new(manager(repo).await);
+    assert!(
+        db.index_predates_reader().await.unwrap(),
+        "an index holding previous-extractor rows was taken for a current one"
+    );
+    let callers = db.find_indirect_callers("Base::v", &git_sha).await.unwrap();
+    let mut names: Vec<_> = callers.iter().map(|c| c.caller_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["vbase"], "{callers:?}");
+    let callers = db.find_indirect_callers("Mid::v", &git_sha).await.unwrap();
+    let mut names: Vec<_> = callers.iter().map(|c| c.caller_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["vmid"], "{callers:?}");
+
+    // Re-extracting refills the dropped storage, and the override set
+    // appears. Without the extractor bump the records would count as
+    // current, the files would be skipped, and this would stay static.
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["cpp".to_string(), "hpp".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db.find_indirect_callers("Mid::v", &git_sha).await.unwrap();
+    let mut names: Vec<_> = callers.iter().map(|c| c.caller_name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["vbase", "vmid"], "{callers:?}");
+    assert!(
+        !db.index_predates_reader().await.unwrap(),
+        "a re-extracted index still reads as stale"
+    );
 }
