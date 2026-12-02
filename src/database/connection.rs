@@ -4615,11 +4615,11 @@ impl DatabaseManager {
 
         let function_targets: HashSet<String> = function_names.iter().cloned().collect();
         let type_targets: HashSet<String> = type_names.iter().cloned().collect();
-        let mut function_referrers: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut function_referrers = HashMap::<String, HashSet<_>>::new();
         let mut type_referrers: HashMap<String, HashSet<String>> = HashMap::new();
         // Check overlay eligibility once before scanning. Capture modified and
-        // deleted paths together with the working-copy counts so both scans
-        // use the same overlay without holding the read lock. An overlay that
+        // deleted paths together with the working-copy counts so every lookup
+        // uses the same overlay without holding the read lock. An overlay that
         // may not answer for `git_sha` contributes nothing (see `with_workdir`).
         let (overlaid_paths, (workdir_function_counts, workdir_type_counts)) =
             self.with_workdir(git_sha, |index| {
@@ -4630,23 +4630,66 @@ impl DatabaseManager {
             });
         let git_manifest = self.git_manifest_cached(git_sha).await?;
 
-        if !git_manifest.is_empty() {
+        if !git_manifest.is_empty() && !function_targets.is_empty() {
+            // A file can define a name more than once (`#ifdef` arms, impl
+            // methods); query each name once.
+            let callees: Vec<String> = function_targets.iter().cloned().collect();
+            let mut batches = self
+                .call_edge_store
+                .query_callees(&callees)
+                .await?
+                .select(lancedb::query::Select::columns(&[
+                    "callee",
+                    "caller_name",
+                    "caller_file",
+                    "caller_line",
+                    "caller_file_hash",
+                ]))
+                .execute()
+                .await?;
+
+            let mut visible_hashes = HashMap::new();
+            while let Some(batch) = batches.try_next().await? {
+                let callees: &StringArray = super::get_column(&batch, "callee")?;
+                let names: &StringArray = super::get_column(&batch, "caller_name")?;
+                let paths: &StringArray = super::get_column(&batch, "caller_file")?;
+                let lines: &arrow::array::Int64Array = super::get_column(&batch, "caller_line")?;
+                let hashes: &StringArray = super::get_column(&batch, "caller_file_hash")?;
+
+                for row in 0..batch.num_rows() {
+                    let path = paths.value(row);
+                    if overlaid_paths.contains(path) {
+                        continue;
+                    }
+                    if !visible_hashes.contains_key(path) {
+                        visible_hashes.insert(path.to_string(), git_manifest.hash_of(path));
+                    }
+                    if visible_hashes[path].as_deref() != Some(hashes.value(row)) {
+                        continue;
+                    }
+                    // Plain and tagged edges both count by callee spelling.
+                    function_referrers
+                        .entry(callees.value(row).to_string())
+                        .or_default()
+                        .insert((
+                            path.to_string(),
+                            lines.value(row),
+                            names.value(row).to_string(),
+                        ));
+                }
+            }
+        }
+
+        if !git_manifest.is_empty() && !type_targets.is_empty() {
             let functions_table = self.connection.open_table("functions").execute().await?;
-            let relationship_filter = match (function_targets.is_empty(), type_targets.is_empty()) {
-                (false, false) => "calls IS NOT NULL OR types IS NOT NULL",
-                (false, true) => "calls IS NOT NULL",
-                (true, false) => "types IS NOT NULL",
-                (true, true) => unreachable!(),
-            };
             let mut batches = functions_table
                 .query()
-                .only_if(relationship_filter)
+                .only_if("types IS NOT NULL")
                 .select(lancedb::query::Select::Columns(vec![
                     "name".to_string(),
                     "file_path".to_string(),
                     "git_file_hash".to_string(),
                     "line_start".to_string(),
-                    "calls".to_string(),
                     "types".to_string(),
                 ]))
                 .execute()
@@ -4657,7 +4700,6 @@ impl DatabaseManager {
                 let paths: &StringArray = super::get_column(&batch, "file_path")?;
                 let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
                 let lines: &arrow::array::Int64Array = super::get_column(&batch, "line_start")?;
-                let calls: &StringArray = super::get_column(&batch, "calls")?;
                 let types: &StringArray = super::get_column(&batch, "types")?;
 
                 for row in 0..batch.num_rows() {
@@ -4674,17 +4716,6 @@ impl DatabaseManager {
                         lines.value(row),
                         names.value(row)
                     );
-                    if !calls.is_null(row) {
-                        let values = crate::database::parse_call_list(calls.value(row))?;
-                        for target in values {
-                            if function_targets.contains(&target) {
-                                function_referrers
-                                    .entry(target)
-                                    .or_default()
-                                    .insert(identity.clone());
-                            }
-                        }
-                    }
                     if !types.is_null(row) {
                         if let Ok(values) = serde_json::from_str::<Vec<String>>(types.value(row)) {
                             for target in values {
@@ -4700,49 +4731,47 @@ impl DatabaseManager {
                 }
             }
 
-            if !type_targets.is_empty() {
-                let types_table = self.connection.open_table("types").execute().await?;
-                let mut batches = types_table
-                    .query()
-                    .only_if("types IS NOT NULL")
-                    .select(lancedb::query::Select::Columns(vec![
-                        "name".to_string(),
-                        "file_path".to_string(),
-                        "git_file_hash".to_string(),
-                        "line".to_string(),
-                        "types".to_string(),
-                    ]))
-                    .execute()
-                    .await?;
+            let types_table = self.connection.open_table("types").execute().await?;
+            let mut batches = types_table
+                .query()
+                .only_if("types IS NOT NULL")
+                .select(lancedb::query::Select::Columns(vec![
+                    "name".to_string(),
+                    "file_path".to_string(),
+                    "git_file_hash".to_string(),
+                    "line".to_string(),
+                    "types".to_string(),
+                ]))
+                .execute()
+                .await?;
 
-                while let Some(batch) = batches.try_next().await? {
-                    let names: &StringArray = super::get_column(&batch, "name")?;
-                    let paths: &StringArray = super::get_column(&batch, "file_path")?;
-                    let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
-                    let lines: &arrow::array::Int64Array = super::get_column(&batch, "line")?;
-                    let types: &StringArray = super::get_column(&batch, "types")?;
+            while let Some(batch) = batches.try_next().await? {
+                let names: &StringArray = super::get_column(&batch, "name")?;
+                let paths: &StringArray = super::get_column(&batch, "file_path")?;
+                let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
+                let lines: &arrow::array::Int64Array = super::get_column(&batch, "line")?;
+                let types: &StringArray = super::get_column(&batch, "types")?;
 
-                    for row in 0..batch.num_rows() {
-                        let path = paths.value(row);
-                        if overlaid_paths.contains(path) {
-                            continue;
-                        }
-                        if git_manifest.hash_of(path).as_deref() != Some(hashes.value(row)) {
-                            continue;
-                        }
-                        if types.is_null(row) {
-                            continue;
-                        }
-                        let identity =
-                            format!("type:{}:{}:{}", path, lines.value(row), names.value(row));
-                        if let Ok(values) = serde_json::from_str::<Vec<String>>(types.value(row)) {
-                            for target in values {
-                                if type_targets.contains(&target) {
-                                    type_referrers
-                                        .entry(target)
-                                        .or_default()
-                                        .insert(identity.clone());
-                                }
+                for row in 0..batch.num_rows() {
+                    let path = paths.value(row);
+                    if overlaid_paths.contains(path) {
+                        continue;
+                    }
+                    if git_manifest.hash_of(path).as_deref() != Some(hashes.value(row)) {
+                        continue;
+                    }
+                    if types.is_null(row) {
+                        continue;
+                    }
+                    let identity =
+                        format!("type:{}:{}:{}", path, lines.value(row), names.value(row));
+                    if let Ok(values) = serde_json::from_str::<Vec<String>>(types.value(row)) {
+                        for target in values {
+                            if type_targets.contains(&target) {
+                                type_referrers
+                                    .entry(target)
+                                    .or_default()
+                                    .insert(identity.clone());
                             }
                         }
                     }
@@ -10680,22 +10709,36 @@ mod tests {
         ])
         .await
         .unwrap();
+        let caller_one = FunctionInfo {
+            name: "caller_one".to_string(),
+            file_path: "a.h".to_string(),
+            git_file_hash: a_hash,
+            line_start: 2,
+            line_end: 2,
+            return_type: "void".to_string(),
+            parameters: Vec::new(),
+            body: "void caller_one(void) { target(); ops->target(); }".to_string(),
+            calls: Some(vec![
+                "target".into(),
+                crate::types::CallEdge::Tagged {
+                    call: "target".to_string(),
+                    owner: "ops".to_string(),
+                },
+            ]),
+            types: Some(vec!["duplicate".to_string()]),
+            guard: None,
+            qualifier: None,
+            is_static: false,
+        };
+        let other_definition = FunctionInfo {
+            line_start: 4,
+            line_end: 4,
+            types: None,
+            ..caller_one.clone()
+        };
         db.insert_functions(vec![
-            FunctionInfo {
-                name: "caller_one".to_string(),
-                file_path: "a.h".to_string(),
-                git_file_hash: a_hash,
-                line_start: 2,
-                line_end: 2,
-                return_type: "void".to_string(),
-                parameters: Vec::new(),
-                body: "void caller_one(void) { target(); }".to_string(),
-                calls: Some(vec!["target".into()]),
-                types: Some(vec!["duplicate".to_string()]),
-                guard: None,
-                qualifier: None,
-                is_static: false,
-            },
+            caller_one,
+            other_definition,
             FunctionInfo {
                 name: "caller_two".to_string(),
                 file_path: "b.h".to_string(),
@@ -10730,7 +10773,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(function_counts["target"], 2);
+        assert_eq!(function_counts["target"], 3);
         assert_eq!(type_counts["duplicate"], 3);
 
         std::fs::write(
