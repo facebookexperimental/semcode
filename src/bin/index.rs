@@ -2428,6 +2428,31 @@ mod cli_round_trip_tests {
     use super::run_pipeline;
     use super::Args;
     use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    fn db_path(repo: &Path) -> PathBuf {
+        repo.join(".semcode.db")
+    }
+
+    fn parse_args(repo: &Path, extra: &[&str]) -> Args {
+        let db = db_path(repo);
+        let mut argv = vec![
+            "semcode-index",
+            "--source",
+            repo.to_str().unwrap(),
+            "--database",
+            db.to_str().unwrap(),
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).unwrap()
+    }
+
+    async fn open_db(repo: &Path) -> semcode::DatabaseManager {
+        let db = db_path(repo);
+        semcode::DatabaseManager::new(db.to_str().unwrap(), repo.to_string_lossy().into_owned())
+            .await
+            .unwrap()
+    }
 
     /// A fresh CLI build persists what it read with: build with
     /// `--extensions c --no-macros`, and the recorded options say so
@@ -2456,21 +2481,10 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
 
-        let args = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-            "--no-macros",
-        ])
-        .unwrap();
+        let args = parse_args(repo, &["--extensions", "c", "--no-macros"]);
         run_pipeline(args).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((vec!["c".to_string()], true))
@@ -2508,15 +2522,7 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
 
-        let args = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-            "--no-macros",
-        ])
-        .unwrap();
+        let args = parse_args(repo, &["--extensions", "c", "--no-macros"]);
         run_pipeline(args).await.unwrap();
 
         std::fs::write(repo.join("b.rs"), "fn rs_fn() -> i32 {\n\t1\n}\n").unwrap();
@@ -2529,14 +2535,10 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v3 adds rust"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let plain =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let plain = parse_args(repo, &[]);
         run_pipeline(plain).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((vec!["c".to_string()], true))
@@ -2572,15 +2574,8 @@ mod cli_round_trip_tests {
 
         // Restating the record's own flags on a range is agreement, not a
         // change: the guard must let it through.
-        let agree = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--git",
-            &format!("{sha}^..{sha}"),
-            "--no-macros",
-        ])
-        .unwrap();
+        let range = format!("{sha}^..{sha}");
+        let agree = parse_args(repo, &["--git", &range, "--no-macros"]);
         run_pipeline(agree).await.unwrap();
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
@@ -2616,30 +2611,14 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let wide = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c,rs",
-        ])
-        .unwrap();
+        let range = format!("{sha}^..{sha}");
+        let wide = parse_args(repo, &["--extensions", "c,rs"]);
         run_pipeline(wide).await.unwrap();
 
-        let scoped = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--git",
-            &format!("{sha}^..{sha}"),
-        ])
-        .unwrap();
+        let scoped = parse_args(repo, &["--git", &range]);
         run_pipeline(scoped).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((vec!["c".to_string(), "rs".to_string()], false)),
@@ -2648,16 +2627,7 @@ mod cli_round_trip_tests {
 
         // Flags that disagree with the build are refused on a range: the
         // range would mark files under options no later run reproduces.
-        let foreign = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-            "--git",
-            &format!("{sha}^..{sha}"),
-        ])
-        .unwrap();
+        let foreign = parse_args(repo, &["--extensions", "c", "--git", &range]);
         assert!(
             run_pipeline(foreign).await.is_err(),
             "a scoped range must not smuggle in a flag change"
@@ -2670,16 +2640,7 @@ mod cli_round_trip_tests {
 
         // The reader tests membership, not order: restating the build's
         // extensions in another order is agreement too.
-        let reordered = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "rs,c",
-            "--git",
-            &format!("{sha}^..{sha}"),
-        ])
-        .unwrap();
+        let reordered = parse_args(repo, &["--extensions", "rs,c", "--git", &range]);
         run_pipeline(reordered).await.unwrap();
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
@@ -2688,26 +2649,10 @@ mod cli_round_trip_tests {
 
         // Multiplicity is not membership either: a repeated flag still
         // agrees with the build it restates.
-        let dup = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c,rs,c",
-            "--git",
-            &format!("{sha}^..{sha}"),
-        ])
-        .unwrap();
+        let dup = parse_args(repo, &["--extensions", "c,rs,c", "--git", &range]);
         run_pipeline(dup).await.unwrap();
 
-        let standing = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-        ])
-        .unwrap();
+        let standing = parse_args(repo, &["--extensions", "c"]);
         run_pipeline(standing).await.unwrap();
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
@@ -2715,14 +2660,7 @@ mod cli_round_trip_tests {
             "the same flags on a standing run become the build"
         );
 
-        let widen = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c,rs",
-        ])
-        .unwrap();
+        let widen = parse_args(repo, &["--extensions", "c,rs"]);
         run_pipeline(widen).await.unwrap();
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
@@ -2763,21 +2701,10 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let narrow = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-            "--no-macros",
-        ])
-        .unwrap();
+        let narrow = parse_args(repo, &["--extensions", "c", "--no-macros"]);
         run_pipeline(narrow).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert!(
             db.find_function_git_aware("CMAC", &sha)
                 .await
@@ -2786,13 +2713,7 @@ mod cli_round_trip_tests {
             "no-macros build must skip the macro row"
         );
 
-        let clear = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-        ])
-        .unwrap();
+        let clear = parse_args(repo, &["--clear"]);
         run_pipeline(clear).await.unwrap();
 
         assert_eq!(
@@ -2837,33 +2758,15 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
         let old = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let narrow = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-            "--no-macros",
-        ])
-        .unwrap();
+        let narrow = parse_args(repo, &["--extensions", "c", "--no-macros"]);
         run_pipeline(narrow).await.unwrap();
 
         let head = semcode::git::get_git_sha(repo).unwrap().unwrap();
-        let commits = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--commits",
-            &format!("{old}..{head}"),
-        ])
-        .unwrap();
+        let range = format!("{old}..{head}");
+        let commits = parse_args(repo, &["--clear", "--commits", &range]);
         run_commits_only(commits).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             None,
@@ -2904,29 +2807,17 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_pipeline(build).await.unwrap();
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let bad = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--git",
-            "nosuch..alsonot",
-        ])
-        .unwrap();
+        let bad = parse_args(repo, &["--clear", "--git", "nosuch..alsonot"]);
         assert!(
             run_pipeline(bad).await.is_err(),
             "an unresolvable range must fail"
         );
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((semcode::file_extensions::default_extensions(), false)),
@@ -2942,8 +2833,7 @@ mod cli_round_trip_tests {
 
         // And a plain run after the failure resumes where the last good
         // build left off: the failure above wiped and rewrote nothing.
-        let resume =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let resume = parse_args(repo, &[]);
         run_pipeline(resume).await.unwrap();
         assert!(
             db.find_function_git_aware("f", &sha)
@@ -2986,8 +2876,7 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         let old = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_pipeline(build).await.unwrap();
 
         std::fs::write(
@@ -2999,33 +2888,22 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v2 adds macro"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let foreign = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--git",
-            &format!("{old}..{sha}"),
-            "--no-macros",
-        ])
-        .unwrap();
+        let range = format!("{old}..{sha}");
+        let foreign = parse_args(repo, &["--git", &range, "--no-macros"]);
         let error = run_pipeline(foreign).await.unwrap_err();
         assert!(
             error.to_string().contains("recorded build"),
             "the refusal must name the record: {error}"
         );
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((semcode::file_extensions::default_extensions(), false)),
             "a refused range must not touch the record"
         );
 
-        let plain =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let plain = parse_args(repo, &[]);
         run_pipeline(plain).await.unwrap();
         assert!(
             db.find_function_git_aware("CMAC3", &sha)
@@ -3127,8 +3005,7 @@ mod cli_round_trip_tests {
             remote: None,
         };
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_branch_indexing(build, vec![tip(&v1).into()], None)
             .await
             .unwrap();
@@ -3138,14 +3015,7 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v2"]);
         let v2 = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let foreign = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--extensions",
-            "c",
-        ])
-        .unwrap();
+        let foreign = parse_args(repo, &["--extensions", "c"]);
         let error = run_branch_indexing(foreign, vec![tip(&v2).into()], None)
             .await
             .unwrap_err();
@@ -3156,13 +3026,7 @@ mod cli_round_trip_tests {
 
         // Same for the macro half of the build: opting out on a range
         // would skip macro rows the record claims.
-        let macros = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--no-macros",
-        ])
-        .unwrap();
+        let macros = parse_args(repo, &["--no-macros"]);
         assert!(
             run_branch_indexing(macros, vec![tip(&v2).into()], None)
                 .await
@@ -3172,16 +3036,12 @@ mod cli_round_trip_tests {
             "a branch range must not smuggle in a macro opt-out either"
         );
 
-        let plain =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let plain = parse_args(repo, &[]);
         run_branch_indexing(plain, vec![tip(&v2).into()], None)
             .await
             .unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((semcode::file_extensions::default_extensions(), false)),
@@ -3221,29 +3081,17 @@ mod cli_round_trip_tests {
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "v1"]);
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_pipeline(build).await.unwrap();
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let bad = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--commits",
-            "nosuch..alsonot",
-        ])
-        .unwrap();
+        let bad = parse_args(repo, &["--clear", "--commits", "nosuch..alsonot"]);
         assert!(
             run_commits_only(bad).await.is_err(),
             "an unresolvable commits range must fail"
         );
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert_eq!(
             db.recorded_index_options().await.unwrap(),
             Some((semcode::file_extensions::default_extensions(), false)),
@@ -3294,8 +3142,7 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_pipeline(build).await.unwrap();
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
@@ -3314,25 +3161,9 @@ mod cli_round_trip_tests {
             "HEAD^5..HEAD",
         ] {
             let bad = if commits {
-                Args::try_parse_from([
-                    "semcode-index",
-                    "--source",
-                    repo.to_str().unwrap(),
-                    "--clear",
-                    "--commits",
-                    range,
-                ])
-                .unwrap()
+                parse_args(repo, &["--clear", "--commits", range])
             } else {
-                Args::try_parse_from([
-                    "semcode-index",
-                    "--source",
-                    repo.to_str().unwrap(),
-                    "--clear",
-                    "--git",
-                    range,
-                ])
-                .unwrap()
+                parse_args(repo, &["--clear", "--git", range])
             };
             let failed = if commits {
                 run_commits_only(bad).await.is_err()
@@ -3341,10 +3172,7 @@ mod cli_round_trip_tests {
             };
             assert!(failed, "an unresolvable from side must fail: {range}");
 
-            let db_path = semcode::process_database_path(None, Some(repo));
-            let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-                .await
-                .unwrap();
+            let db = open_db(repo).await;
             assert_eq!(
                 db.recorded_index_options().await.unwrap(),
                 Some((semcode::file_extensions::default_extensions(), false)),
@@ -3387,16 +3215,12 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         git(&["commit", "-q", "--allow-empty", "-m", "v2"]);
 
-        let build =
-            Args::try_parse_from(["semcode-index", "--source", repo.to_str().unwrap()]).unwrap();
+        let build = parse_args(repo, &[]);
         run_pipeline(build).await.unwrap();
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
         // Age the index: a stale mark and an older schema version.
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         db.mark_files_processed(vec![semcode::ProcessedFileRecord {
             file: "a.c".to_string(),
             git_sha: None,
@@ -3408,7 +3232,7 @@ mod cli_round_trip_tests {
         let options = lancedb::database::listing::ListingDatabaseOptions::builder()
             .data_storage_version(lancedb::connection::LanceFileVersion::V2_2)
             .build();
-        let connection = lancedb::connect(db_path.as_str())
+        let connection = lancedb::connect(db_path(repo).to_str().unwrap())
             .database_options(&options)
             .execute()
             .await
@@ -3435,20 +3259,10 @@ mod cli_round_trip_tests {
         .unwrap();
         table.add(vec![batch]).execute().await.unwrap();
 
-        let bad = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--git",
-            "nosuch..HEAD",
-        ])
-        .unwrap();
+        let bad = parse_args(repo, &["--clear", "--git", "nosuch..HEAD"]);
         assert!(run_pipeline(bad).await.is_err(), "a bad range must fail");
 
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert!(
             db.index_predates_reader().await.unwrap(),
             "the failed run must not migrate anything"
@@ -3499,21 +3313,10 @@ mod cli_round_trip_tests {
             format!("{sha}~..{sha}"),
             format!("{sha}^1..{sha}"),
         ] {
-            let root = Args::try_parse_from([
-                "semcode-index",
-                "--source",
-                repo.to_str().unwrap(),
-                "--clear",
-                "--git",
-                &range,
-            ])
-            .unwrap();
+            let root = parse_args(repo, &["--clear", "--git", &range]);
             run_pipeline(root).await.unwrap();
 
-            let db_path = semcode::process_database_path(None, Some(repo));
-            let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-                .await
-                .unwrap();
+            let db = open_db(repo).await;
             assert!(
                 db.find_function_git_aware("f", &sha)
                     .await
@@ -3551,21 +3354,10 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let shallow = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--git",
-            "HEAD~2..HEAD",
-        ])
-        .unwrap();
+        let shallow = parse_args(repo, &["--clear", "--git", "HEAD~2..HEAD"]);
         run_pipeline(shallow).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert!(
             db.find_function_git_aware("f", &sha)
                 .await
@@ -3603,21 +3395,11 @@ mod cli_round_trip_tests {
         git(&["commit", "-q", "-m", "v1"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let huge = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--git",
-            &format!("HEAD~{}..HEAD", usize::MAX),
-        ])
-        .unwrap();
+        let range = format!("HEAD~{}..HEAD", usize::MAX);
+        let huge = parse_args(repo, &["--clear", "--git", &range]);
         run_pipeline(huge).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert!(
             db.find_function_git_aware("f", &sha)
                 .await
@@ -3699,21 +3481,10 @@ mod cli_round_trip_tests {
         git(&["merge", "-q", "--no-ff", "side", "-m", "merge"]);
         let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
 
-        let range = Args::try_parse_from([
-            "semcode-index",
-            "--source",
-            repo.to_str().unwrap(),
-            "--clear",
-            "--git",
-            "HEAD^2~10..HEAD",
-        ])
-        .unwrap();
+        let range = parse_args(repo, &["--clear", "--git", "HEAD^2~10..HEAD"]);
         run_pipeline(range).await.unwrap();
 
-        let db_path = semcode::process_database_path(None, Some(repo));
-        let db = semcode::DatabaseManager::new(&db_path, repo.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let db = open_db(repo).await;
         assert!(
             db.find_function_git_aware("f", &sha)
                 .await
