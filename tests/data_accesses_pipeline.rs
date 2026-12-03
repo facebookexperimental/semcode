@@ -531,3 +531,53 @@ async fn mcp_find_data_accesses_empty_answer_says_so() {
         "empty answer says so:\n{reply}"
     );
 }
+
+/// `find_data_accesses` over stdio answers Python rows too: the tool
+/// path is language-neutral, and this pins it on a Python tree.
+#[tokio::test]
+async fn mcp_find_data_accesses_lists_python_touches() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("a.py"),
+        "class A:\n    def go(self):\n        return self.x\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "python fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let reply = mcp_tool_call(
+        dir.path(),
+        10,
+        "find_data_accesses",
+        serde_json::json!({"name": "x"}),
+    )
+    .await;
+    assert!(reply.contains("go"), "lists the caller:\n{reply}");
+    assert!(
+        reply.contains("Finding accesses of data x"),
+        "echoes the queried name:\n{reply}"
+    );
+}

@@ -497,8 +497,16 @@ a name alone does not name its struct, so resolution joins
 `container_type` against the `types` table at query time, the
 dispatch-sites pattern.
 
-**Coverage:** C `field_expression` nodes with a receiver,
-outside `sizeof`.
+**Coverage:** member access with a receiver in every language: C/C++
+`field_expression` outside `sizeof`, Rust `field_expression` outside
+method heads and tuple positions, Zig `field_expression` outside type
+positions, Python `attribute`. A call through a member reads it in C,
+C++, and Zig — `c->run(1)` files `run` as a read, since a call
+through a function-pointer field is indistinguishable from a method
+call. Rust and Python file no call-head rows: the method belongs to
+the call chain. A decorator's top expression is applied as a call the
+same way, and an annotation names a type, not data, so both file
+nothing in Python.
 
 **Schema:**
 ```
@@ -521,9 +529,18 @@ receiver_expr       (Utf8, nullable)     - Receiver as written
 - `container_base_type` and `container_field` are set together, and only
   when the receiver is one field step from a declared name
 - `access` is a closed vocabulary of three. A write through a compound
-  assignment (`+=`) or pre/post increment is a write. Only
-  `field_expression` nodes are visited, so increments of plain
-  variables contribute no rows
+  assignment (`+=`) or pre/post increment is a write. Only member-access
+  nodes are visited (`field_expression`, Python `attribute`), so
+  increments of plain variables contribute no rows
+- A container filter matches the qualified rule both ways: `Inner`
+  finds `n.Outer.Inner`, `Outer.Inner` finds it, and a more qualified
+  query meets a less qualified row; `uter.Inner` finds nothing
+- Python containers spell the class with its module, relative to the
+  indexed tree: a `self` in pkg/mod.py files under `pkg.mod.C`,
+  exactly as call edges spell it
+- A misread `type(self).f = v` files its rows with the receiver as
+  written (`(self)`): the rows stay untyped, so no container comes
+  out wrong
 
 **Indices:**
 - BTree on `name`, `container_type` and `caller_name`

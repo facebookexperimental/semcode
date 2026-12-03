@@ -2388,7 +2388,12 @@ pub async fn show_data_accesses_to_writer(
         .find_data_accesses_by_name_git_aware(name, git_sha)
         .await?;
     if let Some(container) = container {
-        found.retain(|access| access.container_type.as_deref() == Some(container));
+        found.retain(|access| {
+            access
+                .container_type
+                .as_deref()
+                .is_some_and(|stored| container_matches(container, stored))
+        });
     }
     let label = match container {
         Some(container) => format!("{container}::{name}"),
@@ -2450,6 +2455,21 @@ pub fn render_data_accesses(found: &[crate::types::DataAccess], name: &str, colo
     }
 
     out
+}
+
+/// Whether a container filter selects a stored container type: the
+/// qualified rule both ways, so a query written bare meets a row
+/// stored with its module (`Inner` meets `n.Outer.Inner`) and a query
+/// written with its module meets a row stored bare (`mod.Foo` meets
+/// `Foo`). Suffix-only, so `uter.Inner` never meets `Outer.Inner`.
+fn container_matches(filter: &str, stored: &str) -> bool {
+    dotted_suffix_match(filter, stored) || dotted_suffix_match(stored, filter)
+}
+
+/// Whether `path` names `name` on a dot boundary: equal, or ending in
+/// `.name`.
+fn dotted_suffix_match(name: &str, path: &str) -> bool {
+    !name.is_empty() && (path == name || path.ends_with(format!(".{name}").as_str()))
 }
 
 pub async fn show_data_accesses(

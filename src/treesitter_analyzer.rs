@@ -71,7 +71,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const DATA_ACCESS_REVISION_C: u32 = 0;
 pub const DATA_ACCESS_REVISION_CPP: u32 = 1;
 pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
-pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
+pub const DATA_ACCESS_REVISION_PYTHON: u32 = 1;
 pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -650,6 +650,22 @@ fn is_plain_name(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with(|c: char| c.is_numeric())
         && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// A plain or dotted name and nothing else: `Bar` or `mod.Foo`, but
+/// not `list[mod.Foo]` or an empty segment.
+fn is_dotted_path(text: &str) -> bool {
+    !text.is_empty() && text.split('.').all(is_plain_name)
+}
+
+/// Whether a resolved annotation names no class: `Any`, `object`, and
+/// a bare `Optional`, qualified by `typing` or not. A module's own
+/// member of the same spelling (`mod.Any`) still names its class.
+fn is_python_synonym(name: &str) -> bool {
+    matches!(
+        name,
+        "Any" | "object" | "Optional" | "typing.Any" | "typing.object" | "typing.Optional"
+    )
 }
 
 /// `base->field`, `base.field`, or a longer chain of them: the base and the
@@ -2145,17 +2161,31 @@ impl TreeSitterAnalyzer {
 
         // Call relationships are now embedded in function/macro JSON columns
 
-        // Field reads/writes need their own walk (C, C++, Rust, and Zig):
-        // the call-query extraction visits only call contexts, never
-        // assignments.
-        // Headers read as C++ take the C++ path.
+        // Field reads/writes need their own walk (C, C++, Rust, Python,
+        // and Zig): the call-query extraction visits only call contexts,
+        // never assignments.
+        // Headers read as C++ under `headers_as_cpp` take the C++ path.
         let data_accesses = if language == Language::C
             || language == Language::Cpp
             || language == Language::Rust
+            || language == Language::Python
             || language == Language::Zig
         {
             let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
-            Self::type_containers(tree.root_node(), source_code, &mut raw, language);
+            // The file's path for Python containers, so a `self`
+            // files under the same qualified spelling call edges use.
+            let python_file = if language == Language::Python {
+                Some(self.make_relative_path(file_path, source_root))
+            } else {
+                None
+            };
+            Self::type_containers(
+                tree.root_node(),
+                source_code,
+                &mut raw,
+                language,
+                python_file.as_deref(),
+            );
             self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
         } else {
             Vec::new()
@@ -4056,7 +4086,12 @@ impl TreeSitterAnalyzer {
         out: &mut Vec<RawDataAccess>,
     ) {
         let in_unevaluated = in_unevaluated || Self::is_unevaluated_operand(node, source, language);
-        if node.kind() == "field_expression" && !in_unevaluated {
+        // Python member access is `attribute`, not `field_expression`.
+        // The C `attribute` of the same spelling never matches: that
+        // arm runs on Python only.
+        let is_access_node = node.kind() == "field_expression"
+            || (language == Language::Python && node.kind() == "attribute");
+        if is_access_node && !in_unevaluated {
             if let Some(raw) = Self::classify_data_access(node, source, language) {
                 out.push(raw);
             }
@@ -4101,10 +4136,11 @@ impl TreeSitterAnalyzer {
         source: &str,
         language: Language,
     ) -> Option<RawDataAccess> {
-        // Zig names the member `member`; every other walked language
-        // names it `field`.
+        // Zig names the member `member` and Python names it
+        // `attribute`; every other walked language names it `field`.
         let field_node = match language {
             Language::Zig => node.child_by_field_name("member")?,
+            Language::Python => node.child_by_field_name("attribute")?,
             _ => node.child_by_field_name("field")?,
         };
         // A qualified name files under its leaf: `d.D::m` names `m`,
@@ -4154,21 +4190,60 @@ impl TreeSitterAnalyzer {
                 // `@"error"`), matching the types-table side.
                 (field_node, source[field_node.byte_range()].to_string())
             }
+            Language::Python => {
+                // A call head is a call, not data: `self.cb(1)` runs
+                // the method, and the call chain logs it. A decorator's
+                // top expression is applied as a call the same way, so
+                // it files nothing; anything deeper (`pkg.mod` under
+                // `@pkg.mod.deco`) still files its row. An annotation
+                // names a type, not data: anything under a `type` node
+                // files nothing.
+                if Self::is_python_call_head(node)
+                    || Self::is_python_decorator_head(node)
+                    || Self::is_python_type_position(node)
+                {
+                    return None;
+                }
+                (field_node, source[field_node.byte_range()].to_string())
+            }
             _ => (field_node, source[field_node.byte_range()].to_string()),
         };
         if name.is_empty() {
             return None;
         }
-        // Rust names the operand `value`, Zig `object`; C and C++ name
-        // it `argument`.
+        // Rust names the operand `value`, Zig `object`; Python names it
+        // `object`; C and C++ name it `argument`.
         let operand = match language {
             Language::Rust => "value",
-            Language::Zig => "object",
+            Language::Zig | Language::Python => "object",
             _ => "argument",
         };
         let argument = node.child_by_field_name(operand)?;
-        let access = Self::classify_data_position(node, source);
+        // Tree-sitter binds a leading `*` to the first name of the chain
+        // (`[*a.x]` parses with a `list_splat` object), so read through
+        // the splat to the inner expression: `*a.x` files as `a.x`
+        // wherever that shape appears.
+        let argument = if language == Language::Python && argument.kind() == "list_splat" {
+            argument.named_child(0)?
+        } else {
+            argument
+        };
+        let access = if language == Language::Python {
+            Self::classify_python_position(node)?
+        } else {
+            Self::classify_data_position(node, source)
+        };
         let mut receiver = collapse_whitespace(&source[argument.byte_range()]);
+        // Tree-sitter binds a leading `*` to the first name of a longer
+        // chain, so the object text of `*a.b.c` keeps its star: shed it
+        // and the row files as the chain it stars, typed through its
+        // base like any other chain. Python only — no other walked
+        // language stars a receiver.
+        if language == Language::Python {
+            receiver = receiver
+                .trim_start_matches(|c: char| c == '*' || c.is_whitespace())
+                .to_string();
+        }
         if receiver.chars().count() > 120 {
             receiver = format!("{}...", receiver.chars().take(120).collect::<String>());
         }
@@ -4415,6 +4490,171 @@ impl TreeSitterAnalyzer {
         }
     }
 
+    /// Whether this Python `attribute` node is the function a call runs:
+    /// `self.cb(1)` names the method the chain logs, not data. A
+    /// parenthesized head calls all the same: `(self.cb)(1)`.
+    fn is_python_call_head(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "parenthesized_expression" {
+                current = parent;
+                continue;
+            }
+            return parent.kind() == "call"
+                && parent
+                    .child_by_field_name("function")
+                    .is_some_and(|head| head == current);
+        }
+        false
+    }
+
+    /// Whether this Python `attribute` node is a decorator's top
+    /// expression: `@pkg.mod.deco` applies `deco` as a call, so the top
+    /// files nothing; anything deeper (`pkg.mod`) still files its row.
+    fn is_python_decorator_head(node: tree_sitter::Node) -> bool {
+        node.parent()
+            .is_some_and(|parent| parent.kind() == "decorator")
+    }
+
+    /// Whether this Python `attribute` node sits inside an annotation:
+    /// `p: mod.Foo`, `-> typing.Optional[int]`, and `type X = a.B` all
+    /// wrap the annotation in a `type` node, and a type names no data.
+    /// A `type` node under a misread alias is not one (see below).
+    fn is_python_type_position(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "type" && !Self::is_misparsed_alias_type(parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Whether a `type` node belongs to a `type X = ...` alias the
+    /// grammar misread: a real alias names a plain identifier — or a
+    /// generic one (`type X[T] = ...`) — on the left, while
+    /// `type(self).f = v` parses with an attribute left. The misparse
+    /// is a real assignment of a real value: neither side names a type.
+    fn is_misparsed_alias_type(type_node: tree_sitter::Node) -> bool {
+        let Some(alias) = type_node.parent() else {
+            return false;
+        };
+        if alias.kind() != "type_alias_statement" {
+            return false;
+        }
+        alias.child_by_field_name("left").is_some_and(|left| {
+            if left.kind() != "type" {
+                return true;
+            }
+            let Some(inner) = left.named_child(0) else {
+                return false;
+            };
+            if inner.kind() == "identifier" {
+                return false;
+            }
+            if inner.kind() == "generic_type"
+                && inner
+                    .named_child(0)
+                    .is_some_and(|head| head.kind() == "identifier")
+            {
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Read, write, or nothing for one Python `attribute` node: the
+    /// node's position in its statement decides. Target position climbs
+    /// through anything that only groups targets — pattern containers
+    /// (`pattern_list`, `tuple_pattern`, `list_pattern`,
+    /// `list_splat_pattern`), plain groups (`tuple`, `list`,
+    /// `expression_list`), splats (`list_splat`), parentheses, and the
+    /// `type` nodes of a misread alias — and the boundary node then
+    /// decides: a target boundary writes, a value boundary reads.
+    /// Anything else — a subscript, a call argument, the object of a
+    /// longer chain — reads. A bare `a.b.c: T` files nothing: the
+    /// annotation assigns nothing, so the valueless left is not a write
+    /// either.
+    fn classify_python_position(node: tree_sitter::Node) -> Option<AccessKind> {
+        let mut current = node;
+        loop {
+            let parent = current.parent()?;
+            match parent.kind() {
+                "parenthesized_expression"
+                | "pattern_list"
+                | "tuple_pattern"
+                | "list_pattern"
+                | "list_splat_pattern"
+                | "tuple"
+                | "list"
+                | "expression_list"
+                | "list_splat"
+                | "type" => {
+                    current = parent;
+                }
+                // `del self.z` deletes `z`: a write. Deleting an entry
+                // reads the container instead (`del d[k]` reads `d`),
+                // exactly as storing one does.
+                "delete_statement" => return Some(AccessKind::Write),
+                // `with open(p) as self.fh` binds `fh`: a write.
+                "as_pattern_target" => return Some(AccessKind::Write),
+                // `a.x = v` and `a.x = b.y = v` write their lefts; a
+                // bare `a.b.c: T` assigns nothing and files nothing.
+                "assignment" => {
+                    return match (
+                        parent
+                            .child_by_field_name("left")
+                            .is_some_and(|left| left == current),
+                        parent.child_by_field_name("right").is_some(),
+                    ) {
+                        (true, true) => Some(AccessKind::Write),
+                        (true, false) => None,
+                        (false, _) => Some(AccessKind::Read),
+                    };
+                }
+                // `self.x += 1` writes `x` once: the compound form
+                // assigns its left exactly like the plain form does.
+                "augmented_assignment" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                // `for self.i in ...` binds `i`: a write, and so does a
+                // comprehension target (`[y for a.b in z]`).
+                "for_statement" | "for_in_clause" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                // A misread `type(self).f = v` assigns its left like an
+                // assignment does; a real alias never reaches here (its
+                // left is an identifier and its right stays a type).
+                "type_alias_statement" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                _ => return Some(AccessKind::Read),
+            }
+        }
+    }
+
     /// Attribute collected data accesses to their functions: the
     /// innermost function whose line range holds the site, `""` at
     /// file scope (static initializers) and inside macro bodies the
@@ -4473,6 +4713,7 @@ impl TreeSitterAnalyzer {
         source: &str,
         sites: &mut [RawDataAccess],
         language: Language,
+        python_file: Option<&str>,
     ) {
         if sites.is_empty() {
             return;
@@ -4480,6 +4721,11 @@ impl TreeSitterAnalyzer {
 
         let file_scope = if language == Language::Zig {
             Self::zig_file_scope_types(root, source)
+        } else if language == Language::Python {
+            // Module-level names type nothing: a module name rebinds
+            // freely and its provenance is an import, so every
+            // module-level receiver stays untyped.
+            HashMap::new()
         } else {
             Self::declared_types_in(root, source, true)
         };
@@ -4487,6 +4733,8 @@ impl TreeSitterAnalyzer {
         let mut scopes: Vec<AccessScope> = Vec::new();
         if language == Language::Rust {
             Self::rust_access_scopes(root, source, &mut scopes);
+        } else if language == Language::Python {
+            Self::python_access_scopes(root, source, &mut scopes, python_file);
         } else if language == Language::Zig {
             Self::zig_access_scopes(root, source, &mut scopes);
         } else {
@@ -4529,10 +4777,11 @@ impl TreeSitterAnalyzer {
             };
 
             // A site belongs to its narrowest enclosing function: Rust
-            // nests functions and impls inside functions. C, C++, and
-            // Zig keep the first enclosing scope so their rows stay as
-            // they are.
-            let scope = if language == Language::Rust {
+            // nests functions and impls inside functions, and Python
+            // nests functions in functions and classes. C, C++, and Zig
+            // keep the first enclosing scope so their rows stay as they
+            // are.
+            let scope = if language == Language::Rust || language == Language::Python {
                 scopes
                     .iter()
                     .filter(|(start, end, _, _)| {
@@ -4632,6 +4881,351 @@ impl TreeSitterAnalyzer {
             true
         };
         preorder_prune(root, &mut visit);
+    }
+
+    /// One scope per Python function: the parameters and annotated
+    /// locals the body declares, with the first parameter bound to the
+    /// enclosing class in call-edge spelling (`pkg.mod.C`, with
+    /// `<locals>` for classes defined in functions). The scope covers
+    /// the body block alone: defaults and decorators evaluate in the
+    /// enclosing scope, so they must not see it. A site belongs to its
+    /// narrowest enclosing function: methods nest in classes, and
+    /// functions nest in functions.
+    fn python_access_scopes(
+        root: tree_sitter::Node,
+        source: &str,
+        scopes: &mut Vec<AccessScope>,
+        file: Option<&str>,
+    ) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "function_definition" {
+                return true;
+            }
+            let declared = Self::python_declared_types_in(node, source, file);
+            // No body node: fall back to the function span. Valid code
+            // always has a block.
+            let (start, end) = node
+                .child_by_field_name("body")
+                .map(|block| (block.start_byte(), block.end_byte()))
+                .unwrap_or((node.start_byte(), node.end_byte()));
+            scopes.push((start, end, declared, None));
+            true
+        };
+        preorder_prune(root, &mut visit);
+    }
+
+    /// One declaration into a scope map: a name declared twice with
+    /// different types says nothing about which one a use refers to,
+    /// so the conflict sticks — a third declaration never revives it.
+    fn insert_declared(typed: &mut HashMap<String, Option<String>>, name: String, ty: String) {
+        if name.is_empty() {
+            return;
+        }
+        match typed.get(&name) {
+            Some(Some(known)) if *known != ty => {
+                typed.insert(name, None);
+            }
+            Some(_) => {}
+            None => {
+                typed.insert(name, Some(ty));
+            }
+        }
+    }
+
+    /// The parameter and annotated-local types one Python function
+    /// declares, in one map over the body block. Only annotations
+    /// state types: an unannotated parameter or local binds nothing.
+    /// `*args` and `**kwargs` bind nothing even when annotated — the
+    /// annotation describes the packed items, not the tuple. `self` names the
+    /// enclosing class, and so does the first parameter of a classmethod
+    /// whatever its spelling; a staticmethod's first parameter is an
+    /// ordinary parameter, and any other spelling in a plain method
+    /// (`this`, `s`) binds nothing. A `self` in a function nested in a
+    /// function is not the instance and binds nothing either.
+    fn python_declared_types_in(
+        node: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+    ) -> HashMap<String, Option<String>> {
+        // Whether this function is a method: a class between the
+        // function and the module means the first parameter is the
+        // instance. Decorated definitions are transparent; crossing a
+        // function boundary means a nested function. The spelling comes
+        // from the same qualifier call edges use, so a class defined
+        // in a function carries its `<locals>` path.
+        let mut is_method = false;
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                "decorated_definition" => {}
+                "class_definition" => {
+                    is_method = true;
+                }
+                "function_definition" | "module" => break,
+                _ => {}
+            }
+            current = parent;
+        }
+        let class_name = if is_method {
+            file.and_then(|file| Self::python_owner_qualifier(node, source, file))
+        } else {
+            None
+        };
+
+        // `staticmethod`/`classmethod`, by their plain or dotted
+        // spelling. A called decorator (`@staticmethod()`) is not one.
+        let mut is_static = false;
+        let mut is_classmethod = false;
+        if let Some(decorated) = node
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+        {
+            let mut cursor = decorated.walk();
+            for child in decorated.children(&mut cursor) {
+                if child.kind() != "decorator" {
+                    continue;
+                }
+                let text = source[child.byte_range()]
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim();
+                if text == "staticmethod" || text.ends_with(".staticmethod") {
+                    is_static = true;
+                }
+                if text == "classmethod" || text.ends_with(".classmethod") {
+                    is_classmethod = true;
+                }
+            }
+        }
+
+        let mut typed: HashMap<String, Option<String>> = HashMap::new();
+        let mut first_name: Option<String> = None;
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            let mut first = true;
+            let mut cursor = parameters.walk();
+            for child in parameters.named_children(&mut cursor) {
+                // An annotated splat still binds nothing; it still uses up
+                // the first-parameter slot.
+                let splat =
+                    matches!(
+                        child.kind(),
+                        "list_splat_pattern" | "dictionary_splat_pattern"
+                    ) || (matches!(child.kind(), "typed_parameter" | "typed_default_parameter")
+                        && child.named_child(0).is_some_and(|inner| {
+                            matches!(
+                                inner.kind(),
+                                "list_splat_pattern" | "dictionary_splat_pattern"
+                            )
+                        }));
+                let name_node = match child.kind() {
+                    "identifier" => Some(child),
+                    "default_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("name")
+                    }
+                    "typed_parameter" => child.named_child(0),
+                    _ => None,
+                };
+                let name = name_node
+                    .filter(|name| name.kind() == "identifier")
+                    .map(|name| source[name.byte_range()].to_string());
+                if first {
+                    first_name = if splat { None } else { name.clone() };
+                    first = false;
+                }
+                if splat {
+                    continue;
+                }
+                let Some(name) = name else { continue };
+                let type_node = match child.kind() {
+                    "typed_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("type")
+                    }
+                    _ => None,
+                };
+                if let Some(type_node) = type_node {
+                    if let Some(ty) = Self::python_type_name(type_node, source) {
+                        Self::insert_declared(&mut typed, name, ty);
+                    }
+                }
+            }
+        }
+
+        // The instance (or the class) needs no annotation: `self`, and
+        // a classmethod's first parameter, name the enclosing class. An
+        // explicit annotation still wins.
+        match (class_name, first_name) {
+            (Some(class), Some(first))
+                if is_method && !is_static && (is_classmethod || first == "self") =>
+            {
+                typed.entry(first).or_insert(Some(class));
+            }
+            _ => {}
+        }
+
+        // Annotated locals (`x: Foo = ...`) join the parameters in the
+        // body-block scope, never into a nested function or class:
+        // those have their own scopes.
+        let mut visit = |site: tree_sitter::Node| -> bool {
+            if matches!(
+                site.kind(),
+                "function_definition" | "class_definition" | "lambda"
+            ) {
+                return false;
+            }
+            if site.kind() == "assignment" {
+                if let (Some(left), Some(type_node)) = (
+                    site.child_by_field_name("left"),
+                    site.child_by_field_name("type"),
+                ) {
+                    if left.kind() == "identifier" {
+                        if let Some(ty) = Self::python_type_name(type_node, source) {
+                            Self::insert_declared(
+                                &mut typed,
+                                source[left.byte_range()].to_string(),
+                                ty,
+                            );
+                        }
+                    }
+                }
+            }
+            true
+        };
+        if let Some(block) = node.child_by_field_name("body") {
+            preorder_prune(block, &mut visit);
+        }
+        typed
+    }
+
+    /// Whether an annotation head names `Optional`: bare or dotted,
+    /// so `Optional[X]`, `typing.Optional[X]`, and the `generic_type`
+    /// form all strip alike.
+    fn is_optional_name(node: tree_sitter::Node, source: &str) -> bool {
+        match node.kind() {
+            "identifier" => &source[node.byte_range()] == "Optional",
+            "attribute" => node
+                .child_by_field_name("attribute")
+                .is_some_and(|attr| &source[attr.byte_range()] == "Optional"),
+            _ => false,
+        }
+    }
+
+    /// The class an annotation names, if it names exactly one:
+    /// identifiers and dotted paths as written (`mod.Foo`), strings by
+    /// their contents when the contents name a plain or dotted path
+    /// (`"Bar"`), `Optional[X]` by `X` in every spelling (`Optional`,
+    /// `typing.Optional`, `X | None`). Every representation funnels
+    /// through one no-binding check, so quoted synonyms (`"Any"`) and
+    /// synonyms under `Optional` stay unknown exactly like their
+    /// unquoted forms. Anything else — other subscripts, other unions,
+    /// calls, operators — states no single type and gives nothing.
+    fn python_type_name(node: tree_sitter::Node, source: &str) -> Option<String> {
+        let name = Self::python_type_name_inner(node, source)?;
+        if is_python_synonym(&name) {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn python_type_name_inner(node: tree_sitter::Node, source: &str) -> Option<String> {
+        match node.kind() {
+            "type" => {
+                let inner = node.named_child(0)?;
+                Self::python_type_name_inner(inner, source)
+            }
+            "identifier" | "dotted_name" => Some(collapse_whitespace(&source[node.byte_range()])),
+            "attribute" => {
+                let object = node.child_by_field_name("object")?;
+                let field = node.child_by_field_name("attribute")?;
+                if field.kind() != "identifier" {
+                    return None;
+                }
+                let base = Self::python_type_name_inner(object, source)?;
+                Some(format!("{base}.{}", &source[field.byte_range()]))
+            }
+            "string" => {
+                let text = source[node.byte_range()].trim();
+                let unquoted = text
+                    .strip_prefix("\"\"\"")
+                    .and_then(|text| text.strip_suffix("\"\"\""))
+                    .or_else(|| {
+                        text.strip_prefix('"')
+                            .and_then(|text| text.strip_suffix('"'))
+                    })
+                    .or_else(|| {
+                        text.strip_prefix("'''")
+                            .and_then(|text| text.strip_suffix("'''"))
+                    })
+                    .or_else(|| {
+                        text.strip_prefix('\'')
+                            .and_then(|text| text.strip_suffix('\''))
+                    })?;
+                // A forward reference names a class: anything else
+                // (`"list[mod.Foo]"`) is not a single type.
+                if is_dotted_path(unquoted) {
+                    Some(unquoted.to_string())
+                } else {
+                    None
+                }
+            }
+            "subscript" => {
+                let value = node.child_by_field_name("value")?;
+                if !Self::is_optional_name(value, source) {
+                    return None;
+                }
+                let inner = node.child_by_field_name("subscript")?;
+                if inner.kind() == "tuple" {
+                    return None;
+                }
+                Self::python_type_name_inner(inner, source)
+            }
+            // A bare `Optional[X]` is a `generic_type`, not a
+            // subscript: the name rides beside a `type_parameter` list.
+            "generic_type" => {
+                let mut cursor = node.walk();
+                let mut children = node.named_children(&mut cursor);
+                let name = children.next()?;
+                if !Self::is_optional_name(name, source) {
+                    return None;
+                }
+                let args = children.next()?;
+                if children.next().is_some() || args.kind() != "type_parameter" {
+                    return None;
+                }
+                let mut cursor = args.walk();
+                let mut types = args.named_children(&mut cursor);
+                let single = types.next()?;
+                if types.next().is_some() {
+                    return None;
+                }
+                Self::python_type_name_inner(single, source)
+            }
+            // `X | None` is a `binary_operator`: the `None` side drops
+            // out and the other side decides. Any other union stays
+            // untyped.
+            "binary_operator" => {
+                let mut cursor = node.walk();
+                if !node
+                    .children(&mut cursor)
+                    .any(|child| !child.is_named() && &source[child.byte_range()] == "|")
+                {
+                    return None;
+                }
+                let left = node.child_by_field_name("left")?;
+                let right = node.child_by_field_name("right")?;
+                let is_none = |side: tree_sitter::Node| {
+                    side.kind() == "none" && &source[side.byte_range()] == "None"
+                };
+                if is_none(right) {
+                    Self::python_type_name_inner(left, source)
+                } else if is_none(left) {
+                    Self::python_type_name_inner(right, source)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Names declared at Zig file scope: identifier-left declarations
@@ -5146,6 +5740,10 @@ impl TreeSitterAnalyzer {
             Language::Cpp => Self::is_c_keyword(name) || Self::is_cpp_keyword(name),
             Language::Rust => Self::is_rust_keyword(name),
             Language::Zig => Self::is_zig_keyword(name),
+            // The Python filter is empty: hard keywords cannot parse as
+            // attribute names, and soft keywords (`match`, `case`,
+            // `type`) are legal attribute names (`obj.match` files).
+            Language::Python => false,
             _ => Self::is_c_keyword(name),
         }
     }
