@@ -65,7 +65,7 @@ line_end            (Int64, NOT NULL)    - Ending line number
 return_type         (Utf8, NOT NULL)     - Function return type
 parameters          (Utf8, NOT NULL)     - JSON-encoded parameter list
 body_hash           (Utf8, nullable)     - Blake3 hash referencing content table as hex string (nullable for empty bodies)
-calls               (Utf8, nullable)     - JSON array mixing plain callee spellings and tagged edges carrying the enclosing scope
+calls               (Utf8, nullable)     - JSON array mixing plain callee spellings and tagged edges carrying the enclosing scope, or for Python a proven receiver type; a same-file construction adds its `__init__` edge beside the bare class name
                                    (`"get"`, `{"call":"get","owner":"ns::Box"}`)
 types               (Utf8, nullable)     - JSON array of type names used by this function
 guard               (Utf8, NOT NULL)     - Preprocessor arm holding the definition, "" at file scope
@@ -484,6 +484,35 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
   lookup and so cannot happen while parsing
 - A site is keyed by `(file_path, git_file_hash, byte_start, target)`, so
   re-indexing unchanged content merges rather than duplicates
+- Python member calls whose receiver the file proves never reach this
+  table: they file as tagged call edges against the proven owner
+  instead. Anything unproven stays a
+  row here, with `receiver_type` empty. `self` and `cls` prove the
+  enclosing class; annotations, constructor writes, same-file
+  constructions, and clean module bindings prove the rest — a
+  constructor copies a module-proven name the same way a reader does;
+  any rebinding the timeline cannot order unproves again. Owners
+  proven from same-file classes record qualified, so the edge
+  meets its definition; as-written spellings bridge at query
+  time on the dot boundary below, which can meet more than one
+  definition when two classes share the bare name
+- A Python owner path matches a stored qualifier on a dot boundary
+  both ways: `Helper` finds `pkg.mod.Helper` and back, while
+  `other.Helper` finds neither
+- Two documented imprecisions, counted over CPython 3.12's stdlib
+  (1,866 files, 61,767 functions) by matching shapes, so each count
+  is an exposure bound, not confirmed misproofs. A factory head read
+  in a loop body and rebound by a later body statement, with no
+  straight-line binding in the function, proves through the class
+  table what a later iteration rebinds: 257 reads in 92 functions.
+  Rebindings through the loop target are covered instead — the
+  target stamps unknown, so the head kill shadows (24 more reads in
+  15 functions). A member-call receiver whose in-function binding
+  reads a loop-rebound name, where no kill touches the receiver
+  itself, proves through a value a later write changes: 173 sites
+  in 84 functions. Nonlocal-derived copies are covered — the kills
+  land before the walks, so copies see them (4 more sites in
+  4 functions)
 
 **Indices:**
 - BTree on `member`, `target` and `caller_name`

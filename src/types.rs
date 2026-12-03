@@ -295,6 +295,34 @@ pub fn target_owner_matches(target: &str, receiver: &str) -> bool {
     !owner_last.is_empty() && !receiver_last.is_empty() && owner_last == receiver_last
 }
 
+/// Whether a dot-spelled owner path addresses a stored Python
+/// qualifier: an annotation spells the class as written (`Helper`,
+/// `mod.Foo`), while the definition files under its module
+/// (`pkg.mod.Helper`). Either side matches the other where it ends with it on
+/// a dot boundary, so a short spelling reaches its definition but a
+/// different module's same-named class never answers for it. Empty
+/// segments match nothing: `..` is a misread, not a path.
+pub fn python_qualifier_matches_path(qualifier: &str, path: &str) -> bool {
+    if qualifier.is_empty() || path.is_empty() {
+        return false;
+    }
+    if qualifier == path {
+        return true;
+    }
+    // Degenerate dot spellings never match, whichever side is longer.
+    if qualifier.split('.').any(str::is_empty) || path.split('.').any(str::is_empty) {
+        return false;
+    }
+    dotted_suffix_match(qualifier, path) || dotted_suffix_match(path, qualifier)
+}
+
+/// Whether `path` names `name` on a dot boundary: equal, or ending in
+/// `.name`. One direction; callers that match both ways compose two
+/// calls. Shared with the container filter in callchain.rs.
+pub(crate) fn dotted_suffix_match(name: &str, path: &str) -> bool {
+    !name.is_empty() && (path == name || path.ends_with(format!(".{name}").as_str()))
+}
+
 /// Whether a stored qualifier is what a spelled owner path addresses.
 ///
 /// The stored path is the file's module plus its inline owners, which a
@@ -2441,5 +2469,30 @@ mod ambiguity_note_tests {
         };
         let note = chosen.ambiguity_note(Surface::Repl).unwrap();
         assert!(!note.contains("one definition per architecture"), "{note}");
+    }
+}
+
+#[cfg(test)]
+mod python_qualifier_tests {
+    use super::python_qualifier_matches_path as matches;
+
+    #[test]
+    fn dotted_suffix_matches_both_ways() {
+        assert!(matches("test.Helper", "Helper"));
+        assert!(matches("pkg.mod.Foo", "mod.Foo"));
+        assert!(matches("mod.Foo", "pkg.mod.Foo"));
+        assert!(matches("test.Box", "test.Box"));
+    }
+
+    #[test]
+    fn dotted_mismatch_matches_nothing() {
+        assert!(!matches("other.Helper", "pkg.mod.Helper"));
+        assert!(!matches("pkg.mod.Helper", "other.Helper"));
+        assert!(!matches("xHelper", "Helper"));
+        assert!(!matches("Helper", "Help"));
+        assert!(!matches("", "Helper"));
+        assert!(!matches("test.Helper", ""));
+        assert!(!matches("a..b", "b"));
+        assert!(!matches(".Helper", "Helper"));
     }
 }

@@ -2463,13 +2463,8 @@ pub fn render_data_accesses(found: &[crate::types::DataAccess], name: &str, colo
 /// written with its module meets a row stored bare (`mod.Foo` meets
 /// `Foo`). Suffix-only, so `uter.Inner` never meets `Outer.Inner`.
 fn container_matches(filter: &str, stored: &str) -> bool {
-    dotted_suffix_match(filter, stored) || dotted_suffix_match(stored, filter)
-}
-
-/// Whether `path` names `name` on a dot boundary: equal, or ending in
-/// `.name`.
-fn dotted_suffix_match(name: &str, path: &str) -> bool {
-    !name.is_empty() && (path == name || path.ends_with(format!(".{name}").as_str()))
+    crate::types::dotted_suffix_match(filter, stored)
+        || crate::types::dotted_suffix_match(stored, filter)
 }
 
 pub async fn show_data_accesses(

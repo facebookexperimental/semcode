@@ -1249,3 +1249,27 @@ async fn a_pre_hierarchy_index_answers_static_until_reextracted() {
         "a re-extracted index still reads as stale"
     );
 }
+
+/// The recorded extractor strings, spelled out: any change to the
+/// format, a grammar, or a revision re-reads that language's files, so
+/// every change arrives here deliberately. The per-language revision
+/// keeps its historical `da.N` token: renaming it would invalidate
+/// every indexed file, which is what this pin guards against.
+#[test]
+fn extractor_versions_record_whole_file_extraction() {
+    let shared = semcode::EXTRACTOR_VERSION;
+    let cases = [
+        (Language::C, "c-0.24.2", 0),
+        (Language::Cpp, "cpp-0.23.4", 1),
+        (Language::Python, "python-0.25.0", 2),
+        (Language::Rust, "rust-0.24.2", 1),
+        (Language::Zig, "zig-1.1.2", 1),
+    ];
+    for (language, grammar, revision) in cases {
+        assert_eq!(
+            extractor_version(language),
+            format!("{shared}+tree-sitter-{grammar}+da.{revision}"),
+            "{language:?}"
+        );
+    }
+}

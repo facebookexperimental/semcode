@@ -846,8 +846,8 @@ async fn python_da_revision_bump_rereads_only_python() {
         "one C row before the downgrade"
     );
 
-    // Back to da.0: the old extractor read a.py and filed no Python
-    // rows, and the record says so.
+    // Back to da.1: the D1 extractor read a.py and filed its access
+    // rows but no call-receiver edges, and the record says so.
     let table = db
         .connection()
         .open_table("data_accesses")
@@ -865,7 +865,7 @@ async fn python_da_revision_bump_rereads_only_python() {
         .extractor_version
         .as_ref()
         .unwrap()
-        .replace("+da.1", "+da.0");
+        .replace("+da.2", "+da.1");
     assert_ne!(
         old_version,
         py_record.extractor_version.as_ref().unwrap().as_str(),

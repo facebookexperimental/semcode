@@ -3948,6 +3948,8 @@ impl DatabaseManager {
                     for func in remaining {
                         if func.qualifier.as_deref().is_some_and(|qualifier| {
                             crate::types::qualifier_matches_path(qualifier, rest)
+                                || (func.file_path.ends_with(".py")
+                                    && crate::types::python_qualifier_matches_path(qualifier, rest))
                         }) {
                             hit.push(func);
                         } else {
