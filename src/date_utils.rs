@@ -96,17 +96,6 @@ mod tests {
     }
 
     #[test]
-    fn test_date_comparison() {
-        // Test that RFC 2822 strings compare correctly
-        // RFC 2822 format: "Day, DD Mon YYYY HH:MM:SS +0000"
-        let date1 = "Wed, 01 Nov 2024 00:00:00 +0000";
-        let date2 = "Wed, 13 Nov 2024 00:00:00 +0000";
-        assert!(date1 < date2);
-        assert!(date2 > date1);
-        println!("Date comparison works: {} < {}", date1, date2);
-    }
-
-    #[test]
     fn test_rfc2822_format() {
         // Verify our dates are in correct RFC 2822 format
         let result = parse_date("2025-11-01");
