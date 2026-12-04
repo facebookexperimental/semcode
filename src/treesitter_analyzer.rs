@@ -15384,7 +15384,7 @@ impl TreeSitterAnalyzer {
     /// and the `.py` gone, so `pkg/mod.py` is `pkg.mod`. A package's
     /// `__init__` is the package itself, the way `mod.rs` is its module in
     /// Rust, and `lib` and `main` stay as written.
-    fn python_module_of(file_path: &str) -> Vec<String> {
+    pub(crate) fn python_module_of(file_path: &str) -> Vec<String> {
         let without_extension = file_path.strip_suffix(".py").unwrap_or(file_path);
         let mut segments: Vec<String> = without_extension
             .split('/')

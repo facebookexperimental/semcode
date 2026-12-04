@@ -101,6 +101,74 @@ pub fn qualified_name(name: &str, qualifier: Option<&str>) -> String {
     qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}::{name}"))
 }
 
+/// Split a dotted Python owner into its head and leaf: the last `.`
+/// outside any `[...]`, so `pkg.mod.C[T]` splits to (`pkg.mod`, `C[T]`),
+/// not (`pkg`, `mod.C[T]`). Returns `None` for a bare name (no dot:
+/// never a known class) and for unbalanced brackets.
+pub fn split_python_owner(owner: &str) -> Option<(&str, &str)> {
+    let bytes = owner.as_bytes();
+    let mut depth = 0usize;
+    let mut found = None;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => found = Some(at),
+            _ => {}
+        }
+    }
+    // Unbalanced brackets of either kind reject: the leaf strip
+    // below would otherwise trust a corrupt spelling.
+    if owner.bytes().filter(|b| *b == b']').count() != owner.bytes().filter(|b| *b == b'[').count()
+    {
+        return None;
+    }
+    let at = found?;
+    let (head, leaf) = (&owner[..at], &owner[at + 1..]);
+    if head.is_empty() || leaf.is_empty() {
+        return None;
+    }
+    Some((head, leaf))
+}
+
+/// Strip trailing `[...]` groups from a spelled base: `Base[T]` reads
+/// `Base`, `mod.Base[T]` reads `mod.Base`, `C[A[B]]` reads `C`. A
+/// spelling whose brackets never balance reads `None`: it maps to
+/// nothing (unexpanded) rather than to a wrong class. A spelling with
+/// no trailing group reads back as-is (a later miss still stops the
+/// walk, it just stops as absent rather than unexpanded).
+pub fn strip_subscript_head(spelling: &str) -> Option<&str> {
+    let rest = spelling.trim_end();
+    if !rest.ends_with(']') {
+        return Some(rest);
+    }
+    // The `[` matching the final `]`: `C[A[B]]` matches the first
+    // `[`, so nested arguments strip together. Exactly one group
+    // goes: `C[A][B]` keeps its inner group, still a subscript, so
+    // the walk reads it absent rather than as a bare `C`.
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, byte) in bytes.iter().enumerate().rev() {
+        match byte {
+            b']' => depth += 1,
+            b'[' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let head = rest[..open?].trim_end();
+    if head.is_empty() {
+        return None;
+    }
+    Some(head)
+}
+
 /// Split a stored callee edge into the name to look up and the owner path
 /// addressing it. Arguments are optional on an edge: `f<int>` looks up
 /// `f`, while a spelled owner path keeps its arguments for the exact

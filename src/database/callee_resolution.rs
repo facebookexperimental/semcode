@@ -235,6 +235,17 @@ pub struct ForwardResolutionCache {
     pub(crate) candidates_by_spelling: HashMap<String, Vec<FunctionInfo>>,
     resolutions: HashMap<ResolutionCacheKey, CalleeResolution>,
     pub(crate) preproc_maps: HashMap<String, Option<PreprocMap>>,
+    /// Python direct-base rows plus the files this build read, loaded
+    /// once per revision for the MRO walk (never per engaged edge).
+    pub(crate) python_mro_state: Option<PythonMroState>,
+}
+
+/// The revision-scoped inputs to the Python MRO walk: every direct-base
+/// row at the revision, and every file the current extractor read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PythonMroState {
+    pub bases: Vec<crate::types::BaseClass>,
+    pub current_files: std::collections::HashSet<String>,
 }
 
 impl ForwardResolutionCache {
@@ -249,6 +260,7 @@ impl ForwardResolutionCache {
             self.candidates_by_spelling.clear();
             self.resolutions.clear();
             self.preproc_maps.clear();
+            self.python_mro_state = None;
         }
     }
 
@@ -426,6 +438,97 @@ pub(crate) fn needs_macro_lifetime_proof(
         && candidates
             .iter()
             .any(|f| is_macro_row(f) && caller.domain.admits(domain_of(&f.file_path)))
+}
+
+/// One slot of a Python MRO linearization: a mapped class, or a
+/// marker where a base did not map. An `Expanded` marker names
+/// something looked up and classified (absent, dynamic, `object`, a
+/// builtin): it constrains no ordering, and only stops the method
+/// scan. An `Unexpanded` marker names a base whose expansion the
+/// re-read gate refused: nothing past it is position-certain, so it
+/// blocks emission as well as stopping the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PythonMroEntry {
+    Known(String),
+    Expanded,
+    Unexpanded,
+}
+
+/// C3 merge over linearization lists that may hold markers. A `Known`
+/// head takes when no tail holds it and no list still ending in an
+/// unexpanded unknown constrains it: the head of such a list takes,
+/// as does an entry some list puts before that head; anything else
+/// waits. Markers take freely (they constrain nothing). No takable
+/// head is a merge conflict: the hierarchy contradicts itself, and
+/// the walk abandons. Duplicate entries collapse to their first
+/// position, as in C3.
+pub(crate) fn python_c3_merge(
+    mut seqs: Vec<Vec<PythonMroEntry>>,
+) -> Result<Vec<PythonMroEntry>, ()> {
+    // Duplicates collapse to first position within each list, as
+    // in C3: without this a repeated entry blocks on its own tail
+    // forever, turning redundant rows into a phantom conflict.
+    for seq in &mut seqs {
+        let mut seen = Vec::new();
+        seq.retain(|entry| {
+            if seen.contains(entry) {
+                false
+            } else {
+                seen.push(entry.clone());
+                true
+            }
+        });
+    }
+    seqs.retain(|seq| !seq.is_empty());
+    let mut merged = Vec::new();
+    while !seqs.is_empty() {
+        let taken = seqs.iter().find_map(|seq| {
+            let head = seq.first()?;
+            let in_tail = seqs
+                .iter()
+                .any(|other| other.iter().skip(1).any(|entry| entry == head));
+            if in_tail {
+                return None;
+            }
+            if let PythonMroEntry::Known(_) = head {
+                // Every list still holding an unexpanded unknown
+                // constrains emission: past it nothing is
+                // position-certain, so only its head takes, or an
+                // entry another list orders before that head.
+                let blocked = seqs.iter().any(|seq| {
+                    if !seq.contains(&PythonMroEntry::Unexpanded) {
+                        return false;
+                    }
+                    let Some(head_at) = seq.first() else {
+                        return false;
+                    };
+                    head != head_at
+                        && !seqs.iter().any(|other| {
+                            match (
+                                other.iter().position(|e| e == head),
+                                other.iter().position(|e| e == head_at),
+                            ) {
+                                (Some(before), Some(at)) => before < at,
+                                _ => false,
+                            }
+                        })
+                });
+                if blocked {
+                    return None;
+                }
+            }
+            Some(head.clone())
+        });
+        let Some(head) = taken else {
+            return Err(());
+        };
+        merged.push(head.clone());
+        for seq in &mut seqs {
+            seq.retain(|entry| entry != &head);
+        }
+        seqs.retain(|seq| !seq.is_empty());
+    }
+    Ok(merged)
 }
 
 /// Resolve revision-filtered candidates for one call edge. Only macros in
@@ -708,6 +811,105 @@ mod tests {
     use super::*;
     use crate::database::include_graph::UnresolvedInclude;
     use crate::domain::{Domain, Program};
+
+    fn known(name: &str) -> PythonMroEntry {
+        PythonMroEntry::Known(name.to_string())
+    }
+
+    /// A good diamond linearizes depth-first, parents after children.
+    #[test]
+    fn merge_good_diamond_orders_depth_first() {
+        let merged = python_c3_merge(vec![
+            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
+            vec![known("B2"), known("A"), PythonMroEntry::Expanded],
+            vec![known("B1"), known("B2")],
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                known("B1"),
+                known("B2"),
+                known("A"),
+                PythonMroEntry::Expanded
+            ]
+        );
+    }
+
+    /// `D(B1,X)` with `X` unexpanded: `B1` (ordered before the
+    /// unknown head by the direct list) emits, then the unknown
+    /// itself — `A` never jumps ahead of it.
+    #[test]
+    fn merge_unexpanded_tail_blocks_late_entries() {
+        let merged = python_c3_merge(vec![
+            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
+            vec![known("X"), PythonMroEntry::Unexpanded],
+            vec![known("B1"), known("X")],
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                known("B1"),
+                known("X"),
+                PythonMroEntry::Unexpanded,
+                known("A"),
+                PythonMroEntry::Expanded,
+            ]
+        );
+    }
+
+    /// An expanded marker (absent base) constrains nothing: the
+    /// known subtree still orders around it.
+    #[test]
+    fn merge_expanded_marker_constrains_nothing() {
+        let merged = python_c3_merge(vec![
+            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
+            vec![PythonMroEntry::Expanded],
+            vec![known("B1"), PythonMroEntry::Expanded],
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![known("B1"), known("A"), PythonMroEntry::Expanded,]
+        );
+    }
+
+    /// `C(A,B)` over `A(X,Y)`, `B(Y,X)`: no head is takable, so the
+    /// hierarchy contradicts itself and the merge refuses.
+    #[test]
+    fn merge_conflicting_hierarchy_conflicts() {
+        let conflict = python_c3_merge(vec![
+            vec![known("X"), known("Y"), PythonMroEntry::Expanded],
+            vec![known("Y"), known("X"), PythonMroEntry::Expanded],
+        ]);
+        assert!(conflict.is_err());
+    }
+
+    /// Duplicates collapse to first position, as in C3.
+    #[test]
+    fn merge_deduplicates_known_entries() {
+        let merged = python_c3_merge(vec![
+            vec![known("A"), PythonMroEntry::Expanded],
+            vec![known("A"), PythonMroEntry::Expanded],
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![known("A"), PythonMroEntry::Expanded]);
+    }
+
+    /// A repeated entry inside one list does not self-block: the
+    /// plant pin's doubled base still orders around itself.
+    #[test]
+    fn merge_within_list_duplicates_collapse() {
+        let merged = python_c3_merge(vec![
+            vec![known("B1"), known("A")],
+            vec![known("B2"), known("A")],
+            vec![known("A")],
+            vec![known("B1"), known("B2"), known("B2"), known("A")],
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![known("B1"), known("B2"), known("A")]);
+    }
 
     fn make_func(
         name: &str,
