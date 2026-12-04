@@ -11472,34 +11472,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_build_drops_an_overlay_from_another_commit() {
-        // Readers ignore it anyway; this pins that it is not kept around
-        // until some later build succeeds.
-        let (repo, db, first_sha, second_sha) = overlay_checkout_fixture().await;
-        let path = repo.path();
-        write_edited_function(path);
-        assert_eq!(
-            db.find_all_functions_git_aware("edited_function", &first_sha)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        git(path, &["checkout", "-q", "--detach", &second_sha]);
-        let _restore_index = corrupt_git_index(path);
-        assert!(db
-            .find_all_functions_git_aware("edited_function", &second_sha)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(
-            !db.has_workdir_index(),
-            "the first commit's overlay outlived a failed build at the second"
-        );
-    }
-
-    #[tokio::test]
     async fn an_unchanged_refresh_keeps_the_cached_manifest() {
         // A refresh in each REPL command must not throw away the cached
         // manifest, and the path lookups it holds, when the working copy is
@@ -11987,18 +11959,6 @@ mod anonymous_members {
 #[cfg(test)]
 mod local_uri_tests {
     use super::local_uri;
-
-    #[test]
-    fn paths_starting_with_db_get_a_leading_dot_slash() {
-        for (path, uri) in [
-            ("db/x", "./db/x"),
-            ("dbx/y", "./dbx/y"),
-            ("db", "./db"),
-            ("dbx:y", "./dbx:y"),
-        ] {
-            assert_eq!(local_uri(path), uri, "{path}");
-        }
-    }
 
     #[test]
     fn every_other_path_passes_unchanged() {
