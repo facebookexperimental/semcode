@@ -16516,39 +16516,6 @@ mod rust_receiver_tests {
 mod argument_subject_tests {
     use super::*;
 
-    fn parse(source: &str) -> Tree {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_c::LANGUAGE.into())
-            .unwrap();
-        parser.parse(source, None).unwrap()
-    }
-
-    #[test]
-    fn the_whole_file_shape_still_types_the_base() {
-        let source = "struct inode { int i_state; struct rcu_head i_rcu; };\n\
-                      static void i_callback(struct rcu_head *head) { }\n\
-                      static void destroy_inode(struct inode *inode)\n\
-                      {\n\
-                      \tcall_rcu(&inode->i_rcu, i_callback);\n\
-                      }\n";
-        let tree = parse(source);
-        let locals = TreeSitterAnalyzer::collect_local_struct_types(tree.root_node(), source);
-        println!("locals: {locals:?}");
-        let bound = TreeSitterAnalyzer::value_names(tree.root_node(), source);
-        let found = TreeSitterAnalyzer::collect_walk_b_facts(
-            tree.root_node(),
-            source,
-            &bound,
-            &locals,
-            Language::C,
-        )
-        .argument_functions;
-        println!("rows: {found:?}");
-        let row = found.iter().find(|r| r.target == "i_callback").unwrap();
-        assert_eq!(row.subject_type.as_deref(), Some("inode"), "{row:?}");
-    }
-
     #[test]
     fn the_analysis_keeps_the_subject() {
         let source = "struct inode { int i_state; struct rcu_head i_rcu; };\n\
@@ -16561,7 +16528,6 @@ mod argument_subject_tests {
         let analysis = analyzer
             .analyze_source_with_metadata(source, std::path::Path::new("rcu.c"), "hash", None)
             .unwrap();
-        println!("argument_functions: {:?}", analysis.argument_functions);
         let row = analysis
             .argument_functions
             .iter()
@@ -16576,17 +16542,11 @@ mod argument_subject_tests {
                       {\n\
                       \tcall_rcu(&inode->i_rcu, i_callback);\n\
                       }\n";
-        let tree = parse(source);
-        let bound = TreeSitterAnalyzer::value_names(tree.root_node(), source);
-        let locals = TreeSitterAnalyzer::collect_local_struct_types(tree.root_node(), source);
-        let found = TreeSitterAnalyzer::collect_walk_b_facts(
-            tree.root_node(),
-            source,
-            &bound,
-            &locals,
-            Language::C,
-        )
-        .argument_functions;
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let found = analyzer
+            .analyze_source_with_metadata(source, std::path::Path::new("rcu.c"), "hash", None)
+            .unwrap()
+            .argument_functions;
         let row = found
             .iter()
             .find(|row| row.target == "i_callback")
