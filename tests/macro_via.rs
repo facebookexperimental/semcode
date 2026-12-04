@@ -1754,62 +1754,88 @@ fn all_hop_callers(nodes: &[semcode::ViaNode], out: &mut Vec<String>) {
     }
 }
 
-/// A trip inside the handover filter must mark: sweep the remaining
-/// budget through the proof entry and require that the true caller is
-/// shown or the cut is marked — never silence. Pins the
+/// A trip anywhere in the handover proof must mark: sweep every
+/// remaining budget through the proof entry and require that the true
+/// caller is shown or the cut is marked — never silence. Pins the
 /// post-filter marker in the handover chains.
 #[tokio::test]
 async fn handover_filter_trip_marks() {
+    use semcode::domain::Context;
+    use semcode::WORK_LIMIT_CLASSIFIED;
+
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     git_run(repo, &["init", "-q"]);
-    write_fixture(repo);
+    std::fs::write(
+        repo.join("a.c"),
+        "#define APPLY(cb) cb()\n#define WRAP() APPLY(target)\n\
+         void target(void) {}\nvoid caller(void) { WRAP(); }\n",
+    )
+    .unwrap();
     git_run(repo, &["add", "."]);
     git_run(repo, &["commit", "-q", "-m", "fixture"]);
     let (db, sha) = index_repo(repo).await;
-    let full = callers_text(&db, "emit_fn", &sha).await;
-    assert!(full.contains("caller_one"), "control lost: {full}");
-    let mut marked_once = false;
-    let mut ks = vec![0];
-    ks.extend((2..=120).step_by(2));
-    for k in ks {
-        let snapshot = semcode::snapshot_for(&db, &sha).await.unwrap();
-        snapshot.budget.borrow_mut().classified = 8192 - k;
-        let mut visited = std::collections::HashSet::new();
-        let closure = semcode::reverse_closure(
-            &db,
-            &snapshot,
-            "emit_fn",
-            semcode::domain::Context::Any,
-            &mut visited,
-        )
-        .await
-        .unwrap();
-        if closure.handovers.is_empty() {
+
+    // Closure plus chains under `remaining` work: (handovers, closure
+    // truncated, rendered chains, exhausted, work used).
+    let run = |remaining: usize| {
+        let db = db.clone();
+        let sha = sha.clone();
+        async move {
+            let snapshot = semcode::snapshot_for(&db, &sha).await.unwrap();
+            let start = WORK_LIMIT_CLASSIFIED - remaining;
+            snapshot.budget.borrow_mut().classified = start;
+            let mut visited = std::collections::HashSet::new();
+            let closure =
+                semcode::reverse_closure(&db, &snapshot, "target", Context::Any, &mut visited)
+                    .await
+                    .unwrap();
+            let mut out = Vec::new();
+            semcode::callchain::write_handover_chains(
+                &db,
+                &snapshot,
+                Context::Any,
+                "target",
+                &closure.handovers,
+                &mut out,
+            )
+            .await
+            .unwrap();
+            let text = plain(&String::from_utf8(out).unwrap());
+            (
+                closure.handovers,
+                closure.truncated,
+                text,
+                snapshot.exhausted(),
+                snapshot.classified() - start,
+            )
+        }
+    };
+
+    let (handovers, truncated, full, exhausted, cost) = run(WORK_LIMIT_CLASSIFIED).await;
+    assert!(!truncated && !exhausted, "{full}");
+    assert_eq!(handovers.len(), 1);
+    assert_eq!(handovers[0].enclosing, "WRAP");
+    assert!(full.contains("caller (a.c)"), "control lost: {full}");
+    assert!(!full.contains(semcode::TRUNCATED_WORK_MARKER), "{full}");
+
+    let mut chain_marked = false;
+    for remaining in 0..=cost {
+        let (handovers, truncated, text, _, _) = run(remaining).await;
+        if handovers.is_empty() {
             // Nothing handed under this budget: the silence comes from
             // the global closure flag, not the per-chain marker.
-            assert!(closure.truncated, "empty handovers read complete at k={k}");
+            assert!(truncated, "empty handovers read complete at {remaining}");
             continue;
         }
-        let mut out = Vec::new();
-        semcode::callchain::write_handover_chains(
-            &db,
-            &snapshot,
-            semcode::domain::Context::Any,
-            "emit_fn",
-            &closure.handovers,
-            &mut out,
-        )
-        .await
-        .unwrap();
-        let text = plain(&String::from_utf8(out).unwrap());
-        marked_once = marked_once || text.contains("truncated:");
+        let marked = text.contains(semcode::TRUNCATED_WORK_MARKER);
+        chain_marked |= marked;
         assert!(
-            text.contains("caller_one") || text.contains("truncated:"),
-            "silent drop at k={k}: {text}"
+            text.contains("caller (a.c)") || marked,
+            "silent drop at remaining={remaining}: {text}"
         );
     }
-    assert!(marked_once, "sweep never tripped the filter");
+    assert!(chain_marked, "sweep never tripped the chain filter");
 }
 
 /// The second-level flag contract: whole classification reports no
