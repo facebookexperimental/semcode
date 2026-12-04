@@ -512,26 +512,67 @@ async fn calls_macro_stale_rows_do_not_silence_note() {
     assert!(!text.contains("doesn't call any other functions"), "{text}");
 }
 
-/// Nine thousand live sites spend the shared budget: work-limit marker.
+/// Running out of work anywhere while proving live sites marks the
+/// handover section. Sweeps every remaining budget up to a complete
+/// run on the small fixture, so each charge point trips once.
 #[tokio::test]
 async fn calls_macro_budget_trip_marks_work_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("mass.h"),
-        "#define APPLYM(f, x) f(x)\nint btarget(int v);\n",
-    )
-    .unwrap();
-    let mut body = String::from("#include \"mass.h\"\nint btarget(int v) { return v; }\n");
-    for i in 0..9000 {
-        body.push_str(&format!(
-            "int buser{i}(int v) {{ return APPLYM(btarget, v); }}\n"
-        ));
+    use semcode::callchain::write_macro_handover_with_snapshot;
+    use semcode::domain::Context;
+    use semcode::WORK_LIMIT_CLASSIFIED;
+
+    let (_dir, db, sha) = fixture().await;
+    let marker = "forward legs truncated by work limit; counts are lower bounds";
+    let render = |remaining: usize| {
+        let db = db.clone();
+        let sha = sha.clone();
+        async move {
+            let snapshot = semcode::snapshot_for(&db, &sha).await.unwrap();
+            snapshot.budget.borrow_mut().classified = WORK_LIMIT_CLASSIFIED - remaining;
+            let mut out = Vec::new();
+            let shown = write_macro_handover_with_snapshot(
+                &db,
+                &snapshot,
+                "APPLY",
+                Context::Any,
+                &mut out,
+                false,
+            )
+            .await
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            (shown, text, snapshot.exhausted(), snapshot.classified())
+        }
+    };
+
+    // A complete run: its cost bounds the sweep, and the real `calls`
+    // entry point renders exactly this section.
+    let (shown, full, exhausted, used) = render(WORK_LIMIT_CLASSIFIED).await;
+    assert!(shown && !exhausted, "{full}");
+    assert!(
+        full.contains("via APPLY") && !full.contains(marker),
+        "{full}"
+    );
+    assert!(
+        calls_text(&db, "APPLY", &sha).await.contains(&full),
+        "{full}"
+    );
+    let cost = used;
+    assert!(cost > 0);
+
+    for remaining in 0..=cost {
+        let (shown, text, exhausted, _) = render(remaining).await;
+        assert!(shown, "section dropped at remaining={remaining}: {text}");
+        assert!(text.contains("=== Via Macros ==="), "{text}");
+        assert_eq!(
+            text.contains(marker),
+            exhausted,
+            "remaining={remaining}: {text}"
+        );
     }
-    std::fs::write(dir.path().join("user.c"), body).unwrap();
-    let (db, sha) = index_repo(dir.path()).await;
-    let text = calls_text(&db, "APPLYM", &sha).await;
-    assert!(text.contains("=== Via Macros ==="), "{text}");
-    assert!(text.contains("work limit"), "{text}");
+    // One short of a complete run must trip and mark.
+    let (_, text, exhausted, _) = render(cost).await;
+    assert!(exhausted && text.contains(marker), "{text}");
 }
 
 /// Nine nested forwarders end where nothing invokes the parameter:

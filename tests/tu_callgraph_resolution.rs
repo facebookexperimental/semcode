@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::time::timeout;
 
@@ -477,6 +477,13 @@ async fn run_mcp_tool_with_args(
     tool_name: &str,
     arguments: Value,
 ) -> String {
+    run_mcp_tools(repo, extra_args, &[(tool_name, arguments)])
+        .await
+        .pop()
+        .unwrap()
+}
+
+async fn run_mcp_tools(repo: &Path, extra_args: &[&str], calls: &[(&str, Value)]) -> Vec<String> {
     let mut cmd = TokioCommand::new(env!("CARGO_BIN_EXE_semcode-mcp"));
     scrub_git_env_tokio(&mut cmd);
     let mut child = cmd
@@ -492,23 +499,48 @@ async fn run_mcp_tool_with_args(
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    // Drain stderr so a chatty server cannot fill the pipe and stall,
+    // and keep it out of passing runs: failures below print it.
+    let stderr = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut child_stderr = child.stderr.take().unwrap();
+    let stderr_sink = stderr.clone();
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n @ 1..) = child_stderr.read(&mut chunk).await {
+            stderr_sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+        }
+    });
+    fn captured(stderr: &std::sync::Mutex<Vec<u8>>) -> String {
+        String::from_utf8_lossy(&stderr.lock().unwrap()).into_owned()
+    }
 
     async fn read_response(
         stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         expected_id: u64,
+        stderr: &std::sync::Mutex<Vec<u8>>,
     ) -> Value {
-        timeout(Duration::from_secs(20), async {
+        let reply = timeout(Duration::from_secs(20), async {
             while let Some(line) = stdout.next_line().await.unwrap() {
                 if let Ok(val) = serde_json::from_str::<Value>(&line) {
                     if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
-                        return val;
+                        return Some(val);
                     }
                 }
             }
-            panic!("MCP server closed stdout before replying to id={expected_id}");
+            None
         })
-        .await
-        .expect("timed out waiting for MCP reply")
+        .await;
+        match reply {
+            Ok(Some(val)) => val,
+            Ok(None) => panic!(
+                "MCP server closed stdout before replying to id={expected_id}\nstderr:\n{}",
+                captured(stderr)
+            ),
+            Err(_) => panic!(
+                "timed out waiting for MCP reply to id={expected_id}\nstderr:\n{}",
+                captured(stderr)
+            ),
+        }
     }
 
     let init = json!({
@@ -525,11 +557,11 @@ async fn run_mcp_tool_with_args(
         .write_all(format!("{init}\n").as_bytes())
         .await
         .unwrap();
-    let _init_reply = read_response(&mut stdout, 1).await;
+    let _init_reply = read_response(&mut stdout, 1, &stderr).await;
 
     timeout(Duration::from_secs(20), async {
         let probe = json!({
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "jsonrpc": "2.0", "id": 0, "method": "tools/call",
             "params": {"name": "indexing_status", "arguments": {}}
         });
         loop {
@@ -537,7 +569,7 @@ async fn run_mcp_tool_with_args(
                 .write_all(format!("{probe}\n").as_bytes())
                 .await
                 .unwrap();
-            let reply = read_response(&mut stdout, 3).await;
+            let reply = read_response(&mut stdout, 0, &stderr).await;
             let status = reply["result"]["content"][0]["text"].as_str().unwrap();
             if status.contains("Status: Completed") {
                 break;
@@ -549,32 +581,39 @@ async fn run_mcp_tool_with_args(
     .await
     .expect("background index did not complete");
 
-    let call = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
-        }
-    });
-    stdin
-        .write_all(format!("{call}\n").as_bytes())
-        .await
-        .unwrap();
-    let reply = read_response(&mut stdout, 2).await;
-    assert!(
-        reply["error"].is_null(),
-        "MCP {tool_name} returned error: {reply}"
-    );
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .expect("MCP content[0].text")
-        .to_string();
+    let mut responses = Vec::with_capacity(calls.len());
+    for (index, (tool_name, arguments)) in calls.iter().enumerate() {
+        let id = index as u64 + 2;
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        });
+        stdin
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = read_response(&mut stdout, id, &stderr).await;
+        assert!(
+            reply["error"].is_null(),
+            "MCP {tool_name} returned error: {reply}\nstderr:\n{}",
+            captured(&stderr)
+        );
+        responses.push(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP content[0].text")
+                .to_string(),
+        );
+    }
 
     drop(stdin);
     let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    text
+    responses
 }
 
 fn forward_section_lines(output: &str) -> Vec<&str> {
@@ -820,18 +859,32 @@ async fn revision_scoping_and_working_copy_include_overlay_are_respected() {
 async fn results_are_deterministic_across_independent_index_and_query_runs() {
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
-    let (_db1, _sha1) = build_fixture_repo(dir1.path()).await;
-    let (_db2, _sha2) = build_fixture_repo(dir2.path()).await;
 
-    for func in [
+    let functions = [
         "xfs_attr_defer_add",
         "fore200e_init",
         "sub_c_entry",
         "mode_caller",
         "chain_a_entry",
-    ] {
-        let out1 = run_mcp_callchain(dir1.path(), func, 0, 4).await;
-        let out2 = run_mcp_callchain(dir2.path(), func, 0, 4).await;
+    ];
+    let calls = functions.map(|name| {
+        (
+            "find_callchain",
+            json!({ "name": name, "up_levels": 0, "down_levels": 4 }),
+        )
+    });
+    // Index one repo at a time: indexing does blocking work that would
+    // stall the other repo's MCP session on this single-threaded test
+    // runtime. The two MCP servers then answer concurrently; this task
+    // only waits on their pipes.
+    build_fixture_repo(dir1.path()).await;
+    build_fixture_repo(dir2.path()).await;
+    let args = ["--include-profile", "linux"];
+    let (first, second) = tokio::join!(
+        run_mcp_tools(dir1.path(), &args, &calls),
+        run_mcp_tools(dir2.path(), &args, &calls)
+    );
+    for ((func, out1), out2) in functions.into_iter().zip(first).zip(second) {
         assert_eq!(
             out1, out2,
             "non-deterministic MCP callchain output for {func}"

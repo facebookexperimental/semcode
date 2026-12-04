@@ -2585,9 +2585,21 @@ pub async fn write_macro_handover(
     writer: &mut dyn Write,
     color: bool,
 ) -> Result<bool> {
-    use crate::database::macro_via;
-    let snapshot = macro_via::snapshot_for(db, git_sha).await?;
-    let result = forward_handover_core(db, &snapshot, pin, name).await?;
+    let snapshot = crate::database::macro_via::snapshot_for(db, git_sha).await?;
+    write_macro_handover_with_snapshot(db, &snapshot, name, pin, writer, color).await
+}
+
+/// Render the macro handover section using an existing revision snapshot
+/// and its remaining work budget.
+pub async fn write_macro_handover_with_snapshot(
+    db: &DatabaseManager,
+    snapshot: &crate::database::macro_via::ViaSnapshot,
+    name: &str,
+    pin: crate::domain::Context,
+    writer: &mut dyn Write,
+    color: bool,
+) -> Result<bool> {
+    let result = forward_handover_core(db, snapshot, pin, name).await?;
     let rendered = render_macro_handover(&result, color);
     snapshot.dump_stats(
         &format!("calls_handover:{name}"),
@@ -3643,7 +3655,7 @@ fn handover_header(
 
 /// One handover chain per enclosing name: the ordinary callers that
 /// reach the target through it, with the macro filter's cut marker.
-/// Public for the budget-sweep regression test, which drives it with a
+/// Public for the budget regression test, which drives it with a
 /// precharged snapshot the display entry points build internally.
 pub async fn write_handover_chains(
     db: &DatabaseManager,
