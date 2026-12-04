@@ -917,3 +917,29 @@ async fn python_da_revision_bump_rereads_only_python() {
         "nothing reads stale after the re-read"
     );
 }
+
+/// Import bindings never surface as data-access containers: a
+/// `module:`-prefixed path is an index-internal spelling, not a type.
+#[test]
+fn import_bindings_never_type_containers() {
+    let accesses = accesses_of_py(
+        "import os\n\
+         import os.path as p\n\
+         from m import helper\n\
+         def f():\n\
+         \x20    x = os.sep\n\
+         \x20    y = p.sep\n\
+         \x20    z = helper.sep\n\
+         \x20    return x\n",
+    );
+    for access in &accesses {
+        assert!(
+            access
+                .container_type
+                .as_deref()
+                .is_none_or(|ty| !ty.starts_with("module:")),
+            "leaked container: {:?}",
+            access.container_type
+        );
+    }
+}

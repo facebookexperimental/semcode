@@ -3996,3 +3996,380 @@ fn dataclass_explicit_init_proves_nothing() {
     );
     assert!(tagged(calls_of(&functions, "f"), "is_").is_empty());
 }
+
+/// `import os` binds the head to the top module: a plain call through
+/// it files the module as owner.
+#[test]
+fn import_binds_head_to_top_module() {
+    let functions = functions_of_py(
+        "import os\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "listdir"),
+        vec!["os".to_string()]
+    );
+}
+
+/// `import os.path` still binds `os` to the TOP package: `os.listdir`
+/// lives on `os`, never on `os.path`.
+#[test]
+fn import_dotted_binds_head_only() {
+    let functions = functions_of_py(
+        "import os.path\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "listdir"),
+        vec!["os".to_string()]
+    );
+}
+
+/// An alias really is the submodule it spells.
+#[test]
+fn import_alias_binds_submodule() {
+    let functions = functions_of_py(
+        "import os.path as p\n\
+         def f():\n\
+         \x20return p.join('a')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "join"),
+        vec!["os.path".to_string()]
+    );
+}
+
+/// A from-import binds its leaf to the dotted source.
+#[test]
+fn from_import_binds_leaf() {
+    let functions = functions_of_py(
+        "from m import helper\n\
+         def f():\n\
+         \x20return helper.run()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "run"),
+        vec!["m.helper".to_string()]
+    );
+}
+
+/// A from-import never binds its module: `m` stays unbound here, so
+/// the call proves nothing.
+#[test]
+fn from_import_does_not_bind_module() {
+    let functions = functions_of_py(
+        "from m import x\n\
+         def f():\n\
+         \x20return m.other()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "other").is_empty());
+}
+
+/// ...and where the file defines `m` itself, the import leaves it
+/// alone: the class still owns the call.
+#[test]
+fn from_import_leaves_module_binding_alone() {
+    let functions = functions_of_py(
+        "class m:\n\
+         \x20def other(self): pass\n\
+         from m import x\n\
+         def f():\n\
+         \x20return m.other()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "other"),
+        vec!["test.m".to_string()]
+    );
+}
+
+/// A later import overwrites: `x = 1` does not stick.
+#[test]
+fn import_after_value_rebinds() {
+    let functions = functions_of_py(
+        "x = 1\n\
+         from m import x\n\
+         def f():\n\
+         \x20return x.run()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "run"),
+        vec!["m.x".to_string()]
+    );
+}
+
+/// Two plain imports bind the same object, not a conflict.
+#[test]
+fn double_import_stays_bound() {
+    let functions = functions_of_py(
+        "import os\n\
+         import os.path\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "listdir"),
+        vec!["os".to_string()]
+    );
+}
+
+/// Relative imports bind nothing without package context.
+#[test]
+fn relative_import_poisons() {
+    let functions = functions_of_py(
+        "from . import x\n\
+         def f():\n\
+         \x20return x.run()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "run").is_empty());
+    let functions = functions_of_py(
+        "from .m import x\n\
+         def f():\n\
+         \x20return x.run()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "run").is_empty());
+}
+
+/// `from __future__` names compiler flags, never modules.
+#[test]
+fn future_import_binds_nothing() {
+    let functions = functions_of_py(
+        "from __future__ import annotations\n\
+         def f():\n\
+         \x20return annotations.x()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "x").is_empty());
+}
+
+/// A later import revives after a star: the star wipes, the import
+/// rebinds.
+#[test]
+fn import_revives_after_star() {
+    let functions = functions_of_py(
+        "from m import *\n\
+         import os\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "listdir"),
+        vec!["os".to_string()]
+    );
+}
+
+/// A value write after the import wins: the module is gone.
+#[test]
+fn rebind_after_import_poisons() {
+    let functions = functions_of_py(
+        "import os\n\
+         os = 1\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "listdir").is_empty());
+}
+
+/// Every item of a multi-name import binds.
+#[test]
+fn multi_name_imports_bind() {
+    let functions = functions_of_py(
+        "import a.b, c.d as e\n\
+         def f():\n\
+         \x20return e.x()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "x"),
+        vec!["c.d".to_string()]
+    );
+}
+
+/// Parenthesized from-lists bind every item.
+#[test]
+fn parenthesized_from_import_binds() {
+    let functions = functions_of_py(
+        "from m import (x, z)\n\
+         def f():\n\
+         \x20return x.run()\n\
+         def g():\n\
+         \x20return z.run()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "run"),
+        vec!["m.x".to_string()]
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "run"),
+        vec!["m.z".to_string()]
+    );
+}
+
+/// A function-level from-import poisons only its leaf: the outer
+/// module binding of `m` survives for reads after it.
+#[test]
+fn function_from_import_leaves_outer_module_binding() {
+    let functions = functions_of_py(
+        "import m\n\
+         def f():\n\
+         \x20    from m import y\n\
+         \x20    return m.other()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "other"),
+        vec!["m".to_string()]
+    );
+}
+
+/// Flagship: `import os.path` spells the submodule, so `os.path.join`
+/// files `os.path` as owner.
+#[test]
+fn import_spelled_submodule_resolves() {
+    let functions = functions_of_py(
+        "import os.path\n\
+         def f():\n\
+         \x20return os.path.join('a')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "join"),
+        vec!["os.path".to_string()]
+    );
+}
+
+/// Flagship negative: `import os` alone never spells `os.path`, so the
+/// call stays unknown — even though it would resolve at runtime.
+#[test]
+fn import_unspelled_submodule_stays_unknown() {
+    let functions = functions_of_py(
+        "import os\n\
+         def f():\n\
+         \x20return os.path.join('a')\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "join").is_empty());
+}
+
+/// A member off a proven module head files the head: the import proves
+/// the RECEIVER (`a` is module `a`), and member existence rides the
+/// same attribute-grace classes get — `c: C; c.m()` never checks `m`
+/// either. Only dotted RECEIVER steps need spelled submodules.
+#[test]
+fn import_head_member_files_head() {
+    let functions = functions_of_py(
+        "import a.b\n\
+         def f():\n\
+         \x20return a.d()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "d"),
+        vec!["a".to_string()]
+    );
+}
+
+/// From-grace appends the rest segment: `x.y.z()` files `m.x.y`, not
+/// `m.x`.
+#[test]
+fn from_dotted_appends_rest() {
+    let functions = functions_of_py(
+        "from m import x\n\
+         def f():\n\
+         \x20return x.y.z()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "z"),
+        vec!["m.x.y".to_string()]
+    );
+}
+
+/// The attribute path strips too: `self.h = os` files `os`, never a
+/// `module:`-prefixed owner.
+#[test]
+fn attr_alias_through_module_strips() {
+    let functions = functions_of_py(
+        "import os\n\
+         class C:\n\
+         \x20    def __init__(self):\n\
+         \x20        self.h = os\n\
+         \x20    def g(self):\n\
+         \x20        return self.h.join('a')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "join"),
+        vec!["os".to_string()]
+    );
+}
+
+/// Three-segment receivers stay unknown: one step only.
+#[test]
+fn three_segment_receiver_stays_unknown() {
+    let functions = functions_of_py(
+        "import a.b\n\
+         def f():\n\
+         \x20return a.b.c.d()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "d").is_empty());
+}
+
+/// An attribute-RHS alias proves nothing: `p = os.path` carries no
+/// binding the imports spelled.
+#[test]
+fn attr_rhs_alias_stays_unknown() {
+    let functions = functions_of_py(
+        "import os\n\
+         p = os.path\n\
+         def f():\n\
+         \x20return p.join('a')\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "join").is_empty());
+}
+
+/// A from-imported plain call keeps its plain edge.
+#[test]
+fn from_func_plain_call_unchanged() {
+    let functions = functions_of_py(
+        "from m import func\n\
+         def f():\n\
+         \x20return func()\n",
+    );
+    assert!(has_plain(calls_of(&functions, "f"), "func"));
+}
+
+/// A from-alias binds its leaf to the dotted source through the alias
+/// spelling.
+#[test]
+fn from_alias_binds_leaf() {
+    let functions = functions_of_py(
+        "from m import x as y\n\
+         def f():\n\
+         \x20return y.run()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "run"),
+        vec!["m.x".to_string()]
+    );
+}
+
+/// A `del` after the import unbinds: the module is gone.
+#[test]
+fn del_after_import_poisons() {
+    let functions = functions_of_py(
+        "import os\n\
+         del os\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "listdir").is_empty());
+}
+
+/// A `global` write inside a function rebinds the module name at
+/// runtime, so no site trusts the import binding.
+#[test]
+fn global_write_after_import_poisons() {
+    let functions = functions_of_py(
+        "import os\n\
+         def g():\n\
+         \x20    global os\n\
+         \x20    os = 1\n\
+         def f():\n\
+         \x20return os.listdir('.')\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "listdir").is_empty());
+}

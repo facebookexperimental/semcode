@@ -496,6 +496,20 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
   meets its definition; as-written spellings bridge at query
   time on the dot boundary below, which can meet more than one
   definition when two classes share the bare name
+- Python imports bind what Python binds: `import a.b` binds `a` to
+  the top module and remembers every spelled path; an alias binds
+  the full submodule; a from-import binds its leaf to the dotted
+  source and never its module. A plain receiver reads as its
+  module binding; a dotted receiver proves one spelled step, and a
+  from-bound head takes one forgiven step. Relative imports and
+  stars prove nothing. Measured over the same stdlib: 23,222 added
+  tagged triples, zero removed; dispatch rows fall 82,812 to
+  59,598 as they resolve. A 70-row stratified sample (44
+  from-shaped) holds zero wrong owners. Dispatch rows whose
+  receiver type is a `module:` path stay unjoined at query time
+  today — stripping the prefix in the join is follow-up work, as
+  are relative imports (255 files hold 6,136 unknown rows) and
+  re-export chains past one level
 - A Python owner path matches a stored qualifier on a dot boundary
   both ways: `Helper` finds `pkg.mod.Helper` and back, while
   `other.Helper` finds neither

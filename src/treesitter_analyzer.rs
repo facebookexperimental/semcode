@@ -774,6 +774,7 @@ pub(crate) struct PythonCallScopes {
     pub(crate) attrs: HashMap<String, HashMap<String, Option<String>>>,
     pub(crate) class_bases: HashMap<String, HashMap<String, Option<String>>>,
     pub(crate) flow: PythonFlow,
+    pub(crate) known_submodules: std::collections::HashSet<String>,
 }
 
 /// An identifier and nothing else: `ops`, but not `ops->fn` or `get()`.
@@ -6802,6 +6803,15 @@ impl TreeSitterAnalyzer {
         if owner.is_empty() || site.member.is_empty() {
             return None;
         }
+        // Import bindings spell `module:`-prefixed paths; the stored
+        // owner is the path itself (`:` never occurs in a real
+        // qualified name). Stripping here — idempotent over
+        // helper-stripped values — also closes the attribute path,
+        // where `self.h = os` files `module:os` with no other strip.
+        let owner = owner.strip_prefix("module:").unwrap_or(owner);
+        if owner.is_empty() {
+            return None;
+        }
         Some(CallEdge::Tagged {
             call: site.member.clone(),
             owner: owner.to_string(),
@@ -10941,6 +10951,18 @@ impl TreeSitterAnalyzer {
                         );
                     }
                 }
+                "import_statement" | "import_from_statement" => {
+                    // Imports bind what Python binds: the module each
+                    // name means, plus the spelled submodule paths.
+                    // (A `future_import_statement` is a distinct kind
+                    // and never reaches this arm.)
+                    Self::python_bind_import(
+                        stmt,
+                        source,
+                        &mut built.globals,
+                        &mut built.known_submodules,
+                    );
+                }
                 _ => {
                     // Rebinds only poison here: the direct bindings
                     // above already proved what they prove. Star imports
@@ -11186,11 +11208,19 @@ impl TreeSitterAnalyzer {
     /// The names one import statement binds: `import a.b` binds `a`, an
     /// alias binds its spelling, `from m import x` binds `x`. A star
     /// import binds nothing nameable — the caller poisons everything.
+    /// The `module_name` child of a from-import is the source, never a
+    /// bound item: `from m import x` must not bind or poison `m`.
     fn python_import_names(stmt: tree_sitter::Node, source: &str) -> (Vec<String>, bool) {
         let mut names = Vec::new();
         let mut star = false;
+        let module_name = stmt
+            .child_by_field_name("module_name")
+            .map(|node| node.id());
         let mut cursor = stmt.walk();
         for child in stmt.children(&mut cursor) {
+            if Some(child.id()) == module_name {
+                continue;
+            }
             match child.kind() {
                 "dotted_name" => {
                     // `import a.b` binds `a`; `from m import x` binds
@@ -11225,6 +11255,145 @@ impl TreeSitterAnalyzer {
             }
         }
         (names, star)
+    }
+
+    /// What one top-level import statement proves: the module each name
+    /// means, written as a `module:`-prefixed path the lookups resolve
+    /// later. A head binds its TOP segment (`import a.b` binds `a` to
+    /// `module:a` — `a` is the top package, and `os.listdir` lives on
+    /// it, not on `os.path`); every spelled path and its prefixes land
+    /// in `known`, which is what says `os.path` was really imported.
+    /// An alias binds the full submodule (`import a.b as ab` really is
+    /// `a.b`); a from-import binds the leaf to its dotted source
+    /// (`x → module:m.x`) and never its module. Relative imports bind
+    /// nothing nameable without package context, so they poison; a
+    /// star poisons everything. Later statements overwrite
+    /// (`globals.insert`): a second import rebinds the same object,
+    /// and a later value or poison legitimately wins.
+    fn python_bind_import(
+        stmt: tree_sitter::Node,
+        source: &str,
+        globals: &mut HashMap<String, Option<String>>,
+        known: &mut std::collections::HashSet<String>,
+    ) {
+        let text =
+            |node: tree_sitter::Node| -> String { collapse_whitespace(&source[node.byte_range()]) };
+        let mut remember = |path: &str| {
+            let mut prefix = String::new();
+            for segment in path.split('.') {
+                if segment.is_empty() {
+                    return;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(segment);
+                known.insert(prefix.clone());
+            }
+        };
+        let mut cursor = stmt.walk();
+        if stmt.kind() == "import_statement" {
+            for item in stmt.children_by_field_name("name", &mut cursor) {
+                match item.kind() {
+                    "dotted_name" => {
+                        let path = text(item);
+                        let mut inner = item.walk();
+                        let head = item
+                            .children(&mut inner)
+                            .find(|leaf| leaf.kind() == "identifier")
+                            .map(text);
+                        if let Some(head) = head.filter(|head| !head.is_empty()) {
+                            let top = path.split('.').next().unwrap_or("").to_string();
+                            if !top.is_empty() {
+                                globals.insert(head, Some(format!("module:{top}")));
+                                remember(&path);
+                            }
+                        }
+                    }
+                    "aliased_import" => {
+                        let path = item
+                            .child_by_field_name("name")
+                            .map(text)
+                            .unwrap_or_default();
+                        let alias = item
+                            .child_by_field_name("alias")
+                            .map(text)
+                            .unwrap_or_default();
+                        if !path.is_empty() && !alias.is_empty() {
+                            globals.insert(alias, Some(format!("module:{path}")));
+                            remember(&path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let module = stmt.child_by_field_name("module_name");
+        let relative = module.is_some_and(|node| node.kind() == "relative_import");
+        let module_path = if relative {
+            None
+        } else {
+            module.map(text).filter(|path| !path.is_empty())
+        };
+        let mut inner = stmt.walk();
+        if stmt
+            .children(&mut inner)
+            .any(|child| child.kind() == "wildcard_import")
+        {
+            Self::python_poison_all(globals);
+            return;
+        }
+        // Each entry is the bound name plus its leaf, or `None` where
+        // nothing bindable stands behind it.
+        let mut bound: Vec<(String, Option<String>)> = Vec::new();
+        let mut names = stmt.walk();
+        for item in stmt.children_by_field_name("name", &mut names) {
+            match item.kind() {
+                "dotted_name" => {
+                    let path = text(item);
+                    // A from-list spells plain names; a dotted one is a
+                    // syntax error, so no executable file binds it.
+                    if !path.is_empty() && path.split('.').count() == 1 {
+                        bound.push((path.clone(), Some(path)));
+                    }
+                }
+                "aliased_import" => {
+                    let path = item
+                        .child_by_field_name("name")
+                        .map(text)
+                        .unwrap_or_default();
+                    let alias = item
+                        .child_by_field_name("alias")
+                        .map(text)
+                        .unwrap_or_default();
+                    if !alias.is_empty() {
+                        let leaf = if !path.is_empty() && path.split('.').count() == 1 {
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        bound.push((alias, leaf));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(module_path) = module_path else {
+            for (name, _) in bound {
+                Self::poison_declared(globals, name);
+            }
+            return;
+        };
+        remember(&module_path);
+        for (name, leaf) in bound {
+            match leaf {
+                Some(leaf) => {
+                    globals.insert(name, Some(format!("module:{module_path}.{leaf}")));
+                }
+                None => Self::poison_declared(globals, name),
+            }
+        }
     }
 
     /// Poison every module name one top-level statement rebinds:
@@ -15012,6 +15181,22 @@ impl TreeSitterAnalyzer {
             let Some(base_type) = base_type else {
                 continue;
             };
+            // A module binding resolves through the import table, not
+            // the class scopes: strip to the path and file the spelled
+            // owner. A head the imports bound (`import a.b` binds `a`)
+            // proves only a spelled submodule (`a.b ∈ known`); a
+            // from-bound head (`x → module:m.x`) takes one forgiven
+            // step with no gate — the documented from-grace. The
+            // stored `known` set tells the two apart: plain and alias
+            // heads always land in it, from-leaves normally do not.
+            if let Some(binding) = base_type.strip_prefix("module:") {
+                if let Some(owner) =
+                    Self::python_module_owner(binding, rest[0], &built.known_submodules)
+                {
+                    site.receiver_type = Some(owner);
+                }
+                continue;
+            }
             // A spelling that resolves to a same-file class records
             // qualified; anything else stays as written for the
             // query-time bridge.
@@ -15033,6 +15218,29 @@ impl TreeSitterAnalyzer {
             }
         }
         built
+    }
+
+    /// The owner one dotted step through a module binding proves:
+    /// `binding.rest` where the head's binding spells `binding`. A
+    /// head the imports spelled (`import a.b` binds `a`, and `a` with
+    /// every spelled path lands in `known`) proves only a spelled
+    /// submodule; anything else stays unknown, since a submodule the
+    /// file never imported may not exist. A from-bound head
+    /// (`x → module:m.x`) is not in `known` — only its module is —
+    /// so it takes the step ungated: the one-level from-grace.
+    fn python_module_owner(
+        binding: &str,
+        rest: &str,
+        known: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        if binding.is_empty() || rest.is_empty() {
+            return None;
+        }
+        let owner = format!("{binding}.{rest}");
+        if known.contains(binding) && !known.contains(&owner) {
+            return None;
+        }
+        Some(owner)
     }
 
     /// Shed parenthesised spellings: `(self).m()` reads its receiver
