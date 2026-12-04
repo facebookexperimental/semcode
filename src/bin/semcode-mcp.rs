@@ -6814,6 +6814,7 @@ async fn run() -> Result<()> {
             extra_roots: args.include_paths.clone(),
             profile: args.include_profile,
         });
+    server.db.create_tables().await?;
 
     let listener = match args.listen {
         Some(addr) => Some(
@@ -6830,11 +6831,6 @@ async fn run() -> Result<()> {
     let git_repo_for_indexing = args.git_repo.clone();
     let indexing_state_for_bg = server.indexing_state.clone();
     tokio::spawn(async move {
-        // Ensure tables exist before indexing
-        if let Err(e) = db_for_indexing.create_tables().await {
-            eprintln!("[Background] Error creating/verifying tables: {}", e);
-        }
-
         index_current_commit_background(
             db_for_indexing,
             git_repo_for_indexing,

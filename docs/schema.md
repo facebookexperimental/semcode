@@ -45,6 +45,7 @@ The database consists of the following tables:
 16. **file_includes** - Per-file `#include` / `#include_next` directives extracted from C/C++ files
 17. **base_classes** - Each class's direct bases, as written
 18. **schema_meta** - What wrote the index
+19. **type_references** - Reverse lookup from a referenced type name to functions and type definitions
 
 ## Table Schemas
 
@@ -656,6 +657,26 @@ value               (Utf8, NOT NULL)     - The value
   than answering from rows that predate what it extracts
 - Which rows were indexed under which rules is a per-file question, answered
   by `processed_files.extractor_version` rather than here
+
+### 19. type_references
+
+`file_survey` counts distinct referrers through this table. Each row records
+one referenced type name and one referrer at a stored file version.
+
+```
+referenced_type     (Utf8, NOT NULL)
+referrer_kind       (Utf8, NOT NULL)     - function or type
+referrer_name       (Utf8, NOT NULL)
+file_path           (Utf8, NOT NULL)
+line                (Int64, NOT NULL)
+git_file_hash       (Utf8, NOT NULL)     - Git blob hash of the referrer's file
+```
+
+A B-tree on `referenced_type` serves survey queries. A B-tree on
+`git_file_hash` helps refresh references for affected file versions. Schema
+v20 backfills the table from both existing JSON relationship columns before
+recording the upgrade. Run one writer per database and upgrade every writing
+binary before using the migrated database.
 
 ## Key Features
 

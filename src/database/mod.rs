@@ -24,6 +24,7 @@ pub mod unresolved_edges;
 pub use schema::SCHEMA_VERSION;
 pub mod search;
 mod symbol_filename;
+mod type_references;
 mod types;
 mod vectors;
 

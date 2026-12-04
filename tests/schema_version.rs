@@ -33,6 +33,71 @@ async fn a_fresh_index_is_current() {
 }
 
 #[tokio::test]
+async fn version_20_backfills_type_references_from_version_19() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = manager(dir.path()).await;
+    db.insert_types(vec![semcode::TypeInfo {
+        name: "referrer".to_string(),
+        file_path: "a.h".to_string(),
+        git_file_hash: "abc".to_string(),
+        line_start: 1,
+        kind: "struct".to_string(),
+        size: None,
+        members: Vec::new(),
+        definition: "struct referrer { struct target *p; };".to_string(),
+        types: Some(vec!["target".to_string(), "target".to_string()]),
+        qualifier: None,
+    }])
+    .await
+    .unwrap();
+    // A v19 database can still contain files stamped by an older extractor.
+    db.mark_files_processed(vec![ProcessedFileRecord {
+        file: "a.h".to_string(),
+        git_sha: None,
+        git_file_sha: "abc".to_string(),
+        extractor_version: Some("11".to_string()),
+    }])
+    .await
+    .unwrap();
+    let connection = db.connection();
+    connection
+        .open_table("schema_meta")
+        .execute()
+        .await
+        .unwrap()
+        .update()
+        .only_if("key = 'schema_version'")
+        .column("value", "'19'")
+        .execute()
+        .await
+        .unwrap();
+    connection.drop_table("type_references", &[]).await.unwrap();
+    drop(db);
+
+    let db = manager(dir.path()).await;
+    assert_eq!(db.stored_schema_version().await.unwrap(), Some(20));
+    let table = db
+        .connection()
+        .open_table("type_references")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(
+        table
+            .count_rows(Some("referenced_type = 'target'".to_string()))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(table
+        .list_indices()
+        .await
+        .unwrap()
+        .iter()
+        .any(|index| index.columns == ["referenced_type"]));
+}
+
+#[tokio::test]
 async fn an_index_without_a_mark_is_stamped_not_dropped() {
     // What an older semcode leaves behind: tables with rows in them and no
     // record of what wrote them. Creating the missing table must not claim

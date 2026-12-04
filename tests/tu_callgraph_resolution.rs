@@ -527,6 +527,28 @@ async fn run_mcp_tool_with_args(
         .unwrap();
     let _init_reply = read_response(&mut stdout, 1).await;
 
+    timeout(Duration::from_secs(20), async {
+        let probe = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "indexing_status", "arguments": {}}
+        });
+        loop {
+            stdin
+                .write_all(format!("{probe}\n").as_bytes())
+                .await
+                .unwrap();
+            let reply = read_response(&mut stdout, 3).await;
+            let status = reply["result"]["content"][0]["text"].as_str().unwrap();
+            if status.contains("Status: Completed") {
+                break;
+            }
+            assert!(!status.contains("Status: Failed"), "{status}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("background index did not complete");
+
     let call = json!({
         "jsonrpc": "2.0",
         "id": 2,

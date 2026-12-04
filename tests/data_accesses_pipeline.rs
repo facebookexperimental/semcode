@@ -394,8 +394,22 @@ async fn awkward_names_still_match() {
 /// One `tools/call` round trip against a scratch MCP server.
 async fn mcp_tool_call(dir: &Path, id: u64, tool: &str, arguments: serde_json::Value) -> String {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
-    use tokio::time::{timeout, Duration};
+    use tokio::process::{ChildStdout, Command};
+    use tokio::time::{sleep, timeout, Duration};
+
+    async fn reply(lines: &mut tokio::io::Lines<BufReader<ChildStdout>>, id: u64) -> String {
+        let tag = format!("\"id\":{id}");
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                if line.contains(&tag) {
+                    return line;
+                }
+            }
+        })
+        .await
+        .expect("no reply")
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_semcode-mcp"))
         .arg("--database")
         .arg(dir.join(".semcode.db"))
@@ -424,17 +438,31 @@ async fn mcp_tool_call(dir: &Path, id: u64, tool: &str, arguments: serde_json::V
         .write_all(format!("{hello}\n").as_bytes())
         .await
         .unwrap();
-    loop {
-        let line = timeout(Duration::from_secs(60), lines.next_line())
-            .await
-            .expect("no reply")
-            .unwrap()
-            .unwrap();
-        if line.contains("\"id\":0") {
-            assert!(!line.contains("\"error\""), "{line}");
-            break;
+    let hello = reply(&mut lines, 0).await;
+    assert!(!hello.contains("\"error\""), "{hello}");
+
+    // Schema setup completes before serving. The background commit check
+    // can still be underway when the first database-backed tool is called.
+    timeout(Duration::from_secs(60), async {
+        let probe = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "indexing_status", "arguments": {}}
+        });
+        loop {
+            stdin
+                .write_all(format!("{probe}\n").as_bytes())
+                .await
+                .unwrap();
+            let status = reply(&mut lines, 1).await;
+            if status.contains("Completed") {
+                break;
+            }
+            assert!(!status.contains("Failed"), "{status}");
+            sleep(Duration::from_millis(50)).await;
         }
-    }
+    })
+    .await
+    .expect("background index did not complete");
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments}
@@ -443,19 +471,7 @@ async fn mcp_tool_call(dir: &Path, id: u64, tool: &str, arguments: serde_json::V
         .write_all(format!("{call}\n").as_bytes())
         .await
         .unwrap();
-    // The server emits log notifications before the tool result: read
-    // until the reply carrying our id arrives.
-    let id_tag = format!("\"id\":{id}");
-    loop {
-        let line = timeout(Duration::from_secs(60), lines.next_line())
-            .await
-            .expect("no reply")
-            .unwrap()
-            .unwrap();
-        if line.contains(&id_tag) {
-            return line;
-        }
-    }
+    reply(&mut lines, id).await
 }
 
 #[tokio::test]
