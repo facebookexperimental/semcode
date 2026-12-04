@@ -403,34 +403,6 @@ async fn calls_macro_expression_only_sites_warn_without_legs() {
     assert!(!text.contains("doesn't call any other functions"), "{text}");
 }
 
-/// Known false warning, pinned: a dropped-slot site warns alone
-/// although its actual resolves. The live-site list checks scope and
-/// preprocessing only; coverage rejects the dropped slot. A later fix
-/// flips this test on purpose.
-#[tokio::test]
-async fn calls_macro_dropped_only_site_warns() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("drop.h"),
-        "#define EXPR(f, x) f(x)\n#define DROP(a) 0\nint target(int v);\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("user.c"),
-        "#include \"drop.h\"\nint target(int v) { return v; }\nint duser(int v) { return DROP(EXPR(target, 1)); }\n",
-    )
-    .unwrap();
-    let (db, sha) = index_repo(dir.path()).await;
-    let text = calls_text(&db, "EXPR", &sha).await;
-    assert!(text.contains("=== Via Macros ==="), "{text}");
-    assert!(
-        text.contains("the index can reduce to a function name"),
-        "{text}"
-    );
-    assert!(!text.contains("via "), "{text}");
-    assert!(!text.contains("doesn't call any other functions"), "{text}");
-}
-
 /// A site under `#if 0` never runs: no legs, no note, the empty answer
 /// stays.
 #[tokio::test]

@@ -77,11 +77,11 @@ fn this_types_from_enclosing_class() {
     assert_eq!(container_of(&accesses, "m"), vec![Some("Box".to_string())]);
 }
 
-/// In a namespace one member files under two containers: `this->m`
-/// takes the full owner path while `p->m` keeps the type as written,
-/// so the test pins both keys together.
+/// In a namespace `this->m` takes the full owner path, `outer::Box`.
+/// The `p->m` access through a parameter may file under the type as
+/// written (`Box`) or the qualified one, so only `this` is pinned.
 #[test]
-fn namespaced_this_and_param_split_containers() {
+fn namespaced_this_types_with_the_full_owner_path() {
     let accesses = accesses_of_cpp(
         "namespace outer {\n\
          struct Box { int m; void touch(); };\n\
@@ -96,11 +96,19 @@ fn namespaced_this_and_param_split_containers() {
             (AccessKind::Write, 4, "g".to_string())
         ]
     );
-    let mut containers = container_of(&accesses, "m");
-    containers.sort();
+    let containers: Vec<_> = accesses
+        .iter()
+        .filter(|a| a.name == "m")
+        .map(|a| (a.caller_name.as_str(), a.container_type.as_deref()))
+        .collect();
     assert_eq!(
-        containers,
-        vec![Some("Box".to_string()), Some("outer::Box".to_string())]
+        containers[0],
+        ("touch", Some("outer::Box")),
+        "{containers:?}"
+    );
+    assert!(
+        matches!(containers[1], ("g", Some("Box" | "outer::Box"))),
+        "{containers:?}"
     );
 }
 

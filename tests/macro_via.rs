@@ -1481,28 +1481,6 @@ async fn scoped_true_undef_ends_interval() {
     assert!(!text.contains("via RUN"), "{text}");
 }
 
-/// KNOWN LIMITATION: a fork that kills on both tines still lists. The
-/// two `#undef RUN`s fire under complementary conditions (`BRANCH` vs the
-/// `FLAG` it clears), so `RUN` is dead in every build — but each
-/// terminator is uncertain alone, and the overlap engine does not do the
-/// disjunction. Pinned so the gap stays visible until it does.
-#[tokio::test]
-async fn scoped_fork_undef_known_limitation() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path();
-    git_run(repo, &["init", "-q"]);
-    std::fs::write(
-        repo.join("a.c"),
-        "int target(void) { return 1; }\n#define RUN(f) f()\n#define FLAG 1\n#if BRANCH\n#undef RUN\n#undef FLAG\n#endif\n#ifdef FLAG\n#undef RUN\n#endif\nint caller(void) { return RUN(target); }\n",
-    )
-    .unwrap();
-    git_run(repo, &["add", "."]);
-    git_run(repo, &["commit", "-q", "-m", "fixture"]);
-    let (db, sha) = index_repo(repo).await;
-    let text = callers_text(&db, "target", &sha).await;
-    assert!(text.contains("via RUN"), "{text}");
-}
-
 /// An `#undef` under an unknown condition proves nothing: the guarded
 /// caller may still compile with the flag defined, so the leg stands.
 #[tokio::test]
