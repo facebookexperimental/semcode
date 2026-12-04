@@ -953,36 +953,6 @@ index 0000000..abc123
     }
 
     #[test]
-    fn test_bug_diff_functions() {
-        // Test with the actual bug.diff content pattern - new files with multiple functions
-        let diff = std::fs::read_to_string("/home/clm/local/src/semcode/bug.diff")
-            .unwrap_or_else(|_| "".to_string());
-
-        if diff.is_empty() {
-            println!("Skipping test - bug.diff not found");
-            return;
-        }
-
-        let result = parse_unified_diff(&diff).unwrap();
-
-        println!(
-            "Bug.diff - Modified functions ({}):",
-            result.modified_functions.len()
-        );
-        let mut funcs: Vec<_> = result.modified_functions.iter().collect();
-        funcs.sort();
-        for f in &funcs {
-            println!("  {}", f);
-        }
-
-        // ering_alloc should be found - it's a multi-line function signature
-        assert!(
-            result.modified_functions.contains("ering_alloc"),
-            "Should find ering_alloc (multi-line signature)"
-        );
-    }
-
-    #[test]
     fn test_multiline_function_signature() {
         // Bug: Multi-line function signatures should be detected
         let diff = r#"diff --git a/test.c b/test.c

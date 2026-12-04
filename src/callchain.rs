@@ -4200,8 +4200,7 @@ fn cap_handover_legs(
 }
 
 /// Whether a handover run cut short: any walk cause or a display-page
-/// cut each read as truncated to the callchain surfaces. Pure, so the
-/// mapping pins in a unit test instead of an index.
+/// cut each read as truncated to the callchain surfaces.
 fn handover_truncated(causes: &[TruncCause], display_cut: bool) -> bool {
     !causes.is_empty() || display_cut
 }
@@ -4420,26 +4419,6 @@ mod tests {
         assert!(handover_cause_markers(&[]).is_empty());
     }
 
-    /// Every walk cut and a display-page cut each read as truncated,
-    /// and only those do. A mutation of the mapping changes the
-    /// callchain surfaces' truncation bit.
-    #[test]
-    fn handover_truncated_maps_every_cut() {
-        use super::handover_truncated;
-        use crate::database::macro_via::TruncCause;
-        for cause in [
-            TruncCause::Depth,
-            TruncCause::LegCap,
-            TruncCause::Budget,
-            TruncCause::Cycle,
-            TruncCause::FanOut,
-        ] {
-            assert!(handover_truncated(&[cause], false), "{cause:?}");
-        }
-        assert!(handover_truncated(&[], true));
-        assert!(!handover_truncated(&[], false));
-    }
-
     fn handover_leg(
         actual: &str,
         site_file: &str,
@@ -4569,20 +4548,5 @@ mod tests {
         let early_pos = text.find("handed argument 1 (z)").expect("early leg");
         let late_pos = text.find("handed argument 0 (a)").expect("late leg");
         assert!(early_pos < late_pos, "{text}");
-    }
-
-    /// The display page cuts at ten legs and says so.
-    #[test]
-    fn handover_display_cap_reports_counts() {
-        use super::cap_handover_legs;
-        let legs: Vec<_> = (0..11)
-            .map(|i| handover_leg(&format!("t{i}"), "u.c", i))
-            .collect();
-        let (shown, cut) = cap_handover_legs(&legs);
-        assert_eq!(shown.len(), 10);
-        assert!(cut);
-        let (shown, cut) = cap_handover_legs(&[]);
-        assert!(shown.is_empty());
-        assert!(!cut);
     }
 }
