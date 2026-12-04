@@ -282,3 +282,71 @@ fn typed_sites_skip_dispatch_untyped_keep_rows() {
         "{rows:?}"
     );
 }
+
+/// Owners that disagree keep the dispatch row: a `with`-copied
+/// receiver and a container-invoked closure tag nothing, so the
+/// member-name row stays where the qualified answers vanish.
+#[test]
+fn disputed_receivers_keep_dispatch_rows() {
+    let rows = dispatch_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Suppress:\n\
+         \x20   def __enter__(self):\n\
+         \x20       return self\n\
+         \x20   def __exit__(self, *a):\n\
+         \x20       return True\n\
+         def copied(skip):\n\
+         \x20   x = C()\n\
+         \x20   with Suppress():\n\
+         \x20       if skip:\n\
+         \x20           raise ValueError()\n\
+         \x20       class x:\n\
+         \x20           @staticmethod\n\
+         \x20           def m():\n\
+         \x20               pass\n\
+         \x20   y = x\n\
+         \x20   y.m()\n\
+         def smuggled(x):\n\
+         \x20   def inner():\n\
+         \x20       return x.m()\n\
+         \x20   a = inner\n\
+         \x20   early = [a][0]()\n\
+         \x20   class x:\n\
+         \x20       @staticmethod\n\
+         \x20       def m():\n\
+         \x20           pass\n\
+         \x20   return early, inner\n",
+    );
+    assert!(
+        rows.iter()
+            .any(|(member, caller)| member == "m" && caller == "copied"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(member, caller)| member == "m" && caller == "inner"),
+        "{rows:?}"
+    );
+}
+
+/// A bare annotation proves nothing, so the member read keeps its
+/// dispatch row: no qualified answer exists to carry the call.
+#[test]
+fn bare_annotation_keeps_dispatch_row() {
+    let rows = dispatch_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Box:\n\
+         \x20   h: C\n\
+         def f(b):\n\
+         \x20   return b.h.m()\n",
+    );
+    assert!(
+        rows.iter()
+            .any(|(member, caller)| member == "m" && caller == "f"),
+        "{rows:?}"
+    );
+}

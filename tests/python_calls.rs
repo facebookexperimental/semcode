@@ -134,8 +134,9 @@ fn constructor_attribute_tags_qualified() {
     );
 }
 
-/// A class-body annotation proves the attribute the same way: no
-/// constructor write needed.
+/// A bare annotation assigns nothing: the instance never gains the
+/// attribute, so reads through it prove nothing. An annotation only
+/// governs a value the body actually writes.
 #[test]
 fn class_body_annotation_proves_attribute() {
     let functions = functions_of_py(
@@ -147,10 +148,7 @@ fn class_body_annotation_proves_attribute() {
          \x20   def m(self):\n\
          \x20       pass\n",
     );
-    assert_eq!(
-        tagged(calls_of(&functions, "touch"), "m"),
-        vec!["Helper".to_string()]
-    );
+    assert!(tagged(calls_of(&functions, "touch"), "m").is_empty());
 }
 
 /// Another method's write poisons the constructor's proof: the read
@@ -1081,4 +1079,2920 @@ fn nonlocal_copy_stays_unknown() {
     let calls = calls_of(&functions, "outer");
     assert!(tagged(calls, "process").is_empty());
     assert!(tagged(calls, "direct").is_empty());
+}
+
+/// A nested construction belongs to its own function: the outer
+/// function keeps its own class edge beside the nested one, one edge
+/// per distinct class found.
+#[test]
+fn nested_construction_belongs_to_nested_function() {
+    let functions = functions_of_py(
+        "def f():\n\
+         \x20   def inner():\n\
+         \x20       class Test:\n\
+         \x20           pass\n\
+         \x20       return Test()\n\
+         \x20   class Test:\n\
+         \x20       pass\n\
+         \x20   return Test()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "__init__"),
+        vec!["test.f.<locals>.Test".to_string()]
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "__init__"),
+        vec!["test.f.<locals>.inner.<locals>.Test".to_string()]
+    );
+}
+
+/// A loop kill shadows the class name even where no binding
+/// timestamps it: only the post-loop value executes, never the class.
+#[test]
+fn loop_kill_shadows_class_name() {
+    let functions = functions_of_py(
+        "def f():\n\
+         \x20   class C:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   class Gadget:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   for i in range(2):\n\
+         \x20       if i:\n\
+         \x20           C.m()\n\
+         \x20       C = Gadget\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A copy stamped while walking sees the loop head kill: the head
+/// events land before the walk, not after it.
+#[test]
+fn loop_body_copy_of_rebound_name_stays_unknown() {
+    let functions = functions_of_py(
+        "def f():\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   for i in items:\n\
+         \x20       y = K()\n\
+         \x20       K = wrap(K)\n\
+         \x20       y.m()\n",
+    );
+    let calls = calls_of(&functions, "f");
+    assert!(tagged(calls, "m").is_empty());
+    assert!(tagged(calls, "__init__").is_empty());
+}
+
+/// A constructor copy through a killed-unknown head proves nothing:
+/// the timeline's kill applies with no binding beside it.
+#[test]
+fn ctor_copy_through_killed_head_proves_nothing() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Box:\n\
+         \x20   def __init__(self):\n\
+         \x20       for i in items:\n\
+         \x20           self.made = C()\n\
+         \x20           C = wrap(C)\n\
+         \x20   def touch(self):\n\
+         \x20       self.made.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "touch"), "m").is_empty());
+}
+
+/// A copy after the loop reads the killed name, not the pre-loop
+/// proof: head events land before the walk, so stamps see them.
+#[test]
+fn post_loop_copy_of_rebound_name_stays_unknown() {
+    let functions = functions_of_py(
+        "def f():\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   w = K()\n\
+         \x20   for i in items:\n\
+         \x20       w = wrap(w)\n\
+         \x20   y = w\n\
+         \x20   y.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// An uncertain re-annotation falls back to the right-hand side, not
+/// the annotation: the field becomes Gadget under Any, so no C edge.
+#[test]
+fn uncertain_annotation_falls_back_to_rhs() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         from typing import Any\n\
+         class Box:\n\
+         \x20def __init__(self):\n\
+         \x20\x20self.h=C()\n\
+         \x20\x20self.h: Any=Gadget()\n\
+         def f(b:Box): b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A `return` on one path suppresses the write below it: the early
+/// return keeps Gadget, so no C edge.
+#[test]
+fn early_return_suppresses_later_write() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Box:\n\
+         \x20h=Gadget()\n\
+         \x20def __init__(self,flag):\n\
+         \x20\x20if flag: return\n\
+         \x20\x20self.h=C()\n\
+         def f(b:Box): b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A `with` body is conditional: the suppressed write never proves,
+/// so no C edge.
+#[test]
+fn with_body_write_stays_conditional() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Suppress:\n\
+         \x20def __enter__(self): return self\n\
+         \x20def __exit__(self,*args): return True\n\
+         def boom(): raise RuntimeError()\n\
+         class Box:\n\
+         \x20h=Gadget()\n\
+         \x20def __init__(self):\n\
+         \x20\x20with Suppress():\n\
+         \x20\x20\x20boom()\n\
+         \x20\x20\x20self.h=C()\n\
+         def f(b:Box): b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A nested function that never runs inside the enclosing body sees
+/// the final state: the late outer write proves C at call time.
+#[test]
+fn escaped_closure_sees_final_enclosing_state() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A nested `def` shadows a same-scope class for later reads: the
+/// call stays a plain row with no constructor edge.
+#[test]
+fn nested_def_name_shadows_local_class() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20class K:\n\
+         \x20\x20def __init__(self): pass\n\
+         \x20def K(): return Gadget()\n\
+         \x20return K()\n",
+    );
+    let calls = calls_of(&functions, "outer");
+    assert!(has_plain(calls, "K"));
+    assert!(tagged(calls, "__init__").is_empty());
+}
+
+/// A loop-head kill shadows the class name for sites the loop can
+/// reach back over: only Gadget.m executes, so no C edge.
+#[test]
+fn loop_kill_shadows_class_name_for_reached_sites() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20class C:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20class Gadget:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20for i in range(2):\n\
+         \x20\x20if i: C.m()\n\
+         \x20\x20C=Gadget\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A parameter annotation evaluates where the function is defined:
+/// the local class does not capture the annotation's spelling.
+#[test]
+fn annotation_spelling_belongs_to_def_scope() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f(x: C):\n\
+         \x20   class C:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A constructor in nested scope attributes to the nested class:
+/// each `Test()` meets the definition enclosing its site.
+#[test]
+fn nested_construction_belongs_to_nested_scope() {
+    let functions = functions_of_py(
+        "def outer():\n\
+         \x20   def inner():\n\
+         \x20       class Test:\n\
+         \x20           pass\n\
+         \x20       return Test()\n\
+         \x20   class Test:\n\
+         \x20       pass\n\
+         \x20   return Test()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "outer"), "__init__"),
+        vec!["test.outer.<locals>.Test".to_string()]
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "__init__"),
+        vec!["test.outer.<locals>.inner.<locals>.Test".to_string()]
+    );
+}
+
+/// A conditional `def` shadows a module class: the name may hold a
+/// function at runtime, so no constructor edge.
+#[test]
+fn conditional_def_shadows_module_class() {
+    let functions = functions_of_py(
+        "class K:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         if cond:\n\
+         \x20   def K():\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   return K()\n",
+    );
+    let calls = calls_of(&functions, "f");
+    assert!(has_plain(calls, "K"));
+    assert!(tagged(calls, "__init__").is_empty());
+}
+
+/// A static call through an unbound class name records qualified:
+/// the spelling meets its definition, not the bare name.
+#[test]
+fn unbound_class_spelling_records_qualified() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   @staticmethod\n\
+         \x20   def m():\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   C.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// An assigned value overwrites its annotation: `p: K = K()` builds
+/// the local class, not the annotation's spelling.
+#[test]
+fn assigned_value_governs_over_annotation() {
+    let functions = functions_of_py(
+        "class K:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f(p: K):\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   p: K = K()\n\
+         \x20   p.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// The same without an annotation: the built local class proves.
+#[test]
+fn assigned_local_class_proves_without_annotation() {
+    let functions = functions_of_py(
+        "def f(p):\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   p = K()\n\
+         \x20   p.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// At module level the value governs too: `x: C = Gadget()` holds Gadget.
+#[test]
+fn module_value_governs_over_annotation() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Gadget:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         x: C = Gadget()\n\
+         def f():\n\
+         \x20   x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// An alias invoked before the final write sees the early value as
+/// well as the late one: `alias()` runs the closure while Gadget holds.
+#[test]
+fn closure_alias_invocation_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20alias=inner\n\
+         \x20alias()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A direct capture reads the same final state a copy does: the
+/// call-site lookup shares the capture resolver.
+#[test]
+fn direct_capture_sees_final_write() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20x.m()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// An escape before the last write invalidates the final state: the
+/// flag permits either Gadget or C.
+#[test]
+fn early_escape_invalidates_final_state() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget, flag):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20if flag: return inner\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A copy preserves annotation identity: the object still belongs to
+/// the definition's class, not the body's same-named one.
+#[test]
+fn annotation_copy_preserves_identity() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f(x: C):\n\
+         \x20   class C:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   y = x\n\
+         \x20   y.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A closure passed to another call may run synchronously: `map`
+/// runs it while Gadget holds.
+#[test]
+fn closure_map_argument_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20list(map(inner, [1]))\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A decorator call runs at definition time: `@inner()` sees Gadget.
+#[test]
+fn closure_decorator_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20@inner()\n\
+         \x20def deco(): pass\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// Applying a decorator invokes it at definition time too: a bare
+/// `@inner` runs while Gadget holds.
+#[test]
+fn closure_bare_decorator_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20@inner\n\
+         \x20def deco(): pass\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// Yielding before the last write escapes early: the consumer may
+/// resume before C lands.
+#[test]
+fn closure_yield_before_write_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20yield inner\n\
+         \x20x=C()\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// Yielding after the last write escapes final: nothing overwrites C
+/// before the consumer resumes.
+#[test]
+fn closure_yield_after_write_sees_final() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20x=C()\n\
+         \x20yield inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// Calling through an alias runs the closure mid-body: `g()` sees Gadget.
+#[test]
+fn closure_alias_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20g=inner\n\
+         \x20g()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A sibling body runs on unknown timing: a call there sees Gadget.
+#[test]
+fn closure_sibling_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20class K:\n\
+         \x20\x20def go(self):\n\
+         \x20\x20\x20inner()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A method-style invocation runs it too: `K().inner()` sees Gadget.
+#[test]
+fn closure_method_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20class K:\n\
+         \x20\x20def inner(self):\n\
+         \x20\x20\x20y=x\n\
+         \x20\x20\x20y.m()\n\
+         \x20K().inner()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// An invoked closure with a conflicting later write proves nothing:
+/// the mid-body call sees Gadget, later ones C.
+#[test]
+fn invoked_closure_conflict_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20inner()\n\
+         \x20x=C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A loop write after the definition keeps the capture uncertain: an
+/// empty first trip still sees Gadget.
+#[test]
+fn loop_write_after_def_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20for i in r:\n\
+         \x20\x20x=f(i)\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// Two constructions of one class file one edge: the edge names the
+/// (caller, initializer) pair, not each site.
+#[test]
+fn double_construction_files_one_edge() {
+    let functions = functions_of_py(
+        "class K:\n\
+         \x20   pass\n\
+         def f():\n\
+         \x20   K()\n\
+         \x20   K()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "__init__"),
+        vec!["test.K".to_string()]
+    );
+}
+
+/// A copy of a loop-killed name with no binding proves nothing: the
+/// head kill owns the name, not the module class.
+#[test]
+fn loop_head_copy_without_binding_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   for i in r:\n\
+         \x20       C = wrap(C)\n\
+         \x20       y = C\n\
+         \x20       y.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// An invoked closure after a loop write sees the last trip's value,
+/// which the loop may never produce: unknown either way.
+#[test]
+fn invoked_loop_write_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def __init__(self,*a): pass\n\
+         \x20def m(self): pass\n\
+         def outer(x:Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y=x\n\
+         \x20\x20y.m()\n\
+         \x20for i in r:\n\
+         \x20\x20x=f(i)\n\
+         \x20inner()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A loop-defined function shadows its class for later reads: the
+/// loop may bind the function, so no constructor edge.
+#[test]
+fn loop_defined_function_shadows_class() {
+    let functions = functions_of_py(
+        "class K:\n\
+         \x20   pass\n\
+         def f():\n\
+         \x20   for i in r:\n\
+         \x20       def K(): pass\n\
+         \x20   K()\n",
+    );
+    let calls = calls_of(&functions, "f");
+    assert!(has_plain(calls, "K"));
+    assert!(tagged(calls, "__init__").is_empty());
+}
+
+/// A conditional class over a proven binding clobbers it for
+/// readers: the name may hold either value, so no member edge.
+#[test]
+fn conditional_class_clobbers_member_read() {
+    let functions = functions_of_py(
+        "class Klass:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         K: Klass = make()\n\
+         if cond:\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         def f():\n\
+         \x20   K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A raise before a write never completes past it, but the write
+/// still lands on every completing path: the edge survives.
+#[test]
+fn raise_before_write_keeps_edge() {
+    let functions = functions_of_py(
+        "class Condition:\n\
+         \x20   def hold(self):\n\
+         \x20       pass\n\
+         class Barrier:\n\
+         \x20   def __init__(self, parties):\n\
+         \x20       if parties < 1: raise ValueError()\n\
+         \x20       self._cond = Condition()\n\
+         \x20   def pause(self):\n\
+         \x20       self._cond.hold()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "pause"), "hold"),
+        vec!["test.Condition".to_string()]
+    );
+}
+
+/// A class defined in a loop body constructs each trip: the edge
+/// names the loop-local class.
+#[test]
+fn loop_defined_class_constructs() {
+    let functions = functions_of_py(
+        "def f():\n\
+         \x20   for i in r:\n\
+         \x20       class K:\n\
+         \x20           pass\n\
+         \x20       return K()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "__init__"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A straight-line class overwrites its function binding: the later
+/// read sees the class, not the factory value.
+#[test]
+fn function_straight_class_overwrites_binding() {
+    let functions = functions_of_py(
+        "class Klass:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   K = make()\n\
+         \x20   class K:\n\
+         \x20       def m(self):\n\
+         \x20           pass\n\
+         \x20   K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A conditional class over a function binding kills it: the branch
+/// may or may not run, so no edge.
+#[test]
+fn function_conditional_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   K = Alias()\n\
+         \x20   if cond:\n\
+         \x20       class K:\n\
+         \x20           def m(self):\n\
+         \x20               pass\n\
+         \x20   K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A copy after a conditional class stays unknown too: the kill
+/// shadows the proven binding the copy would otherwise keep.
+#[test]
+fn copy_after_conditional_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f(c):\n\
+         \x20   K = Alias()\n\
+         \x20   if c:\n\
+         \x20       class K:\n\
+         \x20           def m(self):\n\
+         \x20               pass\n\
+         \x20   y = K\n\
+         \x20   y.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A straight-line class clobbers a proven module binding: the class
+/// table answers fresh instead of the stale value.
+#[test]
+fn module_straight_class_clobbers_binding() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         K = Alias()\n\
+         class K:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.K".to_string()]
+    );
+}
+
+/// A suppressed `with` write to a local never proves: the old value
+/// survives the exception, so no edge.
+#[test]
+fn with_suppressed_local_write_stays_unknown() {
+    let functions = functions_of_py(
+        "class Suppress:\n\
+         \x20   def __enter__(self):\n\
+         \x20       return self\n\
+         \x20   def __exit__(self, *a):\n\
+         \x20       return True\n\
+         def boom():\n\
+         \x20   raise RuntimeError()\n\
+         class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Gadget:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         def f():\n\
+         \x20   x = Gadget()\n\
+         \x20   with Suppress():\n\
+         \x20       boom()\n\
+         \x20       x = C()\n\
+         \x20   x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A module `Any` falls back to its value: the annotation states
+/// nothing, so the proven right-hand side governs.
+#[test]
+fn module_any_falls_back_to_rhs() {
+    let functions = functions_of_py(
+        "from typing import Any\n\
+         class Gadget:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         x: Any = Gadget()\n\
+         def f():\n\
+         \x20   x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// A qualified annotation defers to a proven local value: the
+/// attribute holds what the constructor built, not the import.
+#[test]
+fn attr_qualified_annotation_defers_to_value() {
+    let functions = functions_of_py(
+        "import mod\n\
+         class Box:\n\
+         \x20   def __init__(self):\n\
+         \x20       class K:\n\
+         \x20           def m(self):\n\
+         \x20               pass\n\
+         \x20       self.h: mod.K = K()\n\
+         \x20   def touch(self):\n\
+         \x20       self.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "touch"), "m"),
+        vec!["test.Box.__init__.<locals>.K".to_string()]
+    );
+}
+
+/// A module annotation with an unproven value still qualifies: the
+/// spelling names the same-file class, so the edge meets it.
+#[test]
+fn module_annotation_qualifies_same_file_class() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         x: C = make()\n\
+         def f():\n\
+         \x20   x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A dotted base resolving as-written still qualifies: the owner
+/// must spell the class for the attribute table to hit it.
+#[test]
+fn dotted_base_qualifies_for_attr_lookup() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20   def m(self):\n\
+         \x20       pass\n\
+         class Box:\n\
+         \x20   def __init__(self):\n\
+         \x20       self.h = C()\n\
+         b: Box = make()\n\
+         def f():\n\
+         \x20   b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A class defined after the nested function takes the name where
+/// every escape follows it: the stale parameter type must not win.
+#[test]
+fn post_definition_class_takes_escaped_direct_read() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20x.m()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// The same, through a copy: copies and direct reads share the
+/// capture resolver, so both see the later class.
+#[test]
+fn post_definition_class_takes_escaped_copy() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y = x\n\
+         \x20\x20y.m()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// A class body binds the class namespace, never the enclosing
+/// one: a class-level write in a loop does not rebind the outer
+/// name.
+#[test]
+fn class_body_write_in_loop_keeps_outer_proof() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def f(w: C):\n\
+         \x20for i in range(2):\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20w = Gadget()\n\
+         \x20w.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// The same for a method name: defining `w` as a method does not
+/// rebind the enclosing `w`.
+#[test]
+fn class_method_name_in_loop_keeps_outer_proof() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def f(w: C):\n\
+         \x20for i in range(2):\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def w(self): pass\n\
+         \x20w.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.C".to_string()]
+    );
+}
+
+/// A bare annotation statement binds nothing: the first parameter
+/// reads no type from it, wherever the annotation stands.
+#[test]
+fn bare_body_annotation_seeds_no_parameter() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def f(x):\n\
+         \x20x.m()\n\
+         \x20x: C\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A class-level value governs its annotation: `h: C = Gadget()`
+/// constructs Gadget, not C.
+#[test]
+fn class_attribute_value_governs_over_annotation() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         class Box:\n\
+         \x20h: C = Gadget()\n\
+         def f(b: Box):\n\
+         \x20b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// An invocation through an alias chain still invokes: the closure
+/// runs before the last write, so disagreeing values stay unknown.
+#[test]
+fn alias_chain_invocation_forces_set_rule() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20x.m()\n\
+         \x20a = inner\n\
+         \x20b = a\n\
+         \x20b()\n\
+         \x20x = C()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A plain method's non-`self` first parameter is ordinary: without
+/// an annotation it proves nothing, even inside a class.
+#[test]
+fn plain_method_non_self_first_param_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Box:\n\
+         \x20def f(x):\n\
+         \x20\x20x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A later class binds the name where nothing else does: with no
+/// other binding and an escape after it, the capture is the class.
+#[test]
+fn post_definition_class_binds_unbound_name() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20def inner():\n\
+         \x20\x20y = x\n\
+         \x20\x20y.m()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return inner\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// A later class races a mid-body invocation: the invocation may
+/// predate the class, so the capture stays unknown.
+#[test]
+fn post_definition_class_unproves_invoked_capture() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20y = x\n\
+         \x20\x20y.m()\n\
+         \x20inner()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A store into a container smuggles the closure: the call through
+/// it may predate the last write, so the vote decides.
+#[test]
+fn container_store_before_write_forces_set_rule() {
+    for body in [
+        "hs = [g]\n hs[0]()\n",
+        "o.cb = g\n o.fire()\n",
+        "d['k'] = g\n d['k']()\n",
+    ] {
+        let functions = functions_of_py(&format!(
+            "class Alias:\n\
+             \x20def m(self): pass\n\
+             class B:\n\
+             \x20def m(self): pass\n\
+             def outer():\n\
+             \x20x = Alias()\n\
+             \x20def g():\n\
+             \x20\x20x.m()\n\
+             \x20{body}\
+             \x20x = B()\n\
+             \x20return hs\n",
+        ));
+        assert!(
+            tagged(calls_of(&functions, "g"), "m").is_empty(),
+            "smuggled closure must stay unknown: {body}"
+        );
+    }
+}
+
+/// A class after the definition takes a direct read where the
+/// escape follows it.
+#[test]
+fn post_definition_class_takes_direct_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20class x:\n\
+         \x20\x20def m(self): pass\n\
+         \x20return g\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// A class after the definition races a mid-body invocation: the
+/// call may predate the class, so the capture stays unknown.
+#[test]
+fn post_definition_class_unproves_invoked_direct_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20g()\n\
+         \x20class x:\n\
+         \x20\x20def m(self): pass\n\
+         \x20g()\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A class before the definition takes the name where the escape
+/// follows the write.
+#[test]
+fn pre_definition_class_takes_escaped_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20class x:\n\
+         \x20\x20def m(self): pass\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20return g\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// A loop class over a proven binding kills reads in the loop: the
+/// later trips see the class, the first sees the value.
+#[test]
+fn loop_class_over_binding_kills_loop_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20x = Alias()\n\
+         \x20for i in r:\n\
+         \x20\x20x.m()\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20def m(self): pass\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// The same for a `while` loop.
+#[test]
+fn while_class_over_binding_kills_loop_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20x = Alias()\n\
+         \x20while r:\n\
+         \x20\x20x.m()\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20def m(self): pass\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A read after the loop stays unknown too: zero trips keep the
+/// value, trips take the class.
+#[test]
+fn loop_class_over_binding_kills_post_loop_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20x = Alias()\n\
+         \x20for i in r:\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A loop class over a parameter kills the same way: zero trips
+/// keep the argument, trips take the class.
+#[test]
+fn loop_class_over_parameter_kills_read() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(x, r):\n\
+         \x20for i in r:\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A loop class with no other binding still proves: redefining the
+/// same class each trip keeps the class.
+#[test]
+fn loop_class_without_binding_still_proves() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20\x20x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.x".to_string()]
+    );
+}
+
+/// A `with` body runs in order: a read after its write sees the
+/// write, while a read after the `with` stays unknown.
+#[test]
+fn with_body_read_sees_body_write() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(lock):\n\
+         \x20with lock:\n\
+         \x20\x20x = Alias()\n\
+         \x20\x20x.m()\n\
+         \x20x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Alias".to_string()]
+    );
+}
+
+/// A `with` write over a prior binding stays unknown after the
+/// `with`: skipping the body keeps the old value.
+#[test]
+fn with_write_over_binding_stays_unknown_after() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20x = Alias()\n\
+         \x20with sup():\n\
+         \x20\x20x = B()\n\
+         \x20x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A `with` write with no prior binding stays unknown after it.
+#[test]
+fn with_write_without_binding_stays_unknown_after() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(lock):\n\
+         \x20with lock:\n\
+         \x20\x20x = Alias()\n\
+         \x20x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A class the `with` body defines proves for reads inside it.
+#[test]
+fn with_body_class_proves_inside() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(cm):\n\
+         \x20K = Alias()\n\
+         \x20with cm:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20\x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// An escape straddling a straight class sees either value: the
+/// yield may run before the class, the return sees it after.
+#[test]
+fn straddling_escape_unproves_capture() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20yield g\n\
+         \x20class x:\n\
+         \x20\x20def m(self): pass\n\
+         \x20return g\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A sibling that smuggles the closure forces the vote: the call
+/// through it may predate the last write.
+#[test]
+fn sibling_smuggled_call_forces_set_rule() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20def h():\n\
+         \x20\x20return g\n\
+         \x20h()()\n\
+         \x20x = B()\n\
+         \x20return h\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A set-rule vote still prefers the in-window straight class over
+/// a disagreeing binding: invocations after the class see it.
+#[test]
+fn set_rule_prefers_in_window_class() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20class x:\n\
+         \x20\x20def m(self): pass\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20g()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// A nonlocal write from a sibling scope kills the capture: the
+/// sibling may run at any time.
+#[test]
+fn nonlocal_sibling_write_kills_capture() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20def h():\n\
+         \x20\x20nonlocal x\n\
+         \x20\x20x = B()\n\
+         \x20return g, h\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A `return` in an `if` suppresses the write below it in a
+/// constructor: the attribute keeps the earlier proof.
+#[test]
+fn return_in_if_keeps_earlier_attr_proof() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         class K:\n\
+         \x20def __init__(self, c):\n\
+         \x20\x20self.h = Alias()\n\
+         \x20\x20if c:\n\
+         \x20\x20\x20return\n\
+         \x20\x20self.h = B()\n\
+         \x20def use(self):\n\
+         \x20\x20self.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "use"), "m").is_empty());
+}
+
+/// A `with` write in a constructor stays conditional: the body may
+/// never complete.
+#[test]
+fn with_write_in_init_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         class K:\n\
+         \x20def __init__(self, lock):\n\
+         \x20\x20with lock:\n\
+         \x20\x20\x20self.h = Alias()\n\
+         \x20def use(self):\n\
+         \x20\x20self.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "use"), "m").is_empty());
+}
+
+/// A `with` overwrite in a constructor stays unknown with the
+/// earlier proof: either may survive.
+#[test]
+fn with_overwrite_in_init_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         class K:\n\
+         \x20def __init__(self, lock):\n\
+         \x20\x20self.h = Alias()\n\
+         \x20\x20with lock:\n\
+         \x20\x20\x20self.h = B()\n\
+         \x20def use(self):\n\
+         \x20\x20self.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "use"), "m").is_empty());
+}
+
+/// An escape after the last write keeps it even where the first
+/// value never proved: the write dominates.
+#[test]
+fn escape_after_write_keeps_unproven_initial() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = mk()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20x = Alias()\n\
+         \x20return g\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.Alias".to_string()]
+    );
+}
+
+/// A two-level capture keeps the final module-visible value: both
+/// escapes follow the last write.
+#[test]
+fn two_level_capture_keeps_final_write() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def e():\n\
+         \x20x = Alias()\n\
+         \x20def outer():\n\
+         \x20\x20def g():\n\
+         \x20\x20\x20x.m()\n\
+         \x20\x20return g\n\
+         \x20x = B()\n\
+         \x20return outer\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.B".to_string()]
+    );
+}
+
+/// A two-level capture with an early invocation stays unknown: the
+/// inner call predates the last write.
+#[test]
+fn two_level_capture_with_early_invoke_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def e():\n\
+         \x20x = Alias()\n\
+         \x20def outer():\n\
+         \x20\x20def g():\n\
+         \x20\x20\x20x.m()\n\
+         \x20\x20g()\n\
+         \x20outer()\n\
+         \x20x = B()\n\
+         \x20return outer\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A nested class still qualifies an annotation at the definition:
+/// the signature names the class beside it.
+#[test]
+fn nested_class_annotation_qualifies_at_def() {
+    let functions = functions_of_py(
+        "class Outer:\n\
+         \x20   class Alias:\n\
+         \x20       def m(self): pass\n\
+         \x20   def f(self, x: Alias):\n\
+         \x20       x.m()\n\
+         \x20       def g():\n\
+         \x20           x.m()\n\
+         \x20       return g\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Outer.Alias".to_string()]
+    );
+}
+
+/// A `try` with a class in each arm stays unknown: either arm may
+/// run, and neither dominates.
+#[test]
+fn try_except_double_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20try:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20except E:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A staticmethod's unproven body annotation proves nothing: the
+/// value never resolves, and parameters seed no body facts.
+#[test]
+fn staticmethod_unproven_body_annotation_proves_nothing() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         class K:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def s(x):\n\
+         \x20\x20\x20x.m()\n\
+         \x20\x20\x20x: Alias = mk()\n",
+    );
+    assert!(tagged(calls_of(&functions, "s"), "m").is_empty());
+}
+
+/// A module loop class over a proven binding stays unknown: trips
+/// take the class, zero trips keep the value.
+#[test]
+fn module_loop_class_over_binding_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         x = Alias()\n\
+         for i in r:\n\
+         \x20   class x:\n\
+         \x20       def m(self): pass\n\
+         def f():\n\
+         \x20   x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A method call on the closure invokes it: the call through the
+/// attribute head predates the last write, so the vote decides.
+#[test]
+fn method_call_on_closure_forces_set_rule() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer(o):\n\
+         \x20x = Alias()\n\
+         \x20def g():\n\
+         \x20\x20x.m()\n\
+         \x20o.g()\n\
+         \x20x = B()\n\
+         \x20return g\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A call through an alias container before a later class sees the
+/// old value: the early invocation and the late escape disagree.
+#[test]
+fn invocation_through_alias_container_before_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20return x.m()\n\
+         \x20a = inner\n\
+         \x20b = a\n\
+         \x20early = [b][0]()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return early, inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A transitive alias returned after a straight class escapes with
+/// the class: every use sees the final state.
+#[test]
+fn transitive_alias_returned_after_class_proves_class() {
+    let functions = functions_of_py(
+        "class Gadget:\n\
+         \x20def m(self): pass\n\
+         def outer(x: Gadget):\n\
+         \x20def inner():\n\
+         \x20\x20return x.m()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20a = inner\n\
+         \x20b = a\n\
+         \x20return b\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "inner"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+
+/// An unknown class-body write clears the proof instead of keeping
+/// the earlier value.
+#[test]
+fn class_body_unknown_write_clears_attribute() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         def make_d():\n\
+         \x20return Gadget()\n\
+         class Box:\n\
+         \x20h = C()\n\
+         \x20h = make_d()\n\
+         def f(b: Box):\n\
+         \x20return b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A bare annotation assigns nothing: the earlier value stands.
+#[test]
+fn class_body_bare_annotation_keeps_value() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         class Box:\n\
+         \x20h = Gadget()\n\
+         \x20h: C\n\
+         def f(b: Box):\n\
+         \x20return b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// A `with` body that may not run leaks its class past the end: the
+/// direct read sees either owner.
+#[test]
+fn with_body_class_leaks_past_end_for_direct_read() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Suppress:\n\
+         \x20def __enter__(self):\n\
+         \x20\x20return self\n\
+         \x20def __exit__(self, *a):\n\
+         \x20\x20return True\n\
+         def f(skip):\n\
+         \x20x = C()\n\
+         \x20with Suppress():\n\
+         \x20\x20if skip:\n\
+         \x20\x20\x20raise ValueError()\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20return x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A copy after such a `with` copies either owner: the read through
+/// it stays unknown too.
+#[test]
+fn with_body_class_leaks_past_end_for_copy() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Suppress:\n\
+         \x20def __enter__(self):\n\
+         \x20\x20return self\n\
+         \x20def __exit__(self, *a):\n\
+         \x20\x20return True\n\
+         def f(skip):\n\
+         \x20x = C()\n\
+         \x20with Suppress():\n\
+         \x20\x20if skip:\n\
+         \x20\x20\x20raise ValueError()\n\
+         \x20\x20class x:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20y = x\n\
+         \x20return y.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A class body reads module names at definition time: a later
+/// rebinding must not leak into it.
+#[test]
+fn module_class_body_reads_at_definition_time() {
+    let functions = functions_of_py(
+        "class Gadget:\n\
+         \x20def m(self): pass\n\
+         k = Gadget()\n\
+         class Box:\n\
+         \x20h = k\n\
+         class k:\n\
+         \x20@staticmethod\n\
+         \x20def m(): pass\n\
+         def f(b: Box):\n\
+         \x20return b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// A decorated module class rebinds its name: the old binding dies.
+#[test]
+fn decorated_module_class_rebinds_name() {
+    let functions = functions_of_py(
+        "class Gadget:\n\
+         \x20def m(self): pass\n\
+         def identity(x):\n\
+         \x20return x\n\
+         k = Gadget()\n\
+         @identity\n\
+         class k:\n\
+         \x20@staticmethod\n\
+         \x20def m(): pass\n\
+         def f():\n\
+         \x20return k.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.k".to_string()]
+    );
+}
+
+/// A bare module annotation assigns nothing: the earlier value stands.
+#[test]
+fn module_bare_annotation_keeps_value() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Gadget:\n\
+         \x20def m(self): pass\n\
+         x = Gadget()\n\
+         x: C\n\
+         def f():\n\
+         \x20return x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Gadget".to_string()]
+    );
+}
+
+/// A decorated closure may fire before the last write: the
+/// decorator runs at definition time, so the vote decides.
+#[test]
+fn decorated_closure_forces_set_rule() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer(reg):\n\
+         \x20x = Alias()\n\
+         \x20@reg\n\
+         \x20def g():\n\
+         \x20\x20return x.m()\n\
+         \x20reg.fire()\n\
+         \x20x = B()\n\
+         \x20return g\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A class nested in a function reads the function's locals at its
+/// definition: the module value must not leak past the shadow.
+#[test]
+fn nested_class_body_reads_enclosing_locals() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20v = Alias()\n\
+         \x20class Box:\n\
+         \x20\x20h = v\n\
+         \x20b = Box()\n\
+         \x20b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "mk"), "m"),
+        vec!["test.Alias".to_string()]
+    );
+}
+
+/// A loop that rebinds the name after the class still disagrees:
+/// trips see the rebinding, zero trips keep the class.
+#[test]
+fn loop_rebind_after_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20z = 1\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20for i in r:\n\
+         \x20\x20K = B()\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A `nonlocal` write runs when its function runs: the class never
+/// dominates it, wherever it stands.
+#[test]
+fn nonlocal_write_after_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20z = 1\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20def h():\n\
+         \x20\x20nonlocal K\n\
+         \x20\x20K = B()\n\
+         \x20h()\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "outer"), "m").is_empty());
+}
+
+/// A `while` loop rebinds the same way a `for` loop does: the class
+/// loses to the later write on every trip but the zeroth.
+#[test]
+fn while_rebind_after_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20z = 1\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20while r:\n\
+         \x20\x20K = B()\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A value the loop body writes before the read kills it with
+/// the class: the head kill stands for next-iteration writes
+/// wherever the write sits, so the in-loop read stays unknown
+/// though it sees only the write — a precision loss.
+#[test]
+fn loop_body_write_after_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20\x20K = Alias()\n\
+         \x20\x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// The same write kills reads past the loop too, though trips keep
+/// the write: the head kill shadows the read and the gate cannot
+/// order the write past the class, so the empty answer is a
+/// precision loss.
+#[test]
+fn loop_body_write_kills_reads_past_loop() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20\x20K = Alias()\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A loop class over nothing but a module global still runs each
+/// trip: in-loop reads prove the class.
+#[test]
+fn loop_class_over_global_proves_in_loop() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20\x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A copy after a straight class copies the class: copies and
+/// direct reads agree.
+#[test]
+fn copy_after_straight_class_proves_class() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20K = Alias()\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20y = K\n\
+         \x20y.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A `with` body that may raise before its class leaks the class:
+/// the direct read sees either owner.
+#[test]
+fn with_class_after_raise_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f(cm):\n\
+         \x20K = Alias()\n\
+         \x20with cm:\n\
+         \x20\x20boom()\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A closure over such a `with` class escapes either owner: the
+/// class may never have run.
+#[test]
+fn capture_of_with_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer(cm):\n\
+         \x20K = Alias()\n\
+         \x20with cm:\n\
+         \x20\x20boom()\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20def g():\n\
+         \x20\x20K.m()\n\
+         \x20return g\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A decorated module class rebinds its name even over a binding:
+/// the old value dies with the decoration.
+#[test]
+fn decorated_module_class_over_binding_rebinds() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         @dec\n\
+         class K:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.K".to_string()]
+    );
+}
+
+/// The same decoration inside a function rebinds the same way.
+#[test]
+fn decorated_function_class_over_binding_rebinds() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20K = Alias()\n\
+         \x20@dec\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// An unbound name with a straight class after the inner definition
+/// proves for escapes past it: every use sees the final state.
+#[test]
+fn unbound_name_post_class_escape_proves_class() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20def g():\n\
+         \x20\x20return x.m()\n\
+         \x20class x:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return g\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "g"), "m"),
+        vec!["test.outer.<locals>.x".to_string()]
+    );
+}
+/// A method defined under a conditional still captures by reference:
+/// a later rebinding reaches it, so a pre-rebinding call proves nothing.
+#[test]
+fn method_capture_past_conditional_rebind_stays_unknown() {
+    let functions = functions_of_py(
+        "def call(box): return box.g()\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20class Box:\n\
+         \x20\x20if True:\n\
+         \x20\x20\x20def g(self): return x.m()\n\
+         \x20early = call(Box())\n\
+         \x20x = B()\n\
+         \x20return early, Box()\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A class-local write shadows the function for later reads in the
+/// body: the value loads class-scoped, so the function never answers.
+#[test]
+fn class_namespace_reads_class_local_first() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20v = Alias()\n\
+         \x20class Box:\n\
+         \x20\x20v = B()\n\
+         \x20\x20h = v\n\
+         \x20b = Box()\n\
+         \x20return b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "mk"), "m"),
+        vec!["test.B".to_string()]
+    );
+}
+
+/// A `global` in a class body routes that body's reads to the module,
+/// past the enclosing function's locals; the declaration alone rebinds
+/// nothing, so the module proof stands.
+#[test]
+fn class_body_global_reads_module() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20v = Alias()\n\
+         \x20class Box:\n\
+         \x20\x20global v\n\
+         \x20\x20h = v\n\
+         \x20b = Box()\n\
+         \x20return b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "mk"), "m"),
+        vec!["test.B".to_string()]
+    );
+}
+
+/// A later class-local write shadows the function even for reads
+/// before it in the body: the name loads class-scoped throughout.
+#[test]
+fn class_body_late_write_shadows_function() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20v = Alias()\n\
+         \x20class Box:\n\
+         \x20\x20h = v\n\
+         \x20\x20v = Alias()\n\
+         \x20b = Box()\n\
+         \x20return b.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "mk"), "m"),
+        vec!["test.B".to_string()]
+    );
+}
+
+/// A body that writes through its own `global` rebinds the module:
+/// readers past the definition prove nothing.
+#[test]
+fn class_body_global_write_rebinds_module() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20class Box:\n\
+         \x20\x20global v\n\
+         \x20\x20v = Alias()\n\
+         \x20return v.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "mk"), "m").is_empty());
+}
+
+/// A loop class over an explicit global still runs each trip: the
+/// else clause runs after the trips, where zero trips keep the
+/// module value, so reads in it prove nothing.
+#[test]
+fn explicit_global_loop_class_in_else_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20global K\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20else:\n\
+         \x20\x20return K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Reads past a loop class over an explicit global prove nothing:
+/// zero trips keep the module value.
+#[test]
+fn explicit_global_loop_class_past_exit_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20global K\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20return K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// The loop-else clause runs after the trips, where zero trips leave
+/// the name unbound: reads in it prove nothing, the way reads past
+/// the loop prove nothing.
+#[test]
+fn loop_class_in_else_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20else:\n\
+         \x20\x20return K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A straight class opening its body dominates the reads after it,
+/// past the module binding it shadows.
+#[test]
+fn straight_class_opening_body_proves() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f():\n\
+         \x20class K:\n\
+         \x20\x20@staticmethod\n\
+         \x20\x20def m(): pass\n\
+         \x20return K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A later straight redefinition wins: sequential classes leave the
+/// last one standing, as at runtime.
+#[test]
+fn class_redefined_past_with_proves() {
+    let functions = functions_of_py(
+        "def f(cm):\n\
+         \x20with cm:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "__init__"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A bare annotation assigns nothing: the instance never gains the
+/// attribute, so member reads through it prove nothing.
+#[test]
+fn pure_bare_annotation_proves_nothing() {
+    let functions = functions_of_py(
+        "class C:\n\
+         \x20def m(self): pass\n\
+         class Box:\n\
+         \x20h: C\n\
+         def f(b):\n\
+         \x20return b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A method under a conditional in its class still counts as a
+/// mention at its definition: the gate fires on the pre-rebinding
+/// construction, so the read proves nothing.
+#[test]
+fn method_capture_under_conditional_def_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20class H:\n\
+         \x20\x20if True:\n\
+         \x20\x20\x20def __init__(self):\n\
+         \x20\x20\x20\x20x.m()\n\
+         \x20H()\n\
+         \x20x = B()\n\
+         \x20return H\n",
+    );
+    assert!(tagged(calls_of(&functions, "__init__"), "m").is_empty());
+}
+
+/// A direct method counts the same: construction before the last
+/// write mentions the captured name early.
+#[test]
+fn method_capture_past_rebind_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def outer():\n\
+         \x20x = Alias()\n\
+         \x20class H:\n\
+         \x20\x20def __init__(self):\n\
+         \x20\x20\x20x.m()\n\
+         \x20H()\n\
+         \x20x = B()\n\
+         \x20return H\n",
+    );
+    assert!(tagged(calls_of(&functions, "__init__"), "m").is_empty());
+}
+
+/// An unannotated parameter proves nothing, so a class value reading
+/// it proves nothing: the unknown local stops the lookup instead of
+/// falling through to the module.
+#[test]
+fn class_value_reads_parameter_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk(v):\n\
+         \x20class Box:\n\
+         \x20\x20h = v\n\
+         \x20b = Box()\n\
+         \x20b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "mk"), "m").is_empty());
+}
+
+/// A function-local class never reads as the module: the name binds
+/// the function, so a class value reading it proves nothing.
+#[test]
+fn class_value_reads_local_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20class v:\n\
+         \x20\x20def m(self): pass\n\
+         \x20class Box:\n\
+         \x20\x20h = v\n\
+         \x20b = Box()\n\
+         \x20b.h.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "mk"), "m").is_empty());
+}
+
+/// An outer function's local owns the name before the module does:
+/// a class value reading through the scope chain proves nothing.
+#[test]
+fn class_value_reads_outer_local_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         v = B()\n\
+         def mk():\n\
+         \x20v = Alias()\n\
+         \x20def inner():\n\
+         \x20\x20class Box:\n\
+         \x20\x20\x20h = v\n\
+         \x20\x20b = Box()\n\
+         \x20\x20b.h.m()\n\
+         \x20return inner\n",
+    );
+    assert!(tagged(calls_of(&functions, "inner"), "m").is_empty());
+}
+
+/// A `global` class with a call between its definition and the read
+/// proves nothing: the call may rebind the module through any
+/// global write, so the consult skips declared names.
+#[test]
+fn global_class_with_intervening_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def h():\n\
+         \x20global K\n\
+         \x20K = B()\n\
+         def f():\n\
+         \x20global K\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20h()\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Without the call the class would prove, but the consult skips
+/// declared names uniformly: a call-aware rule that keeps this edge
+/// is future work.
+#[test]
+fn global_class_without_call_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f():\n\
+         \x20global K\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// An escaping closure past a loop class sees the exit kill through
+/// the enclosing timeline: zero trips keep the global, so the read
+/// proves nothing.
+#[test]
+fn loop_class_capture_past_exit_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20def g():\n\
+         \x20\x20K.m()\n\
+         \x20return g\n",
+    );
+    assert!(tagged(calls_of(&functions, "g"), "m").is_empty());
+}
+
+/// A read before a later class in its scope proves nothing through
+/// the module: the later class races it, so a function-local name
+/// must not answer with the module binding.
+#[test]
+fn read_before_later_class_stays_unknown() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f():\n\
+         \x20K.m()\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A loop class over an explicit global still proves in the loop:
+/// the loop gate owns trip uncertainty, so the declared skip stops
+/// at straight-line classes.
+#[test]
+fn explicit_global_loop_class_in_loop_proves() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(r):\n\
+         \x20global K\n\
+         \x20for i in r:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20@staticmethod\n\
+         \x20\x20\x20def m(): pass\n\
+         \x20\x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// Sequential redefinitions leave the last one standing: a value
+/// write between two classes does not stop the later one.
+#[test]
+fn class_redefined_after_rebind_proves() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K = B()\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A copy after the later definition reads it, not the write between.
+#[test]
+fn copy_after_redefinition_proves_class() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         def f():\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K = B()\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20y = K\n\
+         \x20y.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// A read between two definitions sees the earlier one: every
+/// definition records, and the winner is picked per read window.
+#[test]
+fn read_between_redefinitions_proves_earlier() {
+    let functions = functions_of_py(
+        "class Alias:\n\
+         \x20def m(self): pass\n\
+         class B:\n\
+         \x20def m(self): pass\n\
+         K = Alias()\n\
+         def f(cm):\n\
+         \x20class K:\n\
+         \x20\x20def m(self): pass\n\
+         \x20K.m()\n\
+         \x20with cm:\n\
+         \x20\x20class K:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20K.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.K".to_string()]
+    );
+}
+
+/// With-body classes die at the body's end, but a straight class
+/// after them dominates later reads.
+#[test]
+fn class_after_with_classes_proves() {
+    let functions = functions_of_py(
+        "def f(cm):\n\
+         \x20with cm:\n\
+         \x20\x20class C:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20with cm:\n\
+         \x20\x20class C:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20class C:\n\
+         \x20\x20def m(self): pass\n\
+         \x20C.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.f.<locals>.C".to_string()]
+    );
+}
+
+/// Constructions resolve through the site the same way: a straight
+/// class past the kill dominates a kill-blocked name.
+#[test]
+fn construction_after_with_class_proves() {
+    let functions = functions_of_py(
+        "def f(cm):\n\
+         \x20with cm:\n\
+         \x20\x20class C:\n\
+         \x20\x20\x20def m(self): pass\n\
+         \x20class C:\n\
+         \x20\x20def __init__(self, v): pass\n\
+         \x20C(10)\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "__init__"),
+        vec!["test.f.<locals>.C".to_string()]
+    );
+}
+
+/// A `NamedTuple`'s bare annotations declare fields the instance
+/// always carries, so they prove where a plain class's prove nothing.
+#[test]
+fn namedtuple_bare_annotations_prove() {
+    let functions = functions_of_py(
+        "from typing import NamedTuple\n\
+         class Flags:\n\
+         \x20def is_(self): pass\n\
+         class Output(NamedTuple):\n\
+         \x20flags: Flags\n\
+         def f(out: Output):\n\
+         \x20return out.flags.is_()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "is_"),
+        vec!["test.Flags".to_string()]
+    );
+}
+
+/// A call through a parameter annotated with a non-class alias
+/// proves nothing to construct: only a recorded class files the
+/// fallback edge.
+#[test]
+fn alias_annotated_factory_proves_nothing() {
+    let functions = functions_of_py(
+        "from ._types import ParseFloat\n\
+         def make(parse_float: ParseFloat):\n\
+         \x20def safe(s: str):\n\
+         \x20\x20return parse_float(s)\n\
+         \x20return safe\n",
+    );
+    assert!(tagged(calls_of(&functions, "safe"), "__init__").is_empty());
+}
+
+/// A dataclass's bare annotations declare fields the synthesized
+/// initializer always sets, so they prove the way `NamedTuple`
+/// fields do — in any decorator spelling.
+#[test]
+fn dataclass_bare_annotations_prove() {
+    let functions = functions_of_py(
+        "import dataclasses\n\
+         class Flags:\n\
+         \x20def is_(self, key): pass\n\
+         @dataclasses.dataclass(slots=True, frozen=True)\n\
+         class Out:\n\
+         \x20flags: Flags\n\
+         def f(out: Out):\n\
+         \x20return out.flags.is_('k')\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "is_"),
+        vec!["test.Flags".to_string()]
+    );
+}
+
+/// An explicit `__init__` wins over the synthesized one, so a
+/// dataclass that defines one proves nothing through its bare
+/// annotations.
+#[test]
+fn dataclass_explicit_init_proves_nothing() {
+    let functions = functions_of_py(
+        "import dataclasses\n\
+         class Flags:\n\
+         \x20def is_(self): pass\n\
+         @dataclasses.dataclass\n\
+         class Out:\n\
+         \x20flags: Flags\n\
+         \x20def __init__(self):\n\
+         \x20\x20pass\n\
+         def f(out: Out):\n\
+         \x20return out.flags.is_()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "is_").is_empty());
 }

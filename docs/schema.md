@@ -499,20 +499,140 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
 - A Python owner path matches a stored qualifier on a dot boundary
   both ways: `Helper` finds `pkg.mod.Helper` and back, while
   `other.Helper` finds neither
-- Two documented imprecisions, counted over CPython 3.12's stdlib
-  (1,866 files, 61,767 functions) by matching shapes, so each count
-  is an exposure bound, not confirmed misproofs. A factory head read
-  in a loop body and rebound by a later body statement, with no
-  straight-line binding in the function, proves through the class
-  table what a later iteration rebinds: 257 reads in 92 functions.
-  Rebindings through the loop target are covered instead — the
-  target stamps unknown, so the head kill shadows (24 more reads in
-  15 functions). A member-call receiver whose in-function binding
-  reads a loop-rebound name, where no kill touches the receiver
-  itself, proves through a value a later write changes: 173 sites
-  in 84 functions. Nonlocal-derived copies are covered — the kills
-  land before the walks, so copies see them (4 more sites in
-  4 functions)
+- Four counted exposure shapes, each matched statically over CPython
+  3.12's stdlib (1,866 files, 61,767 functions), so each count bounds
+  exposure, not confirmed misproofs — and each is now covered by a
+  mechanism with a pin. A factory head read in a loop body and
+  rebound by a later body statement, with no straight-line binding
+  in the function: 257 reads in 92 functions; the head kill lands
+  before the walk, so the read stays unknown. A member-call
+  receiver whose in-function binding reads a loop-rebound name,
+  where no kill touches the receiver itself: 173 sites in 84
+  functions; head events land before the walk and the timeline
+  kill shadows the copy. Rebindings through the loop target: 24
+  reads in 15 functions; the target stamps unknown, so the head
+  kill shadows. Nonlocal-derived copies: 4 sites in 4 functions;
+  the kills land before the walks, so copies see them
+- A parameter annotation names the class visible where the function
+  is defined, not a same-named class defined inside it: each
+  annotated parameter resolves its own annotation at the definition
+  and stores the qualified name, so copies and reads keep it. An
+  assigned value still overwrites its annotation. Body annotations
+  never seed parameters — a bare `x: C` binds nothing — but the
+  first parameter still names its class without one: `self`, and a
+  classmethod's first parameter however spelled. No stdlib function
+  has the shadowing shape
+- A closure's captured name is proven only where every value it can
+  hold agrees: a nested function that can run before the enclosing
+  state is final — called or decorated in the body, passed to
+  another call, aliased through any length of chain, escaped early
+  through return or yield, or merely mentioned before the last
+  write through a store, a container, or an argument — reads the
+  definition-time state beside every later write, and stays unknown
+  where they differ. Only a closure with no invocation, no early
+  escape, and no early mention reads the final state. A decorated
+  definition counts as a mention at its own definition byte — the
+  decorator runs then — and so does a method, which runs whenever
+  its instance does. The mention
+  gate compares against the last write counting classes: a class
+  rebinds the name the way an assignment does. Direct reads
+  share the copy resolver, so `x.m()` and `y = x; y.m()` agree: a
+  proven copy consults a straight class past its winning write,
+  while a shadowed copy stays unknown. A
+  class defined after the nested function takes the name where
+  every escape follows it and races earlier ones, unless a kill
+  after its definition unproves it; a class in a loop
+  body proves only where the scope binds the name no other way
+- A `return` before a constructor write skips it on some path, so
+  the attribute stays unproven; a `raise` needs no such exit, since
+  raising paths never complete. A `with` body runs in order when it
+  runs, so reads inside it keep the writes above them, but it may
+  never run at all, so every name it binds — and every class it
+  defines — dies at its end for
+  later reads. A `return` in a `finally` still loses the write
+  after it: ordering `finally` against early exits stays a stated
+  precision gap
+- A class defined in a loop body constructs each trip where the
+  scope binds its name no other way: a stamped binding vetoes, and
+  so does a killing event before the definition, since a loop-head
+  kill stands for writes the next iteration makes. A name the loop
+  binds by value dies at the head; a class over nothing but a
+  module global still runs each trip, so in-loop reads prove while
+  an exit kill unproves reads past the loop — escaping closures
+  included. A loop-else clause runs after the trips the way code
+  past the loop does, so it carries the same kill where it starts.
+  An explicit `global` on the name changes nothing: the class still
+  rebinds the module every trip. A class over a declared name needs
+  no poison: it binds the function scope, never the module. Every
+  definition records, and the winner is picked per read window, so
+  reads between redefinitions see the earlier one. An unbound name
+  with a straight class in its scope proves where the class holds
+  at the read — even where the class opens the body; a kill past
+  its definition unproves it with the module fallback, unless the
+  scope defines the name as a class but none holds, where the
+  module must not answer either. A straight-line class takes
+  its name over whatever it held, in a function and at module
+  level; a conditional one keeps the name unknown instead of
+  proving. A module-level class body binds against the module
+  bindings as they stand at its definition, since the body runs
+  then; a class nested in a function reads the function's locals
+  at its definition, and a function-local name shadows the module
+  everywhere in the function. A `global` in a class body routes
+  only that body's reads to the module: the declaration alone
+  rebinds nothing, so the module proof stands unless the body
+  writes the name. A name the function declares for another scope
+  never proves through a straight-line class, though a loop class
+  stays with the loop gate. A decorated module class rebinds its
+  name the way a plain
+  one does. A loop-bodied class over an otherwise-bound name kills
+  it; over nothing it proves, the way a straight-line one does.
+  A kill-blocked but otherwise unproven name still constructs
+  through the site resolver, but only a recorded class files the
+  edge: an annotation alias proves nothing to construct
+- A class-body assignment proves what its value proves; an
+  unproven value with an annotation is governed by it, an unproven
+  value alone clears the proof, and a bare annotation proves
+  nothing — the instance never gains the attribute — unless the
+  class inherits `NamedTuple` or is a dataclass without an explicit
+  `__init__`, whose bare annotations declare fields the instance
+  always carries. Names resolve through the
+  class namespace the way the runtime does: a `global` reads the
+  module, a `nonlocal` reads the enclosing function, an earlier
+  class-local write proves, and a later one shadows the function
+  so only the module still answers; anything else reads the
+  enclosing function where it binds the name, else the module. A
+  same-scope class definition and an outer-scope binding stop the
+  lookup with unknown instead of reading the module. A bare module
+  annotation likewise never clobbers a bound value
+- Names bound by a comprehension or a lambda read the outer
+  binding even where the inner name shadows it: span-bounded
+  shadowing needs range-aware resolution, which the timeline
+  does not do
+- A loop-bodied class sees only its own scope's bindings and the
+  module globals when deciding whether its name binds elsewhere:
+  a parameter or a `nonlocal` write in an enclosing function is
+  invisible, so the class proves where it should stay unknown.
+  Zero stdlib functions have either shape. A decorated class that
+  returns something other than its class keeps the class name:
+  opaque decorators are invisible to the module rebinding rule.
+  A `nonlocal` write with no local write voting against it leaves
+  a unanimous proof standing: the set rule never sees the timeless
+  kill. A `global`-declared straight class with no intervening call
+  stays unknown though the class would prove: a call-aware rule is
+  future work. An outer function's local stays unknown through a
+  nested class body though the value would prove. A same-trip write
+  after the read still kills it: the head kill cannot order them. A
+  name bound by a `for` target, an augmented assignment, or a `del`
+  in a class body still reads the function for earlier reads, and a
+  `with...as`, `except...as`, or walrus write through a body-level
+  `global` never reaches the module poison. TypedDict bare fields
+  stay unproven; only `NamedTuple` and dataclasses fill. Dynamic invocation
+  without a name mention (`getattr`, `eval`) is invisible to the
+  mention gate the same way: containment reasoning assumes every
+  early invocation path spells the closure's name. An awaited or
+  otherwise dunder-invoked value may run a closure the site never
+  spells: implicit dunder calls through another name escape the
+  gate too
 
 **Indices:**
 - BTree on `member`, `target` and `caller_name`
