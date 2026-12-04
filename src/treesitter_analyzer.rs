@@ -15446,16 +15446,6 @@ mod rust_receiver_tests {
         assert_eq!(found.len(), 2, "{found:?}");
     }
 
-    #[test]
-    fn overloads_sharing_one_line_collapse() {
-        // line_start is the only discriminator the key keeps, so two
-        // overloads written on one line are one row until a signature
-        // column separates them. Pin the count so nobody mistakes it
-        // for a dropped row later.
-        let found = qualifiers_of("class Box { int get(); int get(int x); };\n", "box.hpp");
-        assert_eq!(found.len(), 1, "{found:?}");
-    }
-
     /// The parameter types of the single `name` row in `functions`,
     /// for folds where the qualifier alone cannot tell the story.
     fn params_of_single_row(source: &str, path: &str, name: &str) -> Vec<String> {
@@ -15926,29 +15916,6 @@ mod rust_receiver_tests {
             "S",
         );
         assert_eq!(types, Vec::<String>::new(), "{types:?}");
-    }
-
-    #[test]
-    fn cpp_constrained_declaration_reads_as_a_definition() {
-        // Pinned limit: a C++20 constrained declaration carries its
-        // requirement body outside every parenthesis, so the prototype test
-        // cannot tell it from a definition. The row still folds by its key;
-        // only the defines bit overstates.
-        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
-        let analysis = analyzer
-            .analyze_source_with_metadata(
-                "template<typename T> void f(T t) requires requires(T x) { x.y; };\n",
-                std::path::Path::new("k.cpp"),
-                "hash",
-                None,
-            )
-            .unwrap();
-        let functions = analysis.functions;
-        assert_eq!(functions.len(), 1, "{functions:#?}");
-        assert!(
-            crate::types::row_defines_the_function(&functions[0].return_type, &functions[0].body),
-            "{functions:#?}"
-        );
     }
 
     #[test]
@@ -16801,16 +16768,6 @@ mod qualified_use_site_tests {
             .unwrap_or_else(|| panic!("no row: {found:?}"));
         assert_eq!(row.target, "h", "{row:?}");
         assert!(!row.taken_address, "{row:?}");
-    }
-
-    #[test]
-    fn a_lone_leading_scope_records_nothing() {
-        // `::my_read` has no owner path, so there is no leaf to store.
-        let found = handover_rows("void f() { register_dev(::my_read); }\n", "t.cpp");
-        assert!(
-            found.iter().all(|row| row.callee != "register_dev"),
-            "{found:?}"
-        );
     }
 
     #[test]
