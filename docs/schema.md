@@ -806,7 +806,8 @@ The `file_includes` merge key is `(file_path, git_file_hash, line, target, is_sy
 ### 17. base_classes
 
 Each class's direct bases, as the file spells them: one row per
-`class Child : ... Base` edge. The transitive closure is walked at query
+`class Child : ... Base` edge (C++) or positional superclass
+spelling (Python). The transitive closure is walked at query
 time against the `functions` table's virtual flags, so this holds only
 what each file proves about its own classes.
 
@@ -814,6 +815,7 @@ what each file proves about its own classes.
 ```
 child               (Utf8, NOT NULL)     - The class naming the base, qualified
 base                (Utf8, NOT NULL)     - The base as written in the base clause
+ordinal             (Int64, nullable)    - Position in the base clause, 0-based
 file_path           (Utf8, NOT NULL)     - File containing the class
 git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
 ```
@@ -821,6 +823,11 @@ git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
 **Notes:**
 - A row is keyed by `(child, base, file_path, git_file_hash)`, so
   re-indexing unchanged content merges rather than duplicates
+- Python spells paths with dots (`pkg.mod.Base`) where C++ spells
+  `::`; subscripts stay whole (`Base[T]`), keywords are skipped,
+  and dynamic shapes file verbatim as gap markers. A null ordinal
+  reads back unordered: rows written before ordinals existed must
+  not misorder at zero.
 
 **Indices:**
 - BTree on `child` and `base`

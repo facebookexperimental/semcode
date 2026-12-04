@@ -219,6 +219,11 @@ impl SchemaManager {
         // bump re-reads their files.
         if !table_names.iter().any(|n| n == "base_classes") {
             self.create_base_classes_table().await?;
+        } else {
+            // The ordinal column postdates the table: old rows gain
+            // nulls in place, which read back as unordered rather
+            // than misordering at zero.
+            self.add_ordinal_column().await?;
         }
 
         if !table_names.iter().any(|n| n == "call_edges") {
@@ -497,6 +502,9 @@ impl SchemaManager {
             // key with the file: a null key column matches nothing, and
             // the extractor never records an empty base.
             Field::new("base", DataType::Utf8, false),
+            // Position in the base clause, 0-based. Nullable so rows
+            // written before ordinals existed keep reading back null.
+            Field::new("ordinal", DataType::Int64, true),
             Field::new("file_path", DataType::Utf8, false),
             Field::new("git_file_hash", DataType::Utf8, false),
         ]));
@@ -1369,6 +1377,34 @@ impl SchemaManager {
             .add_columns()
             .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
                 Schema::new(vec![Field::new("method_qualifiers", DataType::Utf8, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// Add the `ordinal` column to a `base_classes` table that predates
+    /// it, leaving the rows in place with nulls. A null reads back as
+    /// unordered: old C++ rows predate clause-order recording, and the
+    /// Python walk treats them as unordered rather than misordering
+    /// them at zero. New and changed files fill the column as the
+    /// extractor revisions re-read them.
+    async fn add_ordinal_column(&self) -> Result<()> {
+        let table = self.connection.open_table("base_classes").execute().await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "ordinal")
+        {
+            return Ok(());
+        }
+        tracing::info!("base_classes predates [\"ordinal\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("ordinal", DataType::Int64, true)]),
             )))
             .execute()
             .await?;

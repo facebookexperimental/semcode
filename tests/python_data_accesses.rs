@@ -775,10 +775,10 @@ async fn show_command_filters_python_containers() {
     );
 }
 
-/// The da.0 to da.1 upgrade: a file read by the old Python extractor is
-/// re-read, and only it. The forged record carries the old version
-/// string and the rows are gone, as a da.0 index left them: no Python
-/// rows, and no error.
+/// A file read by an older Python extractor is re-read, and only it.
+/// The forged record carries the old version string with its rows
+/// deleted, so the re-read must refill them while the C file stays
+/// current.
 #[tokio::test]
 async fn python_da_revision_bump_rereads_only_python() {
     let dir = tempfile::tempdir().unwrap();
@@ -846,8 +846,8 @@ async fn python_da_revision_bump_rereads_only_python() {
         "one C row before the downgrade"
     );
 
-    // Back to da.1: the D1 extractor read a.py and filed its access
-    // rows but no call-receiver edges, and the record says so.
+    // Back to da.2: the R2 extractor read a.py and filed its access
+    // rows and call edges but no base-class rows, and the record says so.
     let table = db
         .connection()
         .open_table("data_accesses")
@@ -865,7 +865,7 @@ async fn python_da_revision_bump_rereads_only_python() {
         .extractor_version
         .as_ref()
         .unwrap()
-        .replace("+da.2", "+da.1");
+        .replace("+da.3", "+da.2");
     assert_ne!(
         old_version,
         py_record.extractor_version.as_ref().unwrap().as_str(),

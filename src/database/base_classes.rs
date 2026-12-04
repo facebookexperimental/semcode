@@ -4,7 +4,9 @@
 // edge, as the file spells it. The transitive closure is walked at query
 // time, so this holds only what each file proves about its own classes.
 use anyhow::Result;
-use arrow::array::{ArrayRef, RecordBatch, RecordBatchIterator, StringBuilder};
+use arrow::array::{
+    Array, ArrayRef, Int64Builder, RecordBatch, RecordBatchIterator, StringBuilder,
+};
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
 use lancedb::query::ExecutableQuery;
@@ -45,12 +47,17 @@ impl BaseClassStore {
 
         let mut child = StringBuilder::new();
         let mut base = StringBuilder::new();
+        let mut ordinal = Int64Builder::new();
         let mut file_path = StringBuilder::new();
         let mut git_file_hash = StringBuilder::new();
 
         for row in &rows {
             child.append_value(&row.child);
             base.append_value(&row.base);
+            match row.ordinal {
+                Some(position) => ordinal.append_value(position),
+                None => ordinal.append_null(),
+            }
             file_path.append_value(&row.file_path);
             git_file_hash.append_value(&row.git_file_hash);
         }
@@ -58,6 +65,7 @@ impl BaseClassStore {
         let batch = RecordBatch::try_from_iter(vec![
             ("child", Arc::new(child.finish()) as ArrayRef),
             ("base", Arc::new(base.finish()) as ArrayRef),
+            ("ordinal", Arc::new(ordinal.finish()) as ArrayRef),
             ("file_path", Arc::new(file_path.finish()) as ArrayRef),
             (
                 "git_file_hash",
@@ -103,12 +111,88 @@ impl BaseClassStore {
                 .value(row)
                 .to_string())
         };
+        // Rows written before ordinals existed read back null, which
+        // is why the column stays nullable: the walk treats those
+        // rows as unordered rather than misordering them at zero. A
+        // table predating the column reads the same way.
+        let ordinal = batch
+            .column_by_name("ordinal")
+            .and_then(|column| column.as_any().downcast_ref::<arrow::array::Int64Array>())
+            .and_then(|array| {
+                if array.is_null(row) {
+                    None
+                } else {
+                    Some(array.value(row))
+                }
+            });
 
         Ok(BaseClass {
             child: text("child")?,
             base: text("base")?,
+            ordinal,
             file_path: text("file_path")?,
             git_file_hash: text("git_file_hash")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    fn batch_with_ordinal() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("child", DataType::Utf8, false),
+            Field::new("base", DataType::Utf8, false),
+            Field::new("ordinal", DataType::Int64, true),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["C", "C"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["B", "M"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(0), None])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["f.py", "f.py"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["h", "h"])) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn row_reads_ordinal_and_null() {
+        let batch = batch_with_ordinal();
+        let first = BaseClassStore::row_from_batch(&batch, 0).unwrap();
+        assert_eq!(first.ordinal, Some(0));
+        // A null reads back unordered, never as zero: zero would
+        // misorder a pre-ordinal row ahead of a real first base.
+        let second = BaseClassStore::row_from_batch(&batch, 1).unwrap();
+        assert_eq!(second.ordinal, None);
+    }
+
+    #[test]
+    fn row_missing_ordinal_column_reads_none() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("child", DataType::Utf8, false),
+            Field::new("base", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["C"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["B"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["f.py"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["h"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let row = BaseClassStore::row_from_batch(&batch, 0).unwrap();
+        assert_eq!(row.ordinal, None);
     }
 }

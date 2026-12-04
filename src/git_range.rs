@@ -2241,6 +2241,7 @@ mod tests {
             base_classes: vec![crate::types::BaseClass {
                 child: "a_struct".to_string(),
                 base: "base_struct".to_string(),
+                ordinal: Some(0),
                 file_path: "a.c".to_string(),
                 git_file_hash: "abc123".to_string(),
             }],

@@ -76,9 +76,9 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 /// token would re-read every indexed file in every language, so only
 /// the constant names moved.
 pub const EXTRACTION_REVISION_C: u32 = 0;
-pub const EXTRACTION_REVISION_CPP: u32 = 1;
+pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 2;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 3;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -8991,11 +8991,21 @@ impl TreeSitterAnalyzer {
         source_root: Option<&Path>,
         language: Language,
     ) -> Vec<BaseClass> {
-        if language != Language::Cpp {
+        if language != Language::Cpp && language != Language::Python {
             return Vec::new();
         }
         let relative_path = self.make_relative_path(file_path, source_root);
         let mut rows = Vec::new();
+        if language == Language::Python {
+            Self::python_base_classes(
+                tree.root_node(),
+                source,
+                &relative_path,
+                git_hash,
+                &mut rows,
+            );
+            return rows;
+        }
         let mut visit = |node: tree_sitter::Node| -> bool {
             if !matches!(node.kind(), "class_specifier" | "struct_specifier") {
                 return true;
@@ -9014,6 +9024,7 @@ impl TreeSitterAnalyzer {
                     continue;
                 }
                 let mut clause = child_node.walk();
+                let mut ordinal = 0i64;
                 for base in child_node.children(&mut clause) {
                     if !matches!(
                         base.kind(),
@@ -9029,15 +9040,82 @@ impl TreeSitterAnalyzer {
                     rows.push(BaseClass {
                         child: child.clone(),
                         base: spelling,
+                        ordinal: Some(ordinal),
                         file_path: relative_path.clone(),
                         git_file_hash: git_hash.to_string(),
                     });
+                    ordinal += 1;
                 }
             }
             true
         };
         preorder_prune(tree.root_node(), &mut visit);
         rows
+    }
+
+    /// One row per direct base of every Python class, in clause order:
+    /// positional superclass spellings as written (subscripts kept
+    /// whole, wrapped lists collapsed), each carrying its 0-based
+    /// ordinal so lookup can linearize. Keyword arguments and comments
+    /// are skipped (`metaclass=` and keywords are not bases, and a
+    /// `# note` inside the list is not a positional); dynamic
+    /// shapes (`*bases`, `**kw`, calls) file verbatim — their sigils
+    /// never match a class, so the walk reads them as gap markers.
+    /// A parenthesized base files verbatim too (precision gap, noted
+    /// for review: the parens make it unmatchable though runtime
+    /// unwraps it).
+    fn python_base_classes(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+        rows: &mut Vec<BaseClass>,
+    ) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "class_definition" {
+                return true;
+            }
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier")
+            else {
+                return true;
+            };
+            let Some(superclasses) = node.child_by_field_name("superclasses") else {
+                return true;
+            };
+            let qualifier =
+                Self::owner_qualifier(Language::Python, Some(node), source, relative_path);
+            let name = source[name.byte_range()].trim();
+            // Dot-joined, the way Python spells owners: `qualified_name`
+            // joins with `::`, which is C++'s separator, not ours.
+            let child =
+                qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}.{name}"));
+            let mut cursor = superclasses.walk();
+            let mut ordinal = 0i64;
+            for base in superclasses.named_children(&mut cursor) {
+                // Keywords are not bases; comments are named children
+                // too, and a `# note` inside the list must file nothing
+                // and shift no ordinal.
+                if base.kind() == "keyword_argument" || base.kind() == "comment" {
+                    continue;
+                }
+                let spelling = Self::one_line_type(&source[base.byte_range()]);
+                if spelling.is_empty() {
+                    continue;
+                }
+                rows.push(BaseClass {
+                    child: child.clone(),
+                    base: spelling,
+                    ordinal: Some(ordinal),
+                    file_path: relative_path.to_string(),
+                    git_file_hash: git_hash.to_string(),
+                });
+                ordinal += 1;
+            }
+            true
+        };
+        preorder_prune(root, &mut visit);
     }
 
     fn extract_types(
@@ -17861,6 +17939,17 @@ mod tests {
                 ("ns::E", "D"),
             ]
         );
+        // Clause order rides along: `C : private B, public A` files
+        // B at zero and A at one, so the walk linearizes faithfully.
+        let mut ordered: Vec<(&str, &str, Option<i64>)> = analysis
+            .base_classes
+            .iter()
+            .map(|row| (row.child.as_str(), row.base.as_str(), row.ordinal))
+            .collect();
+        ordered.sort();
+        assert!(ordered.contains(&("C", "B", Some(0))));
+        assert!(ordered.contains(&("C", "A", Some(1))));
+        assert!(ordered.iter().all(|(_, _, ordinal)| ordinal.is_some()));
     }
 
     #[test]

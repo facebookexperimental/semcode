@@ -1675,6 +1675,9 @@ pub struct BaseClass {
     pub child: String,
     /// The base as written in the base clause.
     pub base: String,
+    /// Position in the base clause, 0-based. `None` for rows written
+    /// before ordinals existed; the walk treats those as unordered.
+    pub ordinal: Option<i64>,
     pub file_path: String,
     pub git_file_hash: String,
 }
