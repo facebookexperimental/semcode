@@ -704,6 +704,17 @@ fn star_import_poisons_everything() {
     assert!(tagged(calls, "n").is_empty());
 }
 
+/// A module-level star import poisons the module map too: a member
+/// call on an otherwise-known module files untyped, since the star
+/// may have rebound the module name itself.
+#[test]
+fn module_star_import_untypes_member_calls() {
+    let (_, dispatch, _) = sites_of_py("import json\nfrom m import *\njson.loads(x)\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "loads", "{dispatch:?}");
+    assert_eq!(dispatch[0].receiver_type.as_deref(), None, "{dispatch:?}");
+}
+
 /// A `nonlocal` write rebinds whatever scope holds the name, and no
 /// span says which reads run after it: the name stays unknown in
 /// every scope until that scope binds it again itself.
@@ -4374,9 +4385,8 @@ fn global_write_after_import_poisons() {
     assert!(tagged(calls_of(&functions, "f"), "listdir").is_empty());
 }
 
-/// R5d-1 characterization: file-scope call homes. Plan v7 unanimous.
-/// No behavior change: these pins record what the extractor files
-/// today so R5d-2's flips show in its diff.
+/// File-scope call homes: the helper below returns function calls,
+/// dispatch rows, and unresolved edges for one source snippet.
 type FileScopeSites = (
     Vec<(String, Vec<CallEdge>)>,
     Vec<semcode::DispatchSite>,
@@ -4396,22 +4406,53 @@ fn sites_of_py(source: &str) -> FileScopeSites {
     (functions, out.dispatch_sites, out.unresolved_edges)
 }
 
-/// A plain call outside any function files nothing anywhere: module
-/// top level, `__main__` guard body, and class suite are one rule.
-/// R5d-2 flips the bare calls to `module_bare` rows.
+/// A bare call outside any function files a `module_bare` row:
+/// module top level, `__main__` guard body, and class suite are one
+/// rule: each shape below files exactly one row.
 #[test]
-fn file_scope_plain_calls_file_no_rows() {
-    for source in [
-        "def main():\n\x20   pass\nmain()\n",
-        "def main():\n\x20   pass\nif __name__ == \"__main__\":\n\x20   main()\n",
-        "def helper():\n\x20   pass\nclass K:\n\x20   x = helper()\n",
+fn file_scope_bare_calls_file_module_bare_rows() {
+    for (source, member, receiver, byte, line) in [
+        ("def main():\n\x20   pass\nmain()\n", "main", "test", 21, 3),
+        (
+            "def main():\n\x20   pass\nif __name__ == \"__main__\":\n\x20   main()\n",
+            "main",
+            "test",
+            52,
+            4,
+        ),
+        (
+            "def helper():\n\x20   pass\nclass K:\n\x20   x = helper()\n",
+            "helper",
+            "test",
+            40,
+            4,
+        ),
     ] {
         let (functions, dispatch, unresolved) = sites_of_py(source);
         assert!(
             functions.iter().all(|(_, calls)| calls.is_empty()),
             "no function edge in {source:?}"
         );
-        assert!(dispatch.is_empty(), "no dispatch row in {source:?}");
+        assert_eq!(dispatch.len(), 1, "one row in {source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].caller_name, "", "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_expr.as_deref(),
+            Some(member),
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some(receiver),
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(
+            dispatch[0].kind,
+            semcode::DispatchKind::ModuleBare,
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].line, line, "{source:?}: {dispatch:?}");
         assert!(unresolved.is_empty(), "no unresolved row in {source:?}");
     }
 }
@@ -4426,8 +4467,8 @@ fn file_scope_member_call_homes_empty_caller() {
     assert_eq!(dispatch[0].caller_name, "", "{dispatch:?}");
 }
 
-/// Shadowed file-scope receivers keep the module spelling: the
-/// leak R5d-2 keeps (S5 fails, `module:` stays, DB absent).
+/// Shadowed file-scope receivers keep the module spelling: where
+/// the file-scope rule fails, `module:` stays and no lookup joins.
 #[test]
 fn file_scope_shadowed_receivers_keep_module_spelling() {
     for source in [
@@ -4454,7 +4495,6 @@ fn file_scope_rebinding_shapes_leave_receiver_untyped() {
         "import helper\nhelper.run()\nhelper = 3\n",
         "import helper\nhelper.run()\ndef helper():\n\x20   pass\n",
         "import helper\ndef f():\n\x20   global helper\n\x20   helper = 3\nhelper.run()\n",
-        "try:\n\x20   import helper\nexcept ImportError:\n\x20   import helper\nhelper.run()\n",
         "import helper\nif x:\n\x20   import helper\nhelper.run()\n",
     ] {
         let (_, dispatch, _) = sites_of_py(source);
@@ -4463,31 +4503,692 @@ fn file_scope_rebinding_shapes_leave_receiver_untyped() {
     }
 }
 
-/// Unshadowed lambda, comprehension, and class-base heads read
-/// `module:` today; R5d-2 flips these to stripped receivers. The
-/// class case is a base expression, which runs at module scope.
+/// A conditional duplicate import proves nothing either: both
+/// copies sit inside try/except, and the module map poisons
+/// conditional imports, so the receiver stays untyped. Split out
+/// of the rebinding table so the counting rule has its own
+/// control.
 #[test]
-fn file_scope_unshadowed_sites_read_module_today() {
+fn file_scope_conditional_duplicate_import_stays_untyped() {
+    let (_, dispatch, _) = sites_of_py(
+        "try:\n\x20   import helper\nexcept ImportError:\n\x20   import helper\nhelper.run()\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].receiver_type, None, "{dispatch:?}");
+}
+
+/// Unshadowed lambda, comprehension, and class-base receivers
+/// strip: S5 proves the import, so the `module:` prefix goes. The
+/// class case is a base expression, which runs at module scope.
+/// Each shape below strips to the proved path.
+#[test]
+fn file_scope_unshadowed_sites_strip_module() {
     for source in [
         "import helper\nf = lambda: helper.run()\n",
         "import helper\n[helper.run() for x in hooks]\n",
         "import helper\nclass K(helper.run()):\n\x20   pass\n",
+        "import helper\nhelper.run()\n",
     ] {
         let (_, dispatch, _) = sites_of_py(source);
         assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
         assert_eq!(
             dispatch[0].receiver_type.as_deref(),
-            Some("module:helper"),
+            Some("helper"),
             "{source:?}: {dispatch:?}"
         );
     }
 }
 
+/// The four file-scope row shapes, pinned exactly. A
+/// same-file def files under the module, a same-file class files
+/// `__init__` under the class, a from-import files the leaf under
+/// the source, and a plain import called bare files nothing (a
+/// module object is never callable).
+#[test]
+fn file_scope_row_shapes() {
+    for (source, member, receiver) in [
+        ("def main():\n\x20   pass\nmain()\n", "main", "test"),
+        ("class K:\n\x20   pass\nK()\n", "__init__", "test.K"),
+        ("from helpermod import run\nrun()\n", "run", "helpermod"),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some(receiver),
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(
+            dispatch[0].kind,
+            semcode::DispatchKind::ModuleBare,
+            "{source:?}: {dispatch:?}"
+        );
+    }
+    let (_, dispatch, _) = sites_of_py("import helpermod\nhelpermod()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// A proved class alias files the `__init__` row the direct
+/// call would file. The alias freezes the value at the assignment,
+/// so the target resolves at the assignment's byte.
+#[test]
+fn file_scope_class_alias_files_init_row() {
+    let (_, dispatch, _) = sites_of_py("class Widget:\n\x20   pass\nOther = Widget\nOther()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "__init__", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("test.Widget"),
+        "{dispatch:?}"
+    );
+    assert_eq!(
+        dispatch[0].kind,
+        semcode::DispatchKind::ModuleBare,
+        "{dispatch:?}"
+    );
+}
+
+/// Repeated imports of one module with the same target
+/// count once when an unconditional copy precedes the call;
+/// defined names count every write, so a repeat shadows. Star and
+/// relative paths never merge.
+#[test]
+fn file_scope_repeated_imports_merge() {
+    let (_, dispatch, _) = sites_of_py("import helper\nimport helper\nhelper.run()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("helper"),
+        "{dispatch:?}"
+    );
+    for (source, member, receiver, byte) in [
+        ("from m import f\nfrom m import f\nf()\n", "f", "m", 32),
+        (
+            "from m import f\nif x:\n    from m import f\nf()\n",
+            "f",
+            "m",
+            42,
+        ),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some(receiver),
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(
+            dispatch[0].kind,
+            semcode::DispatchKind::ModuleBare,
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+    for source in [
+        "def f():\n\x20   pass\ndef f():\n\x20   pass\nf()\n",
+        "class C:\n\x20   pass\nclass C:\n\x20   pass\nC()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// Function-to-function aliases stay silent: aliasing across
+/// functions belongs to a later unit, and a bare row under the
+/// alias spelling would be a false edge. Alias cycles fail closed the same way. An imported alias
+/// stays as-written-only — silent at file scope, where no edge
+/// can carry the alias spelling.
+#[test]
+fn file_scope_def_alias_and_cycles_stay_silent() {
+    for source in [
+        "def f():\n\x20   pass\ng = f\ng()\n",
+        "Alias = B\nB = Alias\nAlias()\n",
+        "R = helper.run\ngo = R\ngo()\n",
+        "from m import f\nAlias = f\nAlias()\n",
+        "import helper\nH = helper\nH()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// A `:=` in a def/class/decorator header writes the
+/// module, so it fails the head; plain uses in headers prove
+/// nothing and leave rows alone.
+#[test]
+fn file_scope_header_writes_poison() {
+    for source in [
+        "def f():\n\x20   pass\ndef g(x=(f := 1)):\n\x20   pass\nf()\n",
+        "def f():\n\x20   pass\n@deco((f := 1))\ndef g():\n\x20   pass\nf()\n",
+        "def f():\n\x20   pass\nclass K((f := 1)):\n\x20   pass\nf()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\ndef g(x=f):\n\x20   pass\nf()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "f", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 39, "{dispatch:?}");
+    let (_, dispatch, _) =
+        sites_of_py("import helper\nclass K(helper.run(), x=helper):\n\x20   pass\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("helper"),
+        "{dispatch:?}"
+    );
+}
+
+/// A class type parameter shadows the suite (its bound is
+/// still only read); it binds nothing at module scope.
+#[test]
+fn file_scope_suite_type_params_shadow() {
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\nclass C[f]:\n\x20   f()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\nclass C[f]:\n\x20   pass\nf()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "f", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 39, "{dispatch:?}");
+}
+
+/// Match captures bind (conditionally, so they fail the
+/// head); the guard holds no captures and a def nested in a match
+/// body still poisons through the generic descent.
+#[test]
+fn file_scope_match_captures_shadow() {
+    for source in [
+        "def helper():\n\x20   pass\nmatch x:\n\x20   case Point(x=helper):\n\x20       pass\nhelper()\n",
+        "def helper():\n\x20   pass\nmatch x:\n\x20   case 1:\n\x20       def helper():\n\x20           pass\nhelper()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    let (_, dispatch, _) = sites_of_py(
+        "def helper():\n\x20   pass\nmatch x:\n\x20   case _ if helper:\n\x20       pass\nhelper()\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "helper", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 67, "{dispatch:?}");
+}
+
+/// Destructured `del` and `as` targets bind by position;
+/// attribute and subscript writes are uses and leave rows alone.
+#[test]
+fn file_scope_destructured_targets_bind() {
+    for source in [
+        "def f():\n\x20   pass\ndel f, other\nf()\n",
+        "def f():\n\x20   pass\nwith c as (f, g):\n\x20   pass\nf()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    for (source, byte) in [
+        ("def f():\n\x20   pass\ndel d[f]\nf()\n", 27),
+        (
+            "def f():\n\x20   pass\nwith c as self.f:\n\x20   pass\nf()\n",
+            45,
+        ),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, "f", "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+}
+
+/// `type H = ...` rebinds H (the value needs no analysis);
+/// any other head only meets uses in the value.
+#[test]
+fn file_scope_type_aliases_rebind() {
+    let (_, dispatch, _) = sites_of_py("def H():\n\x20   pass\ntype H = int\nH()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    let (_, dispatch, _) = sites_of_py("def H():\n\x20   pass\ntype F = list[H]\nH()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "H", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 35, "{dispatch:?}");
+}
+
+/// Lambda parameter targets shadow; reads in defaults do
+/// not, and a `:=` in a default still writes outward.
+#[test]
+fn file_scope_lambda_defaults() {
+    for source in [
+        "def f():\n\x20   pass\nh = lambda f=f: f()\n",
+        "def f():\n\x20   pass\nh = lambda x=(f := 1): x\nf()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    for (source, member, byte) in [
+        ("def f():\n\x20   pass\nh = lambda x=f: f()\n", "f", 34),
+        ("def g():\n\x20   pass\nh = lambda x=f: g()\n", "g", 34),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+}
+
+/// A decorator expression on an unconditional
+/// module-level class evaluates like a base and files its row;
+/// def and suite decorators, and conditional ones, stay silent
+/// for the rebound check (which owns decorator application).
+#[test]
+fn file_scope_class_decorator_files() {
+    let (_, dispatch, _) =
+        sites_of_py("def make():\n\x20   pass\n@make()\nclass K:\n\x20   pass\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "make", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].kind,
+        semcode::DispatchKind::ModuleBare,
+        "{dispatch:?}"
+    );
+    assert_eq!(dispatch[0].byte_start, 22, "{dispatch:?}");
+    for source in [
+        "def make():\n\x20   pass\n@make()\ndef f():\n\x20   pass\n",
+        "def make():\n\x20   pass\nclass K:\n\x20   @make()\n\x20   def m(self):\n\x20       pass\n",
+        "def make():\n\x20   pass\nif x:\n\x20   @make()\n\x20   class K:\n\x20       pass\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// Star and relative imports poison the head even under a
+/// compound — but only a headed fixture proves the poisoning: with no
+/// prior binding the call stays silent either way. Each headed
+/// case below pins its own poison path.
+#[test]
+fn file_scope_star_and_relative_poison() {
+    for source in [
+        "def H():\n\x20   pass\nif x:\n\x20   from m import *\nH()\n",
+        "def H():\n\x20   pass\ntry:\n\x20   from m import *\nexcept ImportError:\n\x20   pass\nH()\n",
+        "def sub():\n\x20   pass\nfrom . import sub\nsub()\n",
+        "def go():\n\x20   pass\nfrom .m import f as go\ngo()\n",
+        "def H():\n\x20   pass\nfrom m import *\nH()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// A generic alias replaces its name with or without parameters:
+/// `type H[T] = ...` rebinds H at module scope, in a compound,
+/// and in a class suite alike.
+#[test]
+fn file_scope_generic_aliases_rebind() {
+    for source in [
+        "def H():\n\x20   pass\ntype H[T] = list[T]\nH()\n",
+        "def H():\n\x20   pass\nif x:\n\x20   type H[T] = list[T]\nH()\n",
+        "def H():\n\x20   pass\nclass C:\n\x20   type H[T] = list[T]\n\x20   H()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// Class bases, keywords, and alias values read the type
+/// parameters, not the module — while decorators read neither
+/// the suite nor the parameters, so a decorator use still files.
+#[test]
+fn file_scope_header_reads_type_params() {
+    for source in [
+        "def f():\n\x20   return object\nclass C[f](f()):\n\x20   pass\n",
+        "def f():\n\x20   return object\nclass C[f, U: f()]:\n\x20   pass\n",
+        "def f():\n\x20   return int\ntype Alias[f] = f()\n",
+        "def f():\n\x20   return int\ntype Alias[f, U: f()] = int\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    // A bound reading a name no parameter declares still files.
+    for (source, member, byte) in [
+        (
+            "def g():\n\x20   pass\nclass C[T: g()]:\n\x20   pass\n",
+            "g",
+            29,
+        ),
+        ("def g():\n\x20   pass\ntype Alias[T: g()] = int\n", "g", 32),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+    // A comment between `*`/`**` and the name is no name: the
+    // parameter still shadows, in classes and aliases alike, so
+    // the bound call stays silent.
+    for source in [
+        "def f():\n\x20   return int\nclass C[\n\x20   * # note\n\x20   f, U: f()\n]:\n\x20   pass\n",
+        "def f():\n\x20   return int\nclass C[\n\x20   ** # note\n\x20   f, U: f()\n]:\n\x20   pass\n",
+        "def f():\n\x20   return int\ntype Alias[\n\x20   * # note\n\x20   f, U: f()\n] = int\n",
+        "def f():\n\x20   return int\ntype Alias[\n\x20   ** # note\n\x20   f, U: f()\n] = int\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    let (_, dispatch, _) = sites_of_py(
+        "def f():\n\x20   pass\ndef deco(x):\n\x20   return x\n@deco(f)\nclass C[g]:\n\x20   pass\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "deco", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 45, "{dispatch:?}");
+    // A decorator named for a type parameter still reads the
+    // module: decorators stand outside the parameter scope.
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\n@f()\nclass C[f]:\n\x20   pass\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "f", "{dispatch:?}");
+}
+
+/// Later spellings rebind: the last alias in one statement wins,
+/// and a relative rebind under a compound fails the head even
+/// where the unconditional copy came first.
+#[test]
+fn file_scope_import_conflicts() {
+    let (_, dispatch, _) = sites_of_py("from p import f as H, g as H\nH()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "g", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("p"),
+        "{dispatch:?}"
+    );
+    assert_eq!(dispatch[0].byte_start, 29, "{dispatch:?}");
+    let (_, dispatch, _) =
+        sites_of_py("from p import f as H\nif flag:\n\x20   from .x import g as H\nH()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    // Python normalizes spellings: a fullwidth second alias still
+    // rebinds the head, so the first target must not file.
+    let (_, dispatch, _) = sites_of_py("from p import f as H, g as Ｈ\nH()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// A `for` target binds by position like `del` and `as`: plain
+/// names and tuples do, attribute and subscript writes are uses
+/// and leave the module binding alone.
+#[test]
+fn file_scope_for_targets_bind() {
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\nfor f in xs:\n\x20   pass\nf()\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    // A loop over another name leaves the head alone.
+    for (source, byte) in [
+        (
+            "def f():\n\x20   pass\nfor g in xs:\n\x20   pass\nf()\n",
+            40,
+        ),
+        ("def f():\n\x20   pass\n(g := 1)\nf()\n", 27),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, "f", "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].byte_start, byte, "{dispatch:?}");
+    }
+    for (source, byte) in [
+        (
+            "def f():\n\x20   pass\nfor f.attr in xs:\n\x20   pass\nf()\n",
+            45,
+        ),
+        (
+            "def f():\n\x20   pass\nfor d[f] in xs:\n\x20   pass\nf()\n",
+            43,
+        ),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, "f", "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+}
+
+/// A decorator on a nested class executes while the module does,
+/// so it files where a conditional one stays silent; a comment
+/// between the decorator and the class names nothing.
+#[test]
+fn file_scope_nested_class_decorator() {
+    let (_, dispatch, _) = sites_of_py(
+        "def make():\n\x20   pass\nclass Outer:\n\x20   @make()\n\x20   class Inner:\n\x20       pass\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "make", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 39, "{dispatch:?}");
+    let (_, dispatch, _) = sites_of_py(
+        "def make():\n\x20   return lambda k: k\n@make()\n# comment\nclass K:\n\x20   pass\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "make", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 36, "{dispatch:?}");
+    let (_, dispatch, _) = sites_of_py(
+        "def make():\n\x20   pass\nif x:\n\x20   class Outer:\n\x20       @make()\n\x20       class Inner:\n\x20           pass\n",
+    );
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    // A decorated outer class still executes at module scope, so a
+    // decorator on a class nested in it still files.
+    let (_, dispatch, _) = sites_of_py(
+        "def make():\n\x20   pass\ndef wrap(c):\n\x20   return c\n@wrap\nclass Outer:\n\x20   @make()\n\x20   class Inner:\n\x20       pass\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "make", "{dispatch:?}");
+}
+
+/// Tree-sitter does no NFKC normalization, so a byte-unequal
+/// pair with a non-ASCII side could still name one Python name —
+/// either direction. Binding comparisons fail such heads closed
+/// (`ｆ = 3` rebinds `f`; `K = 0` rebinds the Kelvin sign `\u{212a}`). Uses never
+/// rebind, so a non-ASCII use leaves rows alone, and a clean
+/// byte-identical proof still files. The price is recall-only: a
+/// non-ASCII proof sharing its file with other bindings goes
+/// silent too.
+#[test]
+fn file_scope_nonascii_spellings() {
+    for source in [
+        "def f():\n\x20   pass\n\u{ff46} = 3\nf()\n",
+        "\u{03c0} = 1\ndef f():\n\x20   pass\nf()\n",
+        "def \u{212a}():\n\x20   pass\nK = 0\n\u{212a}()\n",
+        // A non-ASCII binding in any slot fails the head: walrus,
+        // for target, def and class names alike.
+        "def f():\n\x20   pass\n(\u{ff46} := 1)\nf()\n",
+        "def f():\n\x20   pass\nfor \u{ff46} in []:\n\x20   pass\nf()\n",
+        "def \u{ff46}():\n\x20   pass\ndef f():\n\x20   pass\n\u{ff46}()\n",
+        "class \u{ff46}:\n\x20   pass\ndef f():\n\x20   pass\nf()\n",
+        // A non-ASCII `global` poisons every head: the declared
+        // name could normalize onto it.
+        "def f():\n\x20   pass\ndef g():\n\x20   global \u{ff46}\n\x20   \u{ff46} = 1\nf()\n",
+        // A global inside the head's own def still poisons a
+        // non-ASCII head: the ASCII spelling could normalize onto
+        // it (`K = None` rebinds the Kelvin-sign function itself).
+        "def \u{212a}():\n\x20   global K\n\x20   K = None\n\u{212a}()\n\u{212a}()\n",
+        // A conflicting import spelling fails the head even where
+        // another item names it exactly: normalization decides
+        // which binding wins, so no target is provable.
+        "from m import \u{ff46}, g as f\n\u{ff46}()\n",
+        "from m import \u{ff46}, f\n\u{ff46}()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+    for (source, member, receiver, byte) in [
+        (
+            "def f():\n\x20   pass\nx = \u{03c0}\nf()\n",
+            "f",
+            "test",
+            25,
+        ),
+        (
+            "def \u{e9}():\n\x20   pass\n\u{e9}()\n",
+            "\u{e9}",
+            "test",
+            19,
+        ),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some(receiver),
+            "{source:?}: {dispatch:?}"
+        );
+        assert_eq!(dispatch[0].byte_start, byte, "{source:?}: {dispatch:?}");
+    }
+    // A conflicting plain import leaves the receiver unstripped:
+    // the spelling may have rebound the name, so no module proof
+    // survives.
+    for source in [
+        "import \u{ff46}, n as f\n\u{ff46}.x()\n",
+        "import \u{ff46}, f\n\u{ff46}.x()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, "x", "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some("module:\u{ff46}"),
+            "{source:?}: {dispatch:?}"
+        );
+    }
+}
+
+/// File-scope rows carry their proof kind: construction claims
+/// read `file:class`, plain reads their own kind. The lookup tells
+/// them apart where spellings collide.
+#[test]
+fn file_scope_rows_carry_proof_markers() {
+    for (source, member, marker) in [
+        ("class K:\n\x20   pass\nK()\n", "__init__", "file:class"),
+        ("def f():\n\x20   pass\nf()\n", "f", "file:def"),
+        ("from m import f\nf()\n", "f", "file:from"),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].member, member, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].target.as_deref(),
+            Some(marker),
+            "{source:?}: {dispatch:?}"
+        );
+    }
+}
+
+/// A file the parser flags files no file-scope rows: error
+/// recovery invents structure anywhere, so no proof stands on it
+/// even where the broken statement sits after the call.
+#[test]
+fn file_scope_parse_error_stays_silent() {
+    let (_, dispatch, _) = sites_of_py("def f():\n\x20   pass\nf()\nx = = 3\n");
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// File-scope facts build once per file: thousands of module
+/// calls index in well under a minute (the per-call walk was
+/// quadratic before the cache).
+#[test]
+fn file_scope_scales_linearly() {
+    let mut source = String::from("def f():\n\x20   pass\n");
+    for _ in 0..4000 {
+        source.push_str("f()\n");
+    }
+    let start = std::time::Instant::now();
+    let (_, dispatch, _) = sites_of_py(&source);
+    assert_eq!(dispatch.len(), 4000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(60),
+        "4000 calls took {:?}",
+        start.elapsed()
+    );
+}
+
+/// Alias chains resolve through the proof, but depth is capped:
+/// a chain past 32 fails closed instead of recursing into the
+/// stack, while a short chain still proves.
+#[test]
+fn file_scope_alias_chain_depth_capped() {
+    let mut source = String::from("class Widget:\n\x20   pass\nAlias0 = Widget\n");
+    for i in 1..10 {
+        source.push_str(&format!("Alias{i} = Alias{}\n", i - 1));
+    }
+    source.push_str("Alias9()\n");
+    let (_, dispatch, _) = sites_of_py(&source);
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "__init__", "{dispatch:?}");
+    let mut deep = String::from("class Widget:\n\x20   pass\nAlias0 = Widget\n");
+    for i in 1..100 {
+        deep.push_str(&format!("Alias{i} = Alias{}\n", i - 1));
+    }
+    deep.push_str("Alias99()\n");
+    let (_, dispatch, _) = sites_of_py(&deep);
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// A class suite binds its own namespace — a suite-local
+/// write never poisons the module binding it shares a spelling
+/// with. (A `:=` in the suite still fails the head.)
+#[test]
+fn file_scope_suite_locals_dont_poison_module() {
+    let (_, dispatch, _) = sites_of_py(
+        "def helper():\n\x20   pass\nif x:\n\x20   class K:\n\x20       helper = 1\nhelper()\n",
+    );
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "helper", "{dispatch:?}");
+    assert_eq!(dispatch[0].byte_start, 61, "{dispatch:?}");
+}
+
+/// Every fail-closed guard files nothing. Decorated defs
+/// prove nothing about the replacement callable, late or missing
+/// bindings prove nothing at the call byte, and nearer scopes —
+/// lambda parameters, comprehension targets, class suites — shadow
+/// the file-scope name.
+#[test]
+fn file_scope_guards_stay_silent() {
+    for source in [
+        "@deco\ndef f():\n\x20   pass\nf()\n",
+        "def f():\n\x20   pass\nf = 3\nf()\n",
+        "f()\ndef f():\n\x20   pass\n",
+        "def f():\n\x20   pass\ndel f\nf()\n",
+        "def f():\n\x20   pass\ndef g():\n\x20   global f\nf()\n",
+        "def f():\n\x20   pass\nf, g = h(), i()\nf()\n",
+        "def f():\n\x20   pass\ng = lambda f: f()\n",
+        "def f():\n\x20   pass\n[f() for f in x]\n",
+        "from . import sub\nsub()\n",
+        "from m import *\nrun()\n",
+        "f: int\nf()\n",
+        "import helper\nhelper = helper.run\nhelper()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
+/// Calls in def bodies never file `module_bare` rows. Two
+/// layers hold this, each independently sufficient: the claim pass
+/// skips covered bytes, and the def arm fails closed under any
+/// def. Removing either layer alone stays green; only the joint
+/// weakening reddens these pins.
+#[test]
+fn file_scope_def_body_calls_stay_silent() {
+    for source in [
+        "def main():\n\x20   pass\nif x:\n\x20   def f():\n\x20       main()\n",
+        "def main():\n\x20   pass\ndef outer():\n\x20   def f():\n\x20       main()\n",
+        "def main():\n\x20   pass\nasync def f():\n\x20   main()\n",
+        "def main():\n\x20   pass\ndef f():\n\x20   main()\n",
+        "def main():\n\x20   pass\ndef f(x=main()):\n\x20   pass\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
 /// A default-argument call belongs to the def being defined: the
-/// edge files on `f`, and no file-scope row appears.
+/// edge files on `f`, and no file-scope row appears. `g` is
+/// defined so the pin reddens only when both guards go missing
+/// together (an unbound head would stay silent anyway).
 #[test]
 fn file_scope_default_argument_call_belongs_to_def() {
-    let (functions, dispatch, _) = sites_of_py("def f(x=g()):\n\x20   pass\n");
+    let (functions, dispatch, _) =
+        sites_of_py("def g():\n\x20   pass\ndef f(x=g()):\n\x20   pass\n");
     assert!(has_plain(calls_of(&functions, "f"), "g"));
     assert!(dispatch.is_empty(), "{dispatch:?}");
 }
@@ -4502,7 +5203,7 @@ fn file_scope_annotation_read_belongs_to_def() {
     assert_eq!(dispatch[0].member, "T", "{dispatch:?}");
 }
 
-/// R5c-1 characterization: class aliases carry no construction
+/// Class aliases carry no construction
 /// proof today. The fixture reuses one real `__init__` and `m` so
 /// the negatives cannot pass vacuously.
 const ALIAS_FIXTURE: &str = "class Widget:\n\
@@ -4635,9 +5336,9 @@ fn direct_construction_proves_init_and_receiver() {
     );
 }
 
-/// At module scope the alias receiver is untyped, and a module
-/// alias call files no row at all (no file-scope plain call files
-/// a row before R5d-2).
+/// At module scope the alias receiver is untyped. The module
+/// alias call files the `__init__` row (see
+/// `file_scope_class_alias_files_init_row`).
 #[test]
 fn module_alias_shapes_match_plain_call_rules() {
     let (_, dispatch, _) = sites_of_py(&alias_src("Other = Widget\nx = Other()\nx.m()\n"));
@@ -4650,6 +5351,17 @@ fn module_alias_shapes_match_plain_call_rules() {
         functions.iter().all(|(_, calls)| calls.is_empty()),
         "{functions:?}"
     );
-    assert!(dispatch.is_empty(), "{dispatch:?}");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "__init__", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("test.Widget"),
+        "{dispatch:?}"
+    );
+    assert_eq!(
+        dispatch[0].kind,
+        semcode::DispatchKind::ModuleBare,
+        "{dispatch:?}"
+    );
     assert!(unresolved.is_empty(), "{unresolved:?}");
 }

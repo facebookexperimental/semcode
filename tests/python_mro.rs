@@ -10,7 +10,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use semcode::domain::{domain_of, Context};
-use semcode::{git, CallEdge, CalleeResolution, CallerContext, DatabaseManager};
+use semcode::{
+    git, CallEdge, CalleeResolution, CallerContext, DatabaseManager, EXTRACTION_REVISION_PYTHON,
+};
 
 fn git_run(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -777,10 +779,12 @@ async fn unexpanded_tail_stops_scan() {
         .iter_mut()
         .find(|record| record.file.ends_with("xfile.py"))
         .expect("xfile.py recorded");
-    stale.extractor_version = stale
-        .extractor_version
-        .clone()
-        .map(|version| version.replace("+da.4", "+da.3"));
+    stale.extractor_version = stale.extractor_version.clone().map(|version| {
+        version.replace(
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON),
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON - 1),
+        )
+    });
     db.mark_files_processed(records).await.unwrap();
     let resolution = resolve(
         &db,
@@ -925,10 +929,12 @@ async fn stale_owner_falls_through_to_bare() {
         .iter_mut()
         .find(|record| record.file.ends_with("shapes.py"))
         .expect("shapes.py recorded");
-    stale.extractor_version = stale
-        .extractor_version
-        .clone()
-        .map(|version| version.replace("+da.4", "+da.3"));
+    stale.extractor_version = stale.extractor_version.clone().map(|version| {
+        version.replace(
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON),
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON - 1),
+        )
+    });
     db.mark_files_processed(records).await.unwrap();
     let resolution = resolve(
         &db,
@@ -1167,10 +1173,12 @@ async fn reexport_stale_init_falls_back() {
         .iter_mut()
         .find(|record| record.file.ends_with("testcase/__init__.py"))
         .expect("testcase/__init__.py recorded");
-    stale.extractor_version = stale
-        .extractor_version
-        .clone()
-        .map(|version| version.replace("+da.4", "+da.3"));
+    stale.extractor_version = stale.extractor_version.clone().map(|version| {
+        version.replace(
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON),
+            &format!("+da.{}", EXTRACTION_REVISION_PYTHON - 1),
+        )
+    });
     db.mark_files_processed(records).await.unwrap();
     let resolution = resolve(
         &db,

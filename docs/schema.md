@@ -473,8 +473,14 @@ arity               (Int64, nullable)    - How many arguments the call passes
 arg_types           (Utf8, nullable)     - JSON array of the type of each argument, where proven
 receiver_form       (Utf8, nullable)     - How the receiver is declared: `object` or `indirect`
 kind                (Utf8, NOT NULL)     - member_arrow, member_dot, pointer_param, pointer_local,
-                                           pointer_deref, macro_declared
-target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise
+                                           pointer_deref, macro_declared, module_bare
+target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise;
+                                           for file-scope Python rows the S5 proof kind
+                                           (`file:class`, `file:def`, `file:from`, `file:module`):
+                                           the `file:` prefix is no identifier in any indexed
+                                           language, so the target join never mistakes a
+                                           marker for a function named `class`, `def`,
+                                           `from`, or `module`
 ```
 
 **Notes:**

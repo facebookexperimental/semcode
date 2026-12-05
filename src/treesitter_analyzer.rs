@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 4;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 5;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -875,6 +875,383 @@ const HEAL_ROUND_CAP: usize = 4;
 /// pairs, seen at module top level). The map shape is load-bearing:
 /// a name with two sources poisons, so it is named once, here.
 type PythonReexportBindings = HashMap<String, (HashSet<(String, String)>, bool)>;
+
+// Shared file-scope name rule: what one file-scope head
+// provably means at a call byte. The resolvers live in the analyzer
+// impl below; the vocabulary lives here at module scope.
+
+/// What one file-scope name provably means at a call
+/// byte. Targets carry no `module:` prefix. A definition is only
+/// what an unconditional top-level statement establishes before
+/// the call; anything conditional, repeated-conflicting, deleted,
+/// or rebound fails closed to `None`.
+#[derive(Debug, Clone, PartialEq)]
+enum FileScopeTarget {
+    /// A same-file def: the call files under the module qualifier.
+    Def,
+    /// A same-file class: the call files an `__init__` edge under
+    /// the class qualifier.
+    Class(String),
+    /// An absolute import used as a module: never callable, so a
+    /// bare call through it files nothing (kept for the strip
+    /// comparison only).
+    ImportModule(String),
+    /// A from-import: the member is the imported leaf, the owner
+    /// the source as spelled. No `__init__` synthesis: whether the
+    /// leaf is a class is not provable here.
+    FromImport { source: String, leaf: String },
+}
+
+impl FileScopeTarget {
+    /// The provenance marker the row stores: the lookup tells a
+    /// construction claim (`file:class`) from a plain imported or
+    /// module read, which share its spelling. The `file:` prefix
+    /// keeps markers out of the target join: no identifier in any
+    /// indexed language spells one, so a query for a function
+    /// named `class`, `def`, `from`, or `module` never sees them.
+    fn marker(&self) -> &'static str {
+        match self {
+            FileScopeTarget::Def => "file:def",
+            FileScopeTarget::Class(_) => "file:class",
+            FileScopeTarget::ImportModule(_) => "file:module",
+            FileScopeTarget::FromImport { .. } => "file:from",
+        }
+    }
+
+    /// The path a `module:`-prefixed receiver must equal for the
+    /// strip: import spellings as the module map writes them, defs
+    /// and classes as qualifiers.
+    fn path(&self, module: &str) -> String {
+        match self {
+            FileScopeTarget::Def => module.to_string(),
+            FileScopeTarget::Class(name) => format!("{module}.{name}"),
+            FileScopeTarget::ImportModule(path) => path.clone(),
+            FileScopeTarget::FromImport { source, leaf } => format!("{source}.{leaf}"),
+        }
+    }
+
+    /// A distinct identity for counting: same-target repeats count
+    /// once, conflicting bindings never merge.
+    fn distinct_key(&self) -> String {
+        match self {
+            FileScopeTarget::Def => "def".to_string(),
+            FileScopeTarget::Class(name) => format!("class:{name}"),
+            FileScopeTarget::ImportModule(path) => format!("import:{path}"),
+            FileScopeTarget::FromImport { source, leaf } => {
+                format!("from:{source}.{leaf}")
+            }
+        }
+    }
+
+    /// Whether the target is import-derived: identical copies merge
+    /// where at least one is unconditional, while defined names
+    /// count every write.
+    fn is_import(&self) -> bool {
+        matches!(
+            self,
+            FileScopeTarget::ImportModule(_) | FileScopeTarget::FromImport { .. }
+        )
+    }
+}
+
+/// Which scope a binding occurrence sits in: only module-level
+/// occurrences prove a file-scope name. Function bodies are true
+/// locals; class suites bind their own namespace (a `:=` still
+/// leaks through); lambda parameters shadow, reads in defaults
+/// bind nothing, and a `:=` anywhere under one fails the head
+/// (conservative: only comprehensions truly leak outward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScopeKind {
+    Module,
+    Function,
+    Lambda,
+    Class,
+}
+
+/// What one subtree scan found for a file-scope head: nothing, only
+/// imports of a single target (which merge with an unconditional
+/// copy), or anything else. Callers that only need existence
+/// map both bindings to true; the module walk merges precisely.
+#[derive(Debug, Clone, PartialEq)]
+enum FileScopeHit {
+    None,
+    Import(FileScopeTarget),
+    Other,
+}
+
+/// What the per-node scan decided: a binding hit that
+/// preempts the descent, or fall through to the children.
+enum FileScopeEnter {
+    Done(FileScopeHit),
+    Fallthrough,
+}
+
+impl FileScopeHit {
+    fn binds(&self) -> bool {
+        !matches!(self, FileScopeHit::None)
+    }
+
+    fn combine(first: FileScopeHit, second: FileScopeHit) -> FileScopeHit {
+        match (first, second) {
+            (FileScopeHit::None, hit) | (hit, FileScopeHit::None) => hit,
+            (FileScopeHit::Other, _) | (_, FileScopeHit::Other) => FileScopeHit::Other,
+            (FileScopeHit::Import(first), FileScopeHit::Import(second)) => {
+                if first.distinct_key() == second.distinct_key() {
+                    FileScopeHit::Import(first)
+                } else {
+                    FileScopeHit::Other
+                }
+            }
+        }
+    }
+}
+
+/// One module-level binding of the head: its statement end (the
+/// name binds only once the whole statement has run), whether the
+/// statement runs unconditionally, and what it means.
+#[derive(Debug, Clone)]
+enum FileScopeBinding {
+    /// A binding with its statement end and target. Direct module
+    /// children run unconditionally; same-target imports under a
+    /// compound merge with an unconditional copy.
+    Clean {
+        end: usize,
+        target: FileScopeTarget,
+        unconditional: bool,
+    },
+    /// Anything else that touches the name (conditional bindings,
+    /// rebinding to unknown, deletes, decorated defs, relative or
+    /// star imports): fails the whole head.
+    Dirty,
+}
+
+/// Bindings grouped by distinct target for the import merge.
+type FileScopeGroups = Vec<(String, Vec<(usize, FileScopeTarget, bool)>)>;
+
+/// File-scope facts for one Python file, computed once and shared
+/// by every call site in it: the `global`-declared names, whether
+/// any of them is non-ASCII, byte offsets of line starts,
+/// and each asked head's module bindings. The bindings memoize
+/// because alias chains re-resolve the same heads, which is what
+/// made deep aliases and big files quadratic.
+struct FileScopeFile<'a> {
+    root: tree_sitter::Node<'a>,
+    source: &'a str,
+    module: String,
+    globals: std::collections::HashSet<String>,
+    global_nonascii: bool,
+    line_starts: Vec<usize>,
+    bindings: std::cell::RefCell<std::collections::HashMap<String, Vec<FileScopeBinding>>>,
+    suites: std::cell::RefCell<std::collections::HashMap<(usize, String), bool>>,
+}
+
+impl<'a> FileScopeFile<'a> {
+    /// One walk for the `global` names (plus whether any is
+    /// non-ASCII, which could name another spelling invisibly),
+    /// one pass for line starts; bindings fill in per asked head.
+    fn collect(root: tree_sitter::Node<'a>, source: &'a str, module: String) -> Self {
+        let mut globals = std::collections::HashSet::new();
+        let mut global_nonascii = false;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "global_statement" {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let name = source[child.byte_range()].trim().to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if name.is_ascii() {
+                            globals.insert(name);
+                        } else {
+                            global_nonascii = true;
+                        }
+                    }
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        let mut line_starts = vec![0];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
+        Self {
+            root,
+            source,
+            module,
+            globals,
+            global_nonascii,
+            line_starts,
+            bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
+            suites: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// The 1-based line holding `byte`.
+    fn line_of(&self, byte: usize) -> u32 {
+        self.line_starts.partition_point(|start| *start <= byte) as u32
+    }
+
+    /// The module pass for `head`, memoized. Alias chains resolve
+    /// through the same cache, so each distinct head walks the
+    /// module once no matter how many calls or layers name it.
+    /// The borrow never spans the recursion: the map is read,
+    /// released, then written.
+    fn bindings_for(&self, head: &str, stack: &mut Vec<String>) -> Vec<FileScopeBinding> {
+        if let Some(hit) = self.bindings.borrow().get(head) {
+            return hit.clone();
+        }
+        let mut built = Vec::new();
+        let mut cursor = self.root.walk();
+        for child in self.root.children(&mut cursor) {
+            // An ASCII statement naming neither the head nor a star
+            // binds nothing the head could mean — but only for
+            // ASCII heads: normalization is invisible here, so any
+            // statement could rebind a non-ASCII head. Non-ASCII
+            // text always walks for the same reason.
+            let text = &self.source[child.byte_range()];
+            if head.is_ascii() && text.is_ascii() && !text.contains(head) && !text.contains('*') {
+                continue;
+            }
+            TreeSitterAnalyzer::python_file_scope_module_child(
+                self, child, head, &mut built, stack,
+            );
+        }
+        self.bindings
+            .borrow_mut()
+            .insert(head.to_string(), built.clone());
+        built
+    }
+
+    /// Resolve one file-scope head at a call byte: the single
+    /// unconditional top-level binding established before the call,
+    /// with exactly one distinct target. `stack` guards alias
+    /// cycles. `None` is fail closed: conditional, conflicting,
+    /// deleted, rebound, shadowed, or unbound heads file no row —
+    /// as do heads in files the parser flagged. Identifier
+    /// normalization (NFKC) is tree-sitter's blind spot: every
+    /// binding-position compare fails a byte-unequal pair with a
+    /// non-ASCII side closed instead.
+    fn target_at(
+        &self,
+        head: &str,
+        call_byte: usize,
+        stack: &mut Vec<String>,
+    ) -> Option<FileScopeTarget> {
+        if !Self::plain_head(head) || self.root.has_error() {
+            return None;
+        }
+        // The call must not sit under a decorator (R4's subtree), a
+        // function (claimed rows, or the lasting default/annotation
+        // gap), or a nearer binder.
+        if !TreeSitterAnalyzer::python_file_scope_site_clear(self, head, call_byte) {
+            return None;
+        }
+        // A `global` write in any function poisons the module binding
+        // no matter where the call stands: a non-ASCII global could
+        // name any head through NFKC, and an ASCII one could still
+        // normalize onto a non-ASCII head. The set check alone does
+        // not cover this: a global inside the head's own def meets
+        // an exact name match first, and the def arm never looks
+        // inside.
+        if self.globals.contains(head)
+            || self.global_nonascii
+            || (!self.globals.is_empty() && !head.is_ascii())
+        {
+            return None;
+        }
+        let bindings = self.bindings_for(head, stack);
+        // Merge by distinct target: identical imports merge when at
+        // least one unconditional copy precedes the call;
+        // defined names count every write, so a repeat shadows.
+        let mut groups: FileScopeGroups = Vec::new();
+        for binding in &bindings {
+            let (end, target, unconditional) = match binding {
+                FileScopeBinding::Clean {
+                    end,
+                    target,
+                    unconditional,
+                } => (*end, target.clone(), *unconditional),
+                FileScopeBinding::Dirty => return None,
+            };
+            let key = target.distinct_key();
+            match groups.iter_mut().find(|(known, _)| *known == key) {
+                Some((_, binds)) => binds.push((end, target, unconditional)),
+                None => groups.push((key, vec![(end, target, unconditional)])),
+            }
+        }
+        if groups.len() != 1 {
+            return None;
+        }
+        let (_, binds) = groups.into_iter().next().unwrap();
+        let (_, target, _) = binds.first().unwrap().clone();
+        if target.is_import() {
+            if !binds
+                .iter()
+                .any(|(end, _, unconditional)| *unconditional && *end < call_byte)
+            {
+                return None;
+            }
+        } else if binds.len() != 1 || binds[0].0 >= call_byte {
+            // Established after the call (`class C: C()`), or
+            // shadowed by a repeat: both miss here.
+            return None;
+        }
+        Some(target)
+    }
+
+    /// A bare head the row rules accept: one identifier, never
+    /// dotted. Comparisons never normalize, so any byte-unequal
+    /// pair with a non-ASCII side fails closed at every binding
+    /// position instead. Dotted heads file member rows, never
+    /// bare ones.
+    fn plain_head(head: &str) -> bool {
+        !head.is_empty() && head.chars().all(|c| c.is_alphanumeric() || c == '_')
+    }
+
+    /// What a file-scope call head provably means at its call byte:
+    /// the (member, receiver, marker) row contents, with the
+    /// receiver carrying no `module:` prefix. The marker tells the
+    /// lookup a construction claim (`file:class`) from a plain read.
+    fn row_at(&self, head: &str, call_byte: usize) -> Option<(String, String, &'static str)> {
+        let target = self.target_at(head, call_byte, &mut Vec::new())?;
+        let marker = target.marker();
+        match target {
+            FileScopeTarget::Def => Some((head.to_string(), self.module.clone(), marker)),
+            FileScopeTarget::Class(name) => Some((
+                "__init__".to_string(),
+                format!("{}.{}", self.module, name),
+                marker,
+            )),
+            // A module object is never callable: the only sound reading
+            // of a bare module call is a bug, so it files nothing.
+            FileScopeTarget::ImportModule(_) => None,
+            FileScopeTarget::FromImport { source, leaf } => Some((leaf, source, marker)),
+        }
+    }
+
+    /// The stripped receiver for a file-scope member site whose
+    /// receiver still spells `module:`-prefixed: the suffix the file-scope
+    /// path of the bare receiver head equals. Chained receivers keep
+    /// their row (a bare-head proof says nothing about the chain),
+    /// as does anything the file-scope scan leaves unproved.
+    fn strip_at(&self, raw: &RawDispatchSite) -> Option<(String, &'static str)> {
+        let suffix = raw.receiver_type.as_deref()?.strip_prefix("module:")?;
+        let head = raw.receiver_expr.as_deref()?;
+        if head.contains('.') {
+            return None;
+        }
+        let target = self.target_at(head, raw.byte_start, &mut Vec::new())?;
+        let path = target.path(&self.module);
+        (path == suffix).then(|| (path, target.marker()))
+    }
+}
 
 impl TreeSitterAnalyzer {
     pub fn new() -> Result<Self> {
@@ -8858,16 +9235,71 @@ impl TreeSitterAnalyzer {
 
         // Python module level and class bodies, C++ and Rust static
         // initializers: a dispatch that belongs to no function still happened.
+        // The file-scope facts build once per Python file and serve
+        // both loops below; other languages skip them entirely.
+        let file_scope = (ctx.language == Language::Python).then(|| {
+            let relative_path = self.make_relative_path(ctx.file_path, ctx.source_root);
+            let module = Self::python_module_of(&relative_path).join(".");
+            (
+                relative_path,
+                FileScopeFile::collect(ctx.tree.root_node(), ctx.source, module),
+            )
+        });
         for raw in extraction
             .member_sites
             .iter()
             .filter(|site| !covered_sites.contains(&site.byte_start))
         {
+            // A `module:`-prefixed receiver the file-scope rule
+            // proves strips to the proved path; anything else keeps
+            // its row byte-for-byte.
+            let mut raw = raw.clone();
+            if let Some((_, file)) = file_scope.as_ref() {
+                if let Some((stripped, marker)) = file.strip_at(&raw) {
+                    raw.receiver_type = Some(stripped);
+                    raw.target = Some(marker.to_string());
+                }
+            }
             dispatch_sites.push(raw.attribute(
                 "",
                 &self.make_relative_path(ctx.file_path, ctx.source_root),
                 ctx.git_hash,
             ));
+        }
+
+        // A bare call at Python file scope files a `module_bare`
+        // row where the file proves its head; anything else stays
+        // dropped.
+        if let Some((relative_path, file)) = file_scope.as_ref() {
+            for (head, byte_start, _) in &extraction.calls {
+                // One site is one row: the same byte never files twice
+                // even where the query captures it under two names.
+                if !covered_calls.insert(*byte_start) {
+                    continue;
+                }
+                let Some((member, receiver, marker)) = file.row_at(head, *byte_start) else {
+                    continue;
+                };
+                dispatch_sites.push(
+                    RawDispatchSite {
+                        member,
+                        receiver_expr: Some(head.clone()),
+                        receiver_type: Some(receiver),
+                        receiver_base_type: None,
+                        receiver_field: None,
+                        receiver_bound: None,
+                        arity: None,
+                        arg_texts: None,
+                        arg_types: None,
+                        receiver_form: None,
+                        kind: DispatchKind::ModuleBare,
+                        byte_start: *byte_start,
+                        line: file.line_of(*byte_start),
+                        target: Some(marker.to_string()),
+                    }
+                    .attribute("", relative_path, ctx.git_hash),
+                );
+            }
         }
 
         // A macro can open a function the query cannot match, and the body
@@ -11679,6 +12111,1137 @@ impl TreeSitterAnalyzer {
             &ns,
         );
         class_bases.insert(qualified, base);
+    }
+
+    /// Whether the binding-position spelling `text` can name `head`:
+    /// an exact match, or — where tree-sitter does no NFKC
+    /// normalization — any byte-unequal pair with a non-ASCII
+    /// side, in which case compatibility characters could still
+    /// make them one Python name and the rule fails closed. Use
+    /// positions never consult this: only bindings can rebind.
+    fn file_scope_spelling_hits(text: &str, head: &str) -> bool {
+        text == head || !text.is_ascii() || !head.is_ascii()
+    }
+
+    /// Whether an import's bound names take `head`: an exact hit,
+    /// or any byte-unequal pair with a non-ASCII side.
+    fn file_scope_names_hit(names: &[String], head: &str) -> bool {
+        names
+            .iter()
+            .any(|bound| Self::file_scope_spelling_hits(bound, head))
+    }
+
+    /// Whether the identifier under the cursor binds `name` in a way
+    /// that reaches module scope. Uses only parent shape and field,
+    /// never spelling lists beyond the name itself.
+    fn file_scope_identifier_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> bool {
+        let text = source[node.byte_range()].trim();
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if text != name {
+            // Binding slots only: a byte-unequal pair with a
+            // non-ASCII side could still name one Python name, so
+            // it binds fail-closed. Any other parent is a use and
+            // stays byte-exact.
+            if !matches!(
+                parent.kind(),
+                "function_definition"
+                    | "class_definition"
+                    | "named_expression"
+                    | "for_statement"
+                    | "except_clause"
+                    | "global_statement"
+            ) || !Self::file_scope_spelling_hits(text, name)
+            {
+                return false;
+            }
+        }
+        let field = |f: &str| {
+            parent
+                .child_by_field_name(f)
+                .is_some_and(|held| held.id() == node.id())
+        };
+        match parent.kind() {
+            "function_definition" | "class_definition" => {
+                scope == ScopeKind::Module && field("name")
+            }
+            // Plain and augmented assignment targets arrive through
+            // the statement-level arm below, which also covers tuple
+            // patterns; a bare annotation binds nothing.
+            "named_expression" => {
+                matches!(
+                    scope,
+                    ScopeKind::Module | ScopeKind::Lambda | ScopeKind::Class
+                ) && field("name")
+            }
+            "for_statement" => scope == ScopeKind::Module && field("left"),
+            // `except E as H`: the alias field spells a plain name
+            // (tuples are a syntax error there). With/except-as
+            // tuples arrive through the subtree arm below.
+            "except_clause" => scope == ScopeKind::Module && field("alias"),
+            "global_statement" => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the identifier `node` spelling `name` binds by
+    /// position: every node between it and `stop` is transparent.
+    /// Attribute, subscript, and call nodes are uses (`obj.attr`,
+    /// `d[k]`), never targets — checked before the stop, so a use
+    /// shaped like the target root (`for f.attr`) still fails.
+    /// Anything else unknown stays transparent, which over-blocks
+    /// (fail-closed) rather than missing a proof.
+    fn file_scope_positional_binds(
+        node: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        if !matches!(node.kind(), "identifier" | "keyword_identifier") {
+            return false;
+        }
+        if !Self::file_scope_spelling_hits(source[node.byte_range()].trim(), name) {
+            return false;
+        }
+        let mut current = node;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            if matches!(parent.kind(), "attribute" | "subscript" | "call") {
+                return false;
+            }
+            if parent.id() == stop.id() {
+                return true;
+            }
+            current = parent;
+        }
+    }
+
+    /// Whether any identifier under `top` binds `name` by position
+    /// against `stop`: the one walker behind for/del/as targets.
+    /// Plain names, tuple patterns included; attribute and
+    /// subscript writes are uses.
+    fn file_scope_positional_scan(
+        top: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        let mut stack = vec![top];
+        while let Some(current) = stack.pop() {
+            if Self::file_scope_positional_binds(current, stop, source, name) {
+                return true;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// The file-scope target an import statement binds `head` to, if any.
+    /// Relative and star imports prove nothing here (their paths
+    /// poison through the classifier instead).
+    fn file_scope_import_target(
+        stmt: tree_sitter::Node,
+        source: &str,
+        head: &str,
+    ) -> Option<FileScopeTarget> {
+        let text = |node: tree_sitter::Node| source[node.byte_range()].trim().to_string();
+        // Callers pre-check stars (`wildcard_import` binds every
+        // name to something unknown), so only named entries reach
+        // here.
+        // Later spellings rebind: only the last match of the
+        // head counts, in one statement as across them. A
+        // byte-unequal pair with a non-ASCII side could still be
+        // one Python name, so any such conflict abandons the
+        // target (the names rule below then fails the head).
+        if stmt.kind() == "import_statement" {
+            let mut found = None;
+            let mut cursor = stmt.walk();
+            for item in stmt.children_by_field_name("name", &mut cursor) {
+                match item.kind() {
+                    "dotted_name" => {
+                        let mut inner = item.walk();
+                        let first = item
+                            .children(&mut inner)
+                            .find(|leaf| {
+                                leaf.kind() == "identifier" || leaf.kind() == "keyword_identifier"
+                            })
+                            .map(text);
+                        if first.as_deref() == Some(head) {
+                            let top = text(item).split('.').next().unwrap_or("").to_string();
+                            if !top.is_empty() {
+                                found = Some(FileScopeTarget::ImportModule(top));
+                            }
+                        } else if first
+                            .as_deref()
+                            .is_some_and(|spelling| !spelling.is_ascii() || !head.is_ascii())
+                        {
+                            return None;
+                        }
+                    }
+                    "aliased_import" => {
+                        let path = item
+                            .child_by_field_name("name")
+                            .map(text)
+                            .unwrap_or_default();
+                        let alias = item
+                            .child_by_field_name("alias")
+                            .map(text)
+                            .unwrap_or_default();
+                        if alias == head && !path.is_empty() {
+                            found = Some(FileScopeTarget::ImportModule(path));
+                        } else if !alias.is_ascii() || !head.is_ascii() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return found;
+        }
+        let relative = stmt
+            .child_by_field_name("module_name")
+            .is_none_or(|node| node.kind() == "relative_import");
+        if relative {
+            return None;
+        }
+        let source_path = stmt
+            .child_by_field_name("module_name")
+            .map(text)
+            .unwrap_or_default();
+        if source_path.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        let mut inner = stmt.walk();
+        for item in stmt.children_by_field_name("name", &mut inner) {
+            match item.kind() {
+                "dotted_name" => {
+                    if text(item) == head {
+                        found = Some(FileScopeTarget::FromImport {
+                            source: source_path.clone(),
+                            leaf: head.to_string(),
+                        });
+                    } else {
+                        let spelling = text(item);
+                        if !spelling.is_ascii() || !head.is_ascii() {
+                            return None;
+                        }
+                    }
+                }
+                "aliased_import" => {
+                    let leaf = item
+                        .child_by_field_name("name")
+                        .map(text)
+                        .unwrap_or_default();
+                    let alias = item
+                        .child_by_field_name("alias")
+                        .map(text)
+                        .unwrap_or_default();
+                    if alias == head && !leaf.is_empty() && !leaf.contains('.') {
+                        found = Some(FileScopeTarget::FromImport {
+                            source: source_path.clone(),
+                            leaf,
+                        });
+                    } else if !alias.is_ascii() || !head.is_ascii() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Whether the assignment target `left` binds `name`: a plain
+    /// name, or any name inside a tuple/list/star pattern. Attribute
+    /// and subscript writes mutate their object; they rebind no bare
+    /// name. Unknown pattern shapes descend fail-closed.
+    fn file_scope_left_binds(left: tree_sitter::Node, source: &str, name: &str) -> bool {
+        match left.kind() {
+            "identifier" | "keyword_identifier" => {
+                Self::file_scope_spelling_hits(source[left.byte_range()].trim(), name)
+            }
+            "attribute" | "subscript" => false,
+            _ => {
+                let mut cursor = left.walk();
+                for child in left.children(&mut cursor) {
+                    if Self::file_scope_left_binds(child, source, name) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// What of `name` the subtree binds in a way that reaches
+    /// module scope: the per-node scan above, descended with an
+    /// explicit stack. `Other` anywhere aborts the whole scan
+    /// and
+    /// `combine` is order-free otherwise, so the answers match.
+    fn file_scope_subtree_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> FileScopeHit {
+        // (node, scope, next child index, hit so far).
+        let mut stack: Vec<(tree_sitter::Node, ScopeKind, u32, FileScopeHit)> =
+            vec![(node, scope, 0, FileScopeHit::None)];
+        while let Some((current, current_scope, next, hit)) = stack.pop() {
+            if next == 0 {
+                match Self::file_scope_enter(current, source, name, current_scope) {
+                    FileScopeEnter::Done(found) => {
+                        if found == FileScopeHit::Other {
+                            return FileScopeHit::Other;
+                        }
+                        match stack.last_mut() {
+                            Some(parent) => {
+                                parent.3 = FileScopeHit::combine(parent.3.clone(), found);
+                                if parent.3 == FileScopeHit::Other {
+                                    return FileScopeHit::Other;
+                                }
+                            }
+                            None => return found,
+                        }
+                        continue;
+                    }
+                    FileScopeEnter::Fallthrough => {}
+                }
+            }
+            let count = current.child_count();
+            if next < count {
+                let Some(child) = current.child(next) else {
+                    continue;
+                };
+                // The guard holds no captures; the consequence
+                // still descends (a def nested in a match body
+                // poisons through it, as before).
+                if current.kind() == "case_clause" {
+                    let guard = current.child_by_field_name("guard").map(|held| held.id());
+                    if Some(child.id()) == guard {
+                        stack.push((current, current_scope, next + 1, hit));
+                        continue;
+                    }
+                }
+                let child_scope = match current.kind() {
+                    "function_definition" => {
+                        if current
+                            .child_by_field_name("body")
+                            .is_some_and(|body| body.id() == child.id())
+                        {
+                            ScopeKind::Function
+                        } else {
+                            current_scope
+                        }
+                    }
+                    "class_definition" => {
+                        if current
+                            .child_by_field_name("body")
+                            .is_some_and(|body| body.id() == child.id())
+                        {
+                            ScopeKind::Class
+                        } else {
+                            current_scope
+                        }
+                    }
+                    "lambda" => ScopeKind::Lambda,
+                    _ => current_scope,
+                };
+                stack.push((current, current_scope, next + 1, hit));
+                stack.push((child, child_scope, 0, FileScopeHit::None));
+            } else if hit == FileScopeHit::Other {
+                return FileScopeHit::Other;
+            } else {
+                match stack.last_mut() {
+                    Some(parent) => {
+                        parent.3 = FileScopeHit::combine(parent.3.clone(), hit);
+                        if parent.3 == FileScopeHit::Other {
+                            return FileScopeHit::Other;
+                        }
+                    }
+                    None => return hit,
+                }
+            }
+        }
+        FileScopeHit::None
+    }
+
+    /// What of `name` the single node binds in a way that reaches
+    /// module scope: a hit that preempts the descent, or fall
+    /// through to the children (which the frame loop below walks
+    /// with an explicit stack, so deep nesting cannot overflow).
+    /// Function bodies prune (true locals); class suites bind
+    /// their own namespace (only `:=` and `global` leak);
+    /// lambda parameters shadow while reads in defaults bind
+    /// nothing (a `:=` anywhere under one still fails the head,
+    /// fail-closed). Import statements report their target
+    /// through the shared reader, so one rule covers every
+    /// spelling.
+    fn file_scope_enter(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> FileScopeEnter {
+        if matches!(node.kind(), "identifier" | "keyword_identifier")
+            && Self::file_scope_identifier_binds(node, source, name, scope)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        if matches!(node.kind(), "import_statement" | "import_from_statement")
+            && scope == ScopeKind::Module
+        {
+            // A star binds every name to something unknown.
+            let mut cursor = node.walk();
+            if node
+                .children(&mut cursor)
+                .any(|leaf| leaf.kind() == "wildcard_import")
+            {
+                return FileScopeEnter::Done(FileScopeHit::Other);
+            }
+            if let Some(target) = Self::file_scope_import_target(node, source, name) {
+                return FileScopeEnter::Done(FileScopeHit::Import(target));
+            }
+            // A same-spelled import the target reader rejects
+            // (relative, or a shadowed-away name) still rebinds the
+            // head: direct and compound statements share this rule.
+            if Self::file_scope_names_hit(&Self::python_import_names(node, source).0, name) {
+                return FileScopeEnter::Done(FileScopeHit::Other);
+            }
+        }
+        // Assignment targets bind by position: plain names,
+        // tuple patterns included. Attribute and subscript writes
+        // mutate; they rebind no bare name. A bare annotation writes
+        // nothing.
+        if scope == ScopeKind::Module
+            && matches!(node.kind(), "assignment" | "augmented_assignment")
+        {
+            if let Some(left) = node.child_by_field_name("left") {
+                let writes = node.kind() == "augmented_assignment"
+                    || node.child_by_field_name("right").is_some();
+                if writes && Self::file_scope_left_binds(left, source, name) {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // Loop targets bind by position, tuple patterns included;
+        // attribute and subscript writes are uses.
+        if scope == ScopeKind::Module && node.kind() == "for_statement" {
+            if let Some(left) = node.child_by_field_name("left") {
+                if Self::file_scope_positional_scan(left, left, source, name) {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // `del` targets bind by position (`del f`, `del f, g`);
+        // `del obj.attr` and `del d[k]` are uses.
+        if scope == ScopeKind::Module
+            && node.kind() == "delete_statement"
+            && Self::file_scope_positional_scan(node, node, source, name)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        // With/except/match-as targets bind by position, tuples
+        // included (`as (f, g)`); attribute and subscript writes
+        // are uses.
+        if scope == ScopeKind::Module
+            && node.kind() == "as_pattern_target"
+            && Self::file_scope_positional_scan(node, node, source, name)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        // `type H = ...` rebinds H (the value needs no analysis —
+        // failing closed is the whole answer). The alias name is
+        // the first identifier of the left side, past any type
+        // parameters (`type H[T] = ...` still replaces H). Any
+        // other head only meets uses in the value, except a `:=`
+        // write.
+        if scope == ScopeKind::Module && node.kind() == "type_alias_statement" {
+            if let Some(left) = node.child_by_field_name("left") {
+                let mut cursor = left.walk();
+                let mut first = left;
+                while first.kind() != "identifier" && first.kind() != "keyword_identifier" {
+                    let Some(next) = first.named_children(&mut cursor).next() else {
+                        break;
+                    };
+                    first = next;
+                }
+                if matches!(first.kind(), "identifier" | "keyword_identifier")
+                    && Self::file_scope_spelling_hits(source[first.byte_range()].trim(), name)
+                {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+            if let Some(right) = node.child_by_field_name("right") {
+                let hit = Self::file_scope_subtree_binds(right, source, name, scope);
+                if hit.binds() {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // A capture inside a match pattern binds; a dotted or
+        // call-shaped mention over-blocks, fail-closed. The guard
+        // holds no captures and the consequence is scanned by the
+        // generic descent below, so a def nested in a match body
+        // still poisons.
+        if scope == ScopeKind::Module && node.kind() == "case_clause" {
+            let guard = node.child_by_field_name("guard").map(|held| held.id());
+            let consequence = node
+                .child_by_field_name("consequence")
+                .map(|held| held.id());
+            let mut stack = vec![node];
+            while let Some(current) = stack.pop() {
+                if matches!(current.kind(), "identifier" | "keyword_identifier")
+                    && Self::file_scope_spelling_hits(source[current.byte_range()].trim(), name)
+                {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+                let mut child_cursor = current.walk();
+                for child in current.children(&mut child_cursor) {
+                    if Some(child.id()) == guard || Some(child.id()) == consequence {
+                        continue;
+                    }
+                    if !matches!(
+                        child.kind(),
+                        "function_definition" | "class_definition" | "lambda"
+                    ) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        // The def/class statement binds at the enclosing level; only
+        // the function body is a true local, and a class suite binds
+        // its own namespace. Decorators, defaults, and bases run
+        // outside, so a `:=` there still counts. The descent itself
+        // lives in the frame loop; reaching here falls through.
+        FileScopeEnter::Fallthrough
+    }
+
+    /// Bind one module-level alias `Alias = Module`: Module must be a bare
+    /// name that passes the file-scope check at the assignment (the copy freezes the value
+    /// then, not at the call). A dotted right-hand side proves
+    /// nothing here — whether the owner is a module is not provable
+    /// without package context — so it fails closed. The walk gives
+    /// up past 32 uncached hops, so on deeper chains memoization
+    /// decides which heads prove: an early call can prove a head a
+    /// later one cannot — never a false row. No input can overflow
+    /// the stack.
+    /// Called from the module-child classifier below.
+    fn python_file_scope_alias(
+        file: &FileScopeFile,
+        rhs: tree_sitter::Node,
+        at_byte: usize,
+        stack: &mut Vec<String>,
+    ) -> Option<FileScopeTarget> {
+        if rhs.kind() != "identifier" {
+            return None;
+        }
+        let name = file.source[rhs.byte_range()].trim().to_string();
+        if name.is_empty() || stack.contains(&name) || stack.len() >= 32 {
+            return None;
+        }
+        stack.push(name.clone());
+        let target = file.target_at(&name, at_byte, stack);
+        stack.pop();
+        target
+    }
+
+    /// Whether a decorator-expression call resolves at module
+    /// scope: it decorates a class, and that class executes while
+    /// the module does —
+    /// at top level, or in the suite of a class that does. The
+    /// decorator call itself runs at import time either way, so a
+    /// nested class counts where a conditional one does not. Def
+    /// decorators stay silent for R4, which owns decorator
+    /// application.
+    fn file_scope_class_decorator_clear(decorator: tree_sitter::Node) -> bool {
+        let Some(outer) = decorator.parent() else {
+            return false;
+        };
+        if outer.kind() != "decorated_definition" {
+            return false;
+        }
+        // The decorated subject, straight from the grammar's
+        // `definition` field (stacked decorators share one node;
+        // comments are siblings, never the subject).
+        let subject = outer.child_by_field_name("definition");
+        if subject.map(|held| held.kind()) != Some("class_definition") {
+            return false;
+        }
+        // Unconditional module level, suite nesting allowed.
+        let mut current = outer;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            match parent.kind() {
+                "module" => return true,
+                // A decorated outer class still executes at module
+                // scope: walk through it to the module.
+                "class_definition" | "decorated_definition" => current = parent,
+                "block" => {
+                    if parent
+                        .parent()
+                        .is_none_or(|grand| grand.kind() != "class_definition")
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the type-parameter list `params` declares `head`:
+    /// each direct child declares one parameter, and its name is
+    /// the first identifier under it — bounds and defaults read
+    /// on, so they never count even where they spell the head.
+    /// (Positional order is ignored: a default running before its
+    /// name binds still fails closed.) For an alias left side,
+    /// pass the `type_parameter` list inside it, not the whole
+    /// left (whose first identifier is the alias name).
+    fn file_scope_param_binds(params: tree_sitter::Node, source: &str, head: &str) -> bool {
+        fn first_ident(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+            if matches!(node.kind(), "identifier" | "keyword_identifier") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                // Extras (comments) are siblings, never the name:
+                // skip them toward the first real child.
+                if child.is_extra() {
+                    continue;
+                }
+                if child.is_named() {
+                    if let Some(found) = first_ident(child) {
+                        return Some(found);
+                    }
+                    break;
+                }
+            }
+            None
+        }
+        let mut cursor = params.walk();
+        for child in params.children(&mut cursor) {
+            if first_ident(child).is_some_and(|name| {
+                Self::file_scope_spelling_hits(source[name.byte_range()].trim(), head)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `type_parameter` list inside an alias left side, if any
+    /// (`type A[f] = ...` carries its parameters beside the alias
+    /// name, which is not one).
+    fn file_scope_alias_params(left: tree_sitter::Node) -> Option<tree_sitter::Node> {
+        let mut stack = vec![left];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "type_parameter" {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Whether the call site at `call_byte` is clear: outside
+    /// decorators and functions, with no nearer lambda,
+    /// comprehension, or class-suite binding of the head. Class bases,
+    /// keywords, and class decorators resolve at module scope; def
+    /// and suite decorators stay silent for R4. A call in a class
+    /// header or alias value reads the type parameters, not the
+    /// module; decorators never do.
+    fn python_file_scope_site_clear(file: &FileScopeFile, head: &str, call_byte: usize) -> bool {
+        let (root, source) = (file.root, file.source);
+        let end = (call_byte + 1).min(source.len());
+        let Some(mut current) = root.descendant_for_byte_range(call_byte, end) else {
+            return false;
+        };
+        loop {
+            match current.kind() {
+                "module" => return true,
+                // A call under a def belongs to the def, so it
+                // files no file-scope row even where no claim took
+                // it: the claim pass takes every def today, and a
+                // future non-claimed def must still fail closed.
+                "function_definition" => return false,
+                "decorator" => {
+                    // Decorator application belongs elsewhere; but a decorator
+                    // expression on an unconditional module-level
+                    // class evaluates like a base (class bases,
+                    // keywords, and decorators resolve). Def and
+                    // suite decorators, and conditional ones, stay
+                    // silent here.
+                    if !Self::file_scope_class_decorator_clear(current) {
+                        return false;
+                    }
+                }
+                "lambda" => {
+                    // Parameters shadow the body; defaults run outside.
+                    // Fail closed across the whole node per the plan.
+                    if Self::file_scope_lambda_binds(current, source, head) {
+                        return false;
+                    }
+                }
+                "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression" => {
+                    if Self::file_scope_comprehension_binds(current, source, head) {
+                        return false;
+                    }
+                }
+                "class_definition" => {
+                    // In the bases the suite has not run yet: only the
+                    // body carries bindings that shadow the call. In
+                    // the header (bases, keywords, and type parameters)
+                    // the call reads the type parameters, which shadow
+                    // the module: bounds and defaults evaluate lazily
+                    // in the annotation scope. A decorator expression
+                    // stands outside the class it decorates and reads
+                    // neither its suite nor its parameters.
+                    if call_byte < current.start_byte() || call_byte >= current.end_byte() {
+                        // Decorator region: nothing to check here.
+                    } else if current.child_by_field_name("body").is_some_and(|body| {
+                        call_byte >= body.start_byte() && call_byte < body.end_byte()
+                    }) {
+                        // One scan per class and head: every call in
+                        // the suite shares the answer.
+                        let key = (current.id(), head.to_string());
+                        let cached = file.suites.borrow().get(&key).copied();
+                        let binds = cached.unwrap_or_else(|| {
+                            let found = Self::file_scope_class_suite_binds(current, source, head);
+                            file.suites.borrow_mut().insert(key, found);
+                            found
+                        });
+                        if binds {
+                            return false;
+                        }
+                    } else if current
+                        .child_by_field_name("type_parameters")
+                        .is_some_and(|params| Self::file_scope_param_binds(params, source, head))
+                    {
+                        return false;
+                    }
+                }
+                "type_alias_statement" => {
+                    // The alias value reads the type parameters, not
+                    // the module (`type A[f] = f()` calls the
+                    // parameter), and so does a bound in the left
+                    // side (`type A[f, U: f()]`). The name side
+                    // binds instead.
+                    let in_value = current.child_by_field_name("right").is_some_and(|right| {
+                        call_byte >= right.start_byte() && call_byte < right.end_byte()
+                    });
+                    let in_left = current.child_by_field_name("left").is_some_and(|left| {
+                        call_byte >= left.start_byte() && call_byte < left.end_byte()
+                    });
+                    let params_bind = current.child_by_field_name("left").is_some_and(|left| {
+                        Self::file_scope_alias_params(left).is_some_and(|params| {
+                            Self::file_scope_param_binds(params, source, head)
+                        })
+                    });
+                    if (in_value || in_left) && params_bind {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            current = parent;
+        }
+    }
+
+    /// Whether the lambda node binds `head`: a parameter target,
+    /// or a `:=` write anywhere under it (fail-closed across
+    /// defaults too). A read in a default binds nothing.
+    fn file_scope_lambda_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "parameters" | "lambda_parameters") {
+                if Self::file_scope_params_bind(child, source, head) {
+                    return true;
+                }
+            } else if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Lambda).binds()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the parameter list binds `head`: a target name, or a
+    /// `:=` write in a default value. Reads in defaults bind
+    /// nothing; splat and tuple targets bind by position.
+    fn file_scope_params_bind(params: tree_sitter::Node, source: &str, head: &str) -> bool {
+        let mut cursor = params.walk();
+        for child in params.children(&mut cursor) {
+            if matches!(child.kind(), "identifier" | "keyword_identifier") {
+                if Self::file_scope_spelling_hits(source[child.byte_range()].trim(), head) {
+                    return true;
+                }
+                continue;
+            }
+            // Typed, defaulted, and splat forms: targets live
+            // outside any `value` field; a `:=` in a default still
+            // writes outward.
+            let value = child.child_by_field_name("value").map(|held| held.id());
+            let mut cc = child.walk();
+            for grand in child.children(&mut cc) {
+                if Some(grand.id()) == value {
+                    if Self::file_scope_subtree_binds(grand, source, head, ScopeKind::Lambda)
+                        .binds()
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                let mut stack = vec![grand];
+                while let Some(node) = stack.pop() {
+                    if matches!(node.kind(), "identifier" | "keyword_identifier")
+                        && Self::file_scope_spelling_hits(source[node.byte_range()].trim(), head)
+                    {
+                        return true;
+                    }
+                    let mut dc = node.walk();
+                    for next in node.children(&mut dc) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the comprehension node binds `head`: one of its own
+    /// loop targets (tuple patterns included), or a `:=` write
+    /// anywhere under it — iterables, filters, and nested scopes
+    /// included, since a nested `:=` still lands in this scope.
+    /// Nested comprehension targets do not leak outward and are
+    /// skipped. Bare identifier uses never bind.
+    fn file_scope_comprehension_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        // A `:=` anywhere under the node binds this scope, except
+        // inside a nested def body. Loop targets only count for this
+        // comprehension's own clauses (see below).
+        if Self::file_scope_subtree_binds(node, source, head, ScopeKind::Lambda).binds() {
+            return true;
+        }
+        let mut cursor = node.walk();
+        let mut stack: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
+        while let Some(current) = stack.pop() {
+            if current.kind() == "for_in_clause" {
+                if let Some(left) = current.child_by_field_name("left") {
+                    let mut targets = vec![left];
+                    while let Some(target) = targets.pop() {
+                        if target.kind() == "identifier"
+                            && Self::file_scope_spelling_hits(
+                                source[target.byte_range()].trim(),
+                                head,
+                            )
+                        {
+                            return true;
+                        }
+                        let mut cc = target.walk();
+                        for child in target.children(&mut cc) {
+                            targets.push(child);
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                current.kind(),
+                "list_comprehension"
+                    | "set_comprehension"
+                    | "dictionary_comprehension"
+                    | "generator_expression"
+                    | "lambda"
+            ) {
+                // A nested scope's own targets stay inside it; its
+                // `:=` writes are covered by the pass above.
+                continue;
+            }
+            let mut cc = current.walk();
+            for child in current.children(&mut cc) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether the class suite binds `head`: any binding under its
+    /// direct statements — assignments, defs, imports, compounds —
+    /// with nested function bodies pruned. A bare annotation without
+    /// a value binds nothing (see the assignment rule). A type
+    /// parameter shadows the suite (its bound is still only read).
+    fn file_scope_class_suite_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        if let Some(params) = node.child_by_field_name("type_parameters") {
+            if Self::file_scope_param_binds(params, source, head) {
+                return true;
+            }
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return false;
+        };
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module).binds() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the statement-level node binds `head` (def/class name,
+    /// import spelling, or a plain assignment target).
+    fn file_scope_binds_name(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        match node.kind() {
+            "function_definition" | "class_definition" => {
+                node.child_by_field_name("name").is_some_and(|held| {
+                    Self::file_scope_spelling_hits(source[held.byte_range()].trim(), head)
+                })
+            }
+            "decorated_definition" => {
+                let mut cursor = node.walk();
+                let mut binds = false;
+                for child in node.children(&mut cursor) {
+                    if matches!(child.kind(), "function_definition" | "class_definition")
+                        && Self::file_scope_binds_name(child, source, head)
+                    {
+                        binds = true;
+                        break;
+                    }
+                }
+                binds
+            }
+            "import_statement" | "import_from_statement" => {
+                Self::file_scope_names_hit(&Self::python_import_names(node, source).0, head)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a def/class/decorated header writes `head` outside
+    /// its own name: decorators, defaults, bases, keywords, and
+    /// type bounds. Uses never match (only binding shapes do); the
+    /// suite and body are never scanned here, and a nested
+    /// definition's own name is skipped the same way. The header
+    /// runs before the statement binds, so any write fails the head.
+    fn file_scope_header_binds(stmt: tree_sitter::Node, source: &str, head: &str) -> bool {
+        if stmt.kind() == "decorated_definition" {
+            let mut cursor = stmt.walk();
+            for child in stmt.children(&mut cursor) {
+                let hit = match child.kind() {
+                    "function_definition" | "class_definition" | "decorated_definition" => {
+                        Self::file_scope_header_binds(child, source, head)
+                    }
+                    _ => Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                        .binds(),
+                };
+                if hit {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let name = stmt.child_by_field_name("name").map(|held| held.id());
+        let body = stmt.child_by_field_name("body").map(|held| held.id());
+        let mut cursor = stmt.walk();
+        for child in stmt.children(&mut cursor) {
+            if Some(child.id()) == name || Some(child.id()) == body {
+                continue;
+            }
+            if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module).binds() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Classify one direct module child for the head: clean bindings
+    /// carry their statement end and target, anything that touches
+    /// the name any other way is dirty. Decorated defs prove nothing
+    /// about the replacement callable; relative and star imports
+    /// prove nothing without package context.
+    fn python_file_scope_module_child(
+        file: &FileScopeFile,
+        child: tree_sitter::Node,
+        head: &str,
+        bindings: &mut Vec<FileScopeBinding>,
+        stack: &mut Vec<String>,
+    ) {
+        let source = file.source;
+        let text = |node: tree_sitter::Node| source[node.byte_range()].trim().to_string();
+        let end = child.end_byte();
+        match child.kind() {
+            "function_definition" => {
+                let name_text = child
+                    .child_by_field_name("name")
+                    .map(text)
+                    .unwrap_or_default();
+                if name_text == head {
+                    // A direct module child is never wrapped: the
+                    // decorated wrapper is the child instead.
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target: FileScopeTarget::Def,
+                        unconditional: true,
+                    });
+                } else if !name_text.is_ascii() || !head.is_ascii() {
+                    // A non-ASCII name could still spell the head.
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if Self::file_scope_header_binds(child, source, head) {
+                    // A `:=` in the defaults still writes the module.
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "class_definition" => {
+                let name_text = child
+                    .child_by_field_name("name")
+                    .map(text)
+                    .unwrap_or_default();
+                if name_text == head {
+                    // A direct module child is never wrapped: the
+                    // decorated wrapper is the child instead.
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target: FileScopeTarget::Class(head.to_string()),
+                        unconditional: true,
+                    });
+                } else if !name_text.is_ascii() || !head.is_ascii() {
+                    // A non-ASCII name could still spell the head.
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if Self::file_scope_header_binds(child, source, head) {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "decorated_definition" => {
+                // A decorated name proves nothing about the
+                // replacement callable; a header write fails it too.
+                if Self::file_scope_binds_name(child, source, head)
+                    || Self::file_scope_header_binds(child, source, head)
+                {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "import_statement" | "import_from_statement" => {
+                // A star binds every name to something unknown; a
+                // relative import binds nothing nameable. Either
+                // poisons the head unconditionally.
+                let (names, star) = Self::python_import_names(child, source);
+                if star {
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if let Some(target) = Self::file_scope_import_target(child, source, head) {
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target,
+                        unconditional: true,
+                    });
+                } else if Self::file_scope_names_hit(&names, head) {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "expression_statement" => {
+                // Named children only: anonymous tokens (`=`, `:`)
+                // would break the single-child shape below.
+                let mut cursor = child.walk();
+                let named: Vec<tree_sitter::Node> = child.named_children(&mut cursor).collect();
+                if named.len() != 1 {
+                    if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                        .binds()
+                    {
+                        bindings.push(FileScopeBinding::Dirty);
+                    }
+                    return;
+                }
+                match named[0].kind() {
+                    "assignment" => {
+                        let Some(left) = named[0].child_by_field_name("left") else {
+                            return;
+                        };
+                        if left.kind() != "identifier" || text(left) != head {
+                            if Self::file_scope_subtree_binds(
+                                child,
+                                source,
+                                head,
+                                ScopeKind::Module,
+                            )
+                            .binds()
+                            {
+                                bindings.push(FileScopeBinding::Dirty);
+                            }
+                            return;
+                        }
+                        let Some(right) = named[0].child_by_field_name("right") else {
+                            // Bare annotation binds nothing.
+                            return;
+                        };
+                        // Assignment aliases admit only proved
+                        // same-file classes: a def alias would file
+                        // a false edge under the alias spelling, and
+                        // an imported alias stays as-written-only —
+                        // silent at file scope, where no edge can
+                        // carry the alias spelling.
+                        match Self::python_file_scope_alias(file, right, right.start_byte(), stack)
+                        {
+                            Some(target @ FileScopeTarget::Class(_)) => {
+                                bindings.push(FileScopeBinding::Clean {
+                                    end,
+                                    target,
+                                    unconditional: true,
+                                });
+                            }
+                            Some(_) | None => {
+                                bindings.push(FileScopeBinding::Dirty);
+                            }
+                        }
+                    }
+                    _ => {
+                        if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                            .binds()
+                        {
+                            bindings.push(FileScopeBinding::Dirty);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // A compound that binds the head purely through
+                // same-target imports contributes a conditional
+                // copy (it merges with an unconditional one);
+                // anything else conditional fails the head.
+                match Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module) {
+                    FileScopeHit::None => {}
+                    FileScopeHit::Other => bindings.push(FileScopeBinding::Dirty),
+                    FileScopeHit::Import(target) => bindings.push(FileScopeBinding::Clean {
+                        end: child.end_byte(),
+                        target,
+                        unconditional: false,
+                    }),
+                }
+            }
+        }
     }
 
     /// Bind one module-level assignment: an annotation states the type,
@@ -19821,7 +21384,8 @@ mod tests {
     #[test]
     fn dispatch_outside_any_function_is_still_recorded() {
         // Python module level and class bodies run code; a site there belongs
-        // to no function, and dropping it is how it stays invisible today.
+        // to no function. The same-file construction `Handler()`
+        // files a `module_bare` `__init__` row beside the member row.
         let (_functions, sites) = analyze(
             "class Handler:\n\
              \tdef handle(self):\n\
@@ -19836,11 +21400,23 @@ mod tests {
             sites.iter().filter(|s| s.caller_name.is_empty()).collect();
         assert_eq!(
             module_level.len(),
-            1,
+            2,
             "expected the module-level dispatch: {sites:?}"
         );
-        assert_eq!(module_level[0].member, "handle");
-        assert_eq!(module_level[0].line, 6);
+        let handle = module_level
+            .iter()
+            .find(|s| s.member == "handle")
+            .unwrap_or_else(|| panic!("member row: {sites:?}"));
+        assert_eq!(handle.line, 6);
+        let init = module_level
+            .iter()
+            .find(|s| s.member == "__init__")
+            .unwrap_or_else(|| panic!("init row: {sites:?}"));
+        assert_eq!(init.receiver_expr.as_deref(), Some("Handler"));
+        assert_eq!(init.receiver_type.as_deref(), Some("test.Handler"));
+        assert_eq!(init.kind, DispatchKind::ModuleBare);
+        assert_eq!(init.byte_start, 50);
+        assert_eq!(init.line, 5);
     }
 
     #[test]

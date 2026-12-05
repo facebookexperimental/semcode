@@ -57,7 +57,7 @@ pub use hash::{compute_content_hash, compute_file_hash};
 pub use text_utils::preprocess_code;
 pub use treesitter_analyzer::{
     extractor_version, extractor_version_for_file, extractor_versions, header_extractor_version,
-    Language, ParameterFate, TreeSitterAnalyzer, EXTRACTOR_VERSION,
+    Language, ParameterFate, TreeSitterAnalyzer, EXTRACTION_REVISION_PYTHON, EXTRACTOR_VERSION,
 };
 pub use types::Handover;
 pub use types::{

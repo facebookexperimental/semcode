@@ -351,6 +351,287 @@ fn bare_annotation_keeps_dispatch_row() {
     );
 }
 
+/// A `module_bare` row whose receiver names both a module and a
+/// class (`pkg.K` is module pkg/K.py and any class K qualified
+/// the same) fails closed at lookup instead of attributing the
+/// call to the wrong definition. The collision-free control below
+/// still resolves.
+#[tokio::test]
+async fn module_bare_ambiguous_owner_stays_silent() {
+    async fn index_pkg(free_init: bool) -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_run(repo, &["init", "-q"]);
+        std::fs::create_dir(repo.join("pkg")).unwrap();
+        let k_py = if free_init {
+            "def __init__():\n\x20   return 0\n"
+        } else {
+            "X = 1\n"
+        };
+        std::fs::write(repo.join("pkg/K.py"), k_py).unwrap();
+        std::fs::write(
+            repo.join("pkg/__init__.py"),
+            "class K:\n\x20   def __init__(self):\n\x20       return 1\nK()\n",
+        )
+        .unwrap();
+        git_run(repo, &["add", "."]);
+        git_run(repo, &["commit", "-q", "-m", "pkg collision fixture"]);
+        let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new(
+                repo.join(".semcode.db").to_str().unwrap(),
+                repo.to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        db.create_tables().await.unwrap();
+        semcode::git_range::process_git_tree(
+            repo,
+            &git_sha,
+            &["py".to_string()],
+            db.clone(),
+            false,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+        (dir, db, git_sha)
+    }
+    // Collision: the free `__init__` in pkg/K.py shares the
+    // qualifier with the class init — no caller is reported.
+    let (_dir, db, git_sha) = index_pkg(true).await;
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert!(callers.is_empty(), "{callers:?}");
+    // Control: without the free function the same row resolves.
+    let (_dir, db, git_sha) = index_pkg(false).await;
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c.site_file.ends_with("__init__.py") && c.site_kind == "module_bare"),
+        "{callers:?}"
+    );
+}
+
+/// A constructor row names the class, never a same-spelled free
+/// function: where the class has no explicit initializer, the
+/// lone free match is dropped instead of misattributed.
+#[tokio::test]
+async fn module_bare_free_init_never_answers_construction() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/K.py"), "def __init__():\n\x20   return 0\n").unwrap();
+    std::fs::write(
+        repo.join("pkg/__init__.py"),
+        "class K:\n\x20   x = 1\nK()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "one-def collision fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert!(callers.is_empty(), "{callers:?}");
+}
+
+/// A from-imported `__init__` names the free function it spells:
+/// the constructor rule only takes `file:class` rows, so the imported
+/// call resolves where the construction stays silent.
+#[tokio::test]
+async fn module_bare_imported_init_resolves() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/K.py"), "def __init__():\n\x20   return 0\n").unwrap();
+    std::fs::write(
+        repo.join("main.py"),
+        "from pkg.K import __init__ as boot\nboot()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "imported init fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c.site_file.ends_with("main.py") && c.member == "__init__"),
+        "{callers:?}"
+    );
+}
+
+/// A member read through a module import names the module's free
+/// function: the constructor rule only takes `file:class` rows, so the
+/// read resolves where a same-spelled construction stays silent.
+#[tokio::test]
+async fn module_member_init_through_module_resolves() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/K.py"), "def __init__():\n\x20   return 0\n").unwrap();
+    std::fs::write(
+        repo.join("main.py"),
+        "import pkg.K as sub\nsub.__init__()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "module member init fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c.site_file.ends_with("main.py") && c.member == "__init__"),
+        "{callers:?}"
+    );
+}
+
+/// A stripped member row shares the ambiguity rule: where a free
+/// function and a method share one qualifier, the file-scope call
+/// reports no caller; without the free function it resolves.
+#[tokio::test]
+async fn stripped_member_row_ambiguous_owner_stays_silent() {
+    async fn index_pkg(free_f: bool) -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_run(repo, &["init", "-q"]);
+        std::fs::create_dir(repo.join("pkg")).unwrap();
+        let k_py = if free_f {
+            "def f():\n\x20   return 0\n"
+        } else {
+            "X = 1\n"
+        };
+        std::fs::write(repo.join("pkg/K.py"), k_py).unwrap();
+        std::fs::write(
+            repo.join("pkg/__init__.py"),
+            "class K:\n\x20   def f(self):\n\x20       return 1\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("main.py"), "from pkg import K\nK.f()\n").unwrap();
+        git_run(repo, &["add", "."]);
+        git_run(repo, &["commit", "-q", "-m", "member collision fixture"]);
+        let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new(
+                repo.join(".semcode.db").to_str().unwrap(),
+                repo.to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        db.create_tables().await.unwrap();
+        semcode::git_range::process_git_tree(
+            repo,
+            &git_sha,
+            &["py".to_string()],
+            db.clone(),
+            false,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+        (dir, db, git_sha)
+    }
+    let (_dir, db, git_sha) = index_pkg(true).await;
+    let callers = db
+        .find_indirect_callers("pkg.K::f", &git_sha)
+        .await
+        .unwrap();
+    assert!(callers.is_empty(), "{callers:?}");
+    let (_dir, db, git_sha) = index_pkg(false).await;
+    let callers = db
+        .find_indirect_callers("pkg.K::f", &git_sha)
+        .await
+        .unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|c| c.site_file.ends_with("main.py") && c.member == "f"),
+        "{callers:?}"
+    );
+}
+
 async fn index_module_scope_fixture() -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
@@ -366,6 +647,8 @@ async fn index_module_scope_fixture() -> (tempfile::TempDir, Arc<DatabaseManager
         "import helpermod\n\
          helpermod.run()\n\
          class K:\n\
+         \x20   def __init__(self):\n\
+         \x20       return 1\n\
          \x20   def km(self):\n\
          \x20       return 1\n\
          k = K()\n\
@@ -402,12 +685,12 @@ async fn index_module_scope_fixture() -> (tempfile::TempDir, Arc<DatabaseManager
     (dir, db, git_sha)
 }
 
-/// R5d-1: a module-level member call is missing from callers and
-/// indirect callers. The dispatch row exists with an empty caller,
-/// but the `module:` receiver matches no definition, so neither
-/// query surfaces the site. R5d-2 inverts this pin.
+/// The file-scope member call resolves through the stripped
+/// receiver, and the same-file construction files a `module_bare`
+/// `__init__` row. Function-row callers stay empty throughout
+/// (dispatch rows never join them).
 #[tokio::test]
-async fn file_scope_member_call_missing_from_callers() {
+async fn file_scope_member_call_resolves_and_bare_files_init_row() {
     let (_dir, db, git_sha) = index_module_scope_fixture().await;
     // The target resolves: the miss below is the receiver, not a
     // missing definition.
@@ -417,14 +700,15 @@ async fn file_scope_member_call_missing_from_callers() {
         .unwrap();
     assert!(!defs.is_empty(), "helpermod.run must resolve");
     // Plumbing control: a same-file typed call at module scope does
-    // surface, keyed by its site file and byte (`km` starts at 87).
+    // surface, keyed by its site file and byte (`km` starts at 128
+    // now that the fixture carries an `__init__`).
     let km = db
         .find_indirect_callers("modscope.K::km", &git_sha)
         .await
         .unwrap();
     assert!(
         km.iter()
-            .any(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 87),
+            .any(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 128),
         "positive control: {km:?}"
     );
     for spelling in ["helpermod::run", "run"] {
@@ -434,13 +718,138 @@ async fn file_scope_member_call_missing_from_callers() {
             .await
             .unwrap();
         assert!(callers.is_empty(), "{spelling}: {callers:?}");
-        // Stored bytes start at the member name: `run` at 27.
+        // Stored bytes start at the member name: `run` at 27. Both
+        // the qualified and the bare spelling find the site now.
         let indirect = db.find_indirect_callers(spelling, &git_sha).await.unwrap();
         assert!(
-            !indirect
+            indirect
                 .iter()
                 .any(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 27),
             "{spelling}: {indirect:?}"
         );
     }
+    // `k = K()` files the init row under the class at file scope.
+    let init = db
+        .find_indirect_callers("modscope.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    let site = init
+        .iter()
+        .find(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 122)
+        .unwrap_or_else(|| panic!("init site: {init:?}"));
+    assert_eq!(site.caller_name, "", "{site:?}");
+    assert_eq!(site.member, "__init__", "{site:?}");
+    assert_eq!(site.site_kind, "module_bare", "{site:?}");
+}
+
+/// Proof markers never answer a target query: the `file:` prefix is
+/// no identifier in any indexed language, so a function named
+/// `module` (or `from`, `class`, `def`) sees no file-scope rows
+/// as its callers. Regression pin: bare markers in the target
+/// column once joined every such row as `StatedAtSite`.
+#[tokio::test]
+async fn proof_markers_never_answer_target_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/K.py"), "def __init__():\n\x20   return 0\n").unwrap();
+    std::fs::write(repo.join("shapes.py"), "def module():\n\x20   return 1\n").unwrap();
+    std::fs::write(
+        repo.join("main.py"),
+        "import pkg.K as sub\nsub.__init__()\nfrom pkg.K import __init__ as boot\nboot()\ndef helper():\n\x20   return 1\nhelper()\nclass Control:\n\x20   pass\nControl()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "marker collision fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    for query in ["module", "from", "class", "def"] {
+        let callers = db.find_indirect_callers(query, &git_sha).await.unwrap();
+        assert!(
+            callers.iter().all(|c| !c.site_file.ends_with("main.py")),
+            "{query}: {callers:?}"
+        );
+    }
+}
+
+/// Import reads of a free `__init__` resolve even where a class
+/// spells a collision: the class lives in `pkg/__init__.py`, so a
+/// member-spelled rule would keep only that file and drop the real
+/// free function in `pkg/K.py`. The proof marker (not the spelling)
+/// picks the rule, so both reads answer `pkg.K`'s free function.
+#[tokio::test]
+async fn module_bare_import_reads_survive_colliding_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::create_dir(repo.join("pkg")).unwrap();
+    std::fs::write(repo.join("pkg/__init__.py"), "class K:\n\x20   pass\n").unwrap();
+    std::fs::write(repo.join("pkg/K.py"), "def __init__():\n\x20   return 0\n").unwrap();
+    std::fs::write(
+        repo.join("main.py"),
+        "import pkg.K as sub\nsub.__init__()\nfrom pkg.K import __init__ as boot\nboot()\ndef helper():\n\x20   return 1\nhelper()\nclass Control:\n\x20   pass\nControl()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "colliding class fixture"]);
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    let callers = db
+        .find_indirect_callers("pkg.K::__init__", &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(
+        callers
+            .iter()
+            .filter(|c| c.site_file.ends_with("main.py"))
+            .count(),
+        2,
+        "{callers:?}"
+    );
+    assert!(
+        callers
+            .iter()
+            .filter(|c| c.site_file.ends_with("main.py"))
+            .all(|c| c.member == "__init__"),
+        "{callers:?}"
+    );
 }

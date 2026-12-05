@@ -1616,6 +1616,10 @@ pub enum DispatchKind {
     PointerLocal,
     /// `fp(...)` where `fp` is a function-pointer parameter
     PointerParam,
+    /// A call by bare name at Python file scope (`main()`), whose head
+    /// the file-scope rule (S5) resolved at index time. Dotted heads
+    /// keep `member_arrow`; only bare heads file this kind.
+    ModuleBare,
     /// A candidate the source itself names, as the kernel's INDIRECT_CALL_n
     /// macros do to help the branch predictor.
     MacroDeclared,
@@ -1642,6 +1646,7 @@ impl DispatchKind {
             DispatchKind::PointerDeref => "pointer_deref",
             DispatchKind::PointerLocal => "pointer_local",
             DispatchKind::PointerParam => "pointer_param",
+            DispatchKind::ModuleBare => "module_bare",
             DispatchKind::MacroDeclared => "macro_declared",
             DispatchKind::ArrayElement => "array_element",
             DispatchKind::StaticCall => "static_call",
@@ -1660,6 +1665,7 @@ impl DispatchKind {
             "pointer_deref" => Some(DispatchKind::PointerDeref),
             "pointer_local" => Some(DispatchKind::PointerLocal),
             "pointer_param" => Some(DispatchKind::PointerParam),
+            "module_bare" => Some(DispatchKind::ModuleBare),
             "macro_declared" => Some(DispatchKind::MacroDeclared),
             "array_element" => Some(DispatchKind::ArrayElement),
             "static_call" => Some(DispatchKind::StaticCall),

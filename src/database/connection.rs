@@ -2600,7 +2600,7 @@ impl DatabaseManager {
             // Compare each override against the overload the call would
             // statically reach: pick that reference from the definitions
             // the query is not about.
-            let mut matching: Vec<_> = Self::prefer_overload(
+            let matching: Vec<_> = Self::prefer_overload(
                 addressed
                     .iter()
                     .filter(|func| {
@@ -2612,6 +2612,52 @@ impl DatabaseManager {
                 site.arity,
                 site.arg_types.as_deref(),
             );
+            // A file-scope Python row proves its receiver at index
+            // time, but the receiver may name a module and a class
+            // sharing one dotted path (`pkg.K` is both module
+            // pkg/K.py and a class K), and the row carries nothing
+            // to break the tie. Where the join matches definitions
+            // in more than one file, fail closed rather than
+            // attribute the call to the wrong one. The strip opened
+            // the same collision for member rows, so they share the
+            // rule: those receivers are new answers, not predated
+            // ones.
+            let file_scope_py = site.caller_name.is_empty() && site.file_path.ends_with(".py");
+            if file_scope_py
+                && matching
+                    .iter()
+                    .map(|func| func.file_path.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 1
+            {
+                continue;
+            }
+            // A constructor row names a class, never a module: the
+            // row carries its proof kind, so only `file:class` rows
+            // take this rule — a from-imported or module-read
+            // `__init__` answers the free function it names. Keep only matches
+            // in the class's own file, since a free function
+            // elsewhere can share the spelling but never runs for a
+            // construction. Where the class itself is not indexed,
+            // the rule cannot locate it and stays out of the way.
+            let mut matching = matching;
+            if file_scope_py && site.target.as_deref() == Some("file:class") {
+                if let Some((parent, leaf)) = receiver_type.rsplit_once('.') {
+                    let mut class_files = std::collections::HashSet::new();
+                    for class in self.find_types_git_aware(leaf, git_sha).await? {
+                        if class.qualifier.as_deref() == Some(parent) {
+                            class_files.insert(class.file_path);
+                        }
+                    }
+                    if !class_files.is_empty() {
+                        matching.retain(|func| class_files.contains(func.file_path.as_str()));
+                        if matching.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+            }
             if matching.is_empty() && site.receiver_form != Some(ReceiverForm::Indirect) {
                 continue;
             }

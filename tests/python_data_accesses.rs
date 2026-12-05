@@ -6,7 +6,7 @@
 // asserting the exact rows the equivalent Python files.
 use std::path::Path;
 
-use semcode::{AccessKind, DataAccess, TreeSitterAnalyzer};
+use semcode::{AccessKind, DataAccess, TreeSitterAnalyzer, EXTRACTION_REVISION_PYTHON};
 
 fn accesses_of_py(source: &str) -> Vec<DataAccess> {
     let mut analyzer = TreeSitterAnalyzer::new().unwrap();
@@ -846,8 +846,8 @@ async fn python_da_revision_bump_rereads_only_python() {
         "one C row before the downgrade"
     );
 
-    // Back to da.2: the R2 extractor read a.py and filed its access
-    // rows and call edges but no base-class rows, and the record says so.
+    // Forge the previous revision so the record reads stale
+    // and a.py re-indexes; point.c stays current throughout.
     let table = db
         .connection()
         .open_table("data_accesses")
@@ -861,11 +861,10 @@ async fn python_da_revision_bump_rereads_only_python() {
         .find(|r| r.file.ends_with("a.py"))
         .unwrap()
         .clone();
-    let old_version = py_record
-        .extractor_version
-        .as_ref()
-        .unwrap()
-        .replace("+da.4", "+da.3");
+    let old_version = py_record.extractor_version.as_ref().unwrap().replace(
+        &format!("+da.{}", EXTRACTION_REVISION_PYTHON),
+        &format!("+da.{}", EXTRACTION_REVISION_PYTHON - 1),
+    );
     assert_ne!(
         old_version,
         py_record.extractor_version.as_ref().unwrap().as_str(),
