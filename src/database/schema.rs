@@ -217,6 +217,12 @@ impl SchemaManager {
         // New in version 19: no migration, only creation. Existing
         // indexes gain an empty table that fills as the extractor
         // bump re-reads their files.
+        if !table_names.iter().any(|n| n == "python_reexports") {
+            self.create_python_reexports_table().await?;
+        }
+        if !table_names.iter().any(|n| n == "python_class_attrs") {
+            self.create_python_class_attrs_table().await?;
+        }
         if !table_names.iter().any(|n| n == "base_classes") {
             self.create_base_classes_table().await?;
         } else {
@@ -485,6 +491,71 @@ impl SchemaManager {
             ),
             (["caller_name"], "BTree index on data_accesses.caller_name"),
         ] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
+    /// Package re-exports: which `__init__.py` binds which name
+    /// to which submodule member. The MRO walk chases these one
+    /// hop, exact-named, unique target only.
+    pub async fn create_python_reexports_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // Dotted module of the `__init__.py` (e.g. `unittest`).
+            Field::new("module", DataType::Utf8, false),
+            // The bound local name (the alias when `as` renames).
+            Field::new("name", DataType::Utf8, false),
+            // The submodule the name comes from.
+            Field::new("source_module", DataType::Utf8, false),
+            // The name inside the source module.
+            Field::new("source_name", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("python_reexports", vec![empty_batch])
+            .execute()
+            .await?;
+
+        for (columns, what) in [(
+            ["module", "name"],
+            "BTree index on python_reexports.module,name",
+        )] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
+    /// Class-body assignment names: which class binds which name
+    /// outside any `def`. The MRO scan stops opaque at these.
+    pub async fn create_python_class_attrs_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // The class in its qualified spelling.
+            Field::new("class_dotted", DataType::Utf8, false),
+            // The assigned name.
+            Field::new("name", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("python_class_attrs", vec![empty_batch])
+            .execute()
+            .await?;
+
+        for (columns, what) in [(
+            ["class_dotted", "name"],
+            "BTree index on python_class_attrs.class_dotted,name",
+        )] {
             self.try_create_index(&table, &columns, what).await;
         }
 

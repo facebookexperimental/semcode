@@ -241,11 +241,20 @@ pub struct ForwardResolutionCache {
 }
 
 /// The revision-scoped inputs to the Python MRO walk: every direct-base
-/// row at the revision, and every file the current extractor read.
+/// row at the revision, every file the current extractor read, the
+/// package re-export map, and the class-body assignment sets.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PythonMroState {
     pub bases: Vec<crate::types::BaseClass>,
     pub current_files: std::collections::HashSet<String>,
+    /// `(module, name) -> (source module, source name, file)`:
+    /// index-time singleton bindings only (a name bound twice, or
+    /// poisoned any other way, is absent, never guessed). Stale
+    /// files never load, so the chase needs no per-use check.
+    pub reexports: std::collections::HashMap<(String, String), (String, String, String)>,
+    /// `(class dotted, name)` bound by class-body assignment at the
+    /// revision: the functions-only scan stops opaque at these.
+    pub class_attrs: std::collections::HashMap<(String, String), Vec<String>>,
 }
 
 impl ForwardResolutionCache {
@@ -450,18 +459,27 @@ pub(crate) fn needs_macro_lifetime_proof(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PythonMroEntry {
     Known(String),
-    Expanded,
-    Unexpanded,
+    /// A classified gap: absent, dynamic, a root, or a foreign bare
+    /// leaf. Carries the spelling that produced it: two gaps from
+    /// different spellings are different unknowns, and collapsing
+    /// them deadlocks the merge (`X(Bare, Known)` takes neither the
+    /// gap nor the class when every gap compares equal). Same
+    /// spelling twice in one list still collapses, as in C3.
+    Expanded(String),
+    /// A base the mapping could not classify. Same identity rule:
+    /// only the same unknown blocks on its own tail.
+    Unexpanded(String),
 }
 
 /// C3 merge over linearization lists that may hold markers. A `Known`
 /// head takes when no tail holds it and no list still ending in an
 /// unexpanded unknown constrains it: the head of such a list takes,
 /// as does an entry some list puts before that head; anything else
-/// waits. Markers take freely (they constrain nothing). No takable
-/// head is a merge conflict: the hierarchy contradicts itself, and
-/// the walk abandons. Duplicate entries collapse to their first
-/// position, as in C3.
+/// waits. Markers take freely (they constrain nothing), and each
+/// marker is its own spelling: a gap blocks only on its own tail,
+/// never on another gap's. No takable head is a merge conflict: the
+/// hierarchy contradicts itself, and the walk abandons. Duplicate
+/// entries collapse to their first position, as in C3.
 pub(crate) fn python_c3_merge(
     mut seqs: Vec<Vec<PythonMroEntry>>,
 ) -> Result<Vec<PythonMroEntry>, ()> {
@@ -496,7 +514,10 @@ pub(crate) fn python_c3_merge(
                 // position-certain, so only its head takes, or an
                 // entry another list orders before that head.
                 let blocked = seqs.iter().any(|seq| {
-                    if !seq.contains(&PythonMroEntry::Unexpanded) {
+                    if !seq
+                        .iter()
+                        .any(|entry| matches!(entry, PythonMroEntry::Unexpanded(_)))
+                    {
                         return false;
                     }
                     let Some(head_at) = seq.first() else {
@@ -816,23 +837,26 @@ mod tests {
         PythonMroEntry::Known(name.to_string())
     }
 
+    fn expanded(spelling: &str) -> PythonMroEntry {
+        PythonMroEntry::Expanded(spelling.to_string())
+    }
+
+    fn unexpanded(spelling: &str) -> PythonMroEntry {
+        PythonMroEntry::Unexpanded(spelling.to_string())
+    }
+
     /// A good diamond linearizes depth-first, parents after children.
     #[test]
     fn merge_good_diamond_orders_depth_first() {
         let merged = python_c3_merge(vec![
-            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
-            vec![known("B2"), known("A"), PythonMroEntry::Expanded],
+            vec![known("B1"), known("A"), expanded("object")],
+            vec![known("B2"), known("A"), expanded("object")],
             vec![known("B1"), known("B2")],
         ])
         .unwrap();
         assert_eq!(
             merged,
-            vec![
-                known("B1"),
-                known("B2"),
-                known("A"),
-                PythonMroEntry::Expanded
-            ]
+            vec![known("B1"), known("B2"), known("A"), expanded("object")]
         );
     }
 
@@ -842,8 +866,8 @@ mod tests {
     #[test]
     fn merge_unexpanded_tail_blocks_late_entries() {
         let merged = python_c3_merge(vec![
-            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
-            vec![known("X"), PythonMroEntry::Unexpanded],
+            vec![known("B1"), known("A"), expanded("object")],
+            vec![known("X"), unexpanded("X")],
             vec![known("B1"), known("X")],
         ])
         .unwrap();
@@ -852,9 +876,9 @@ mod tests {
             vec![
                 known("B1"),
                 known("X"),
-                PythonMroEntry::Unexpanded,
+                unexpanded("X"),
                 known("A"),
-                PythonMroEntry::Expanded,
+                expanded("object"),
             ]
         );
     }
@@ -864,14 +888,28 @@ mod tests {
     #[test]
     fn merge_expanded_marker_constrains_nothing() {
         let merged = python_c3_merge(vec![
-            vec![known("B1"), known("A"), PythonMroEntry::Expanded],
-            vec![PythonMroEntry::Expanded],
-            vec![known("B1"), PythonMroEntry::Expanded],
+            vec![known("B1"), known("A"), expanded("object")],
+            vec![expanded("object")],
+            vec![known("B1"), expanded("object")],
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![known("B1"), known("A"), expanded("object"),]);
+    }
+
+    /// Distinct gaps never deadlock: `X(Bare, Known)` orders the
+    /// bare gap, the class, then the root gap. With unit markers
+    /// this is a phantom conflict (each head is blocked by the
+    /// other gap's tail); spelling identity is what takes it.
+    #[test]
+    fn merge_distinct_gaps_do_not_deadlock() {
+        let merged = python_c3_merge(vec![
+            vec![known("TestCase"), expanded("object")],
+            vec![expanded("Bare"), known("TestCase")],
         ])
         .unwrap();
         assert_eq!(
             merged,
-            vec![known("B1"), known("A"), PythonMroEntry::Expanded,]
+            vec![expanded("Bare"), known("TestCase"), expanded("object")]
         );
     }
 
@@ -880,8 +918,8 @@ mod tests {
     #[test]
     fn merge_conflicting_hierarchy_conflicts() {
         let conflict = python_c3_merge(vec![
-            vec![known("X"), known("Y"), PythonMroEntry::Expanded],
-            vec![known("Y"), known("X"), PythonMroEntry::Expanded],
+            vec![known("X"), known("Y"), expanded("object")],
+            vec![known("Y"), known("X"), expanded("object")],
         ]);
         assert!(conflict.is_err());
     }
@@ -890,11 +928,11 @@ mod tests {
     #[test]
     fn merge_deduplicates_known_entries() {
         let merged = python_c3_merge(vec![
-            vec![known("A"), PythonMroEntry::Expanded],
-            vec![known("A"), PythonMroEntry::Expanded],
+            vec![known("A"), expanded("object")],
+            vec![known("A"), expanded("object")],
         ])
         .unwrap();
-        assert_eq!(merged, vec![known("A"), PythonMroEntry::Expanded]);
+        assert_eq!(merged, vec![known("A"), expanded("object")]);
     }
 
     /// A repeated entry inside one list does not self-block: the

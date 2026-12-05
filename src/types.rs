@@ -1750,6 +1750,53 @@ pub struct BaseClass {
     pub git_file_hash: String,
 }
 
+/// One package re-export: an `__init__.py` binding a name to a
+/// submodule's member through a relative from-import, as in
+/// `from .case import TestCase` inside `unittest/__init__.py`.
+/// Only what the file proves: relative from-imports only (an
+/// absolute `from other import N` never chases — the spelled
+/// module resolves normally), one row per bound name, and only
+/// when every binding of the name in the file names the same
+/// source (a try/except pair naming two sources records nothing
+/// for that name; other names are unaffected). Star imports and
+/// `from . import sub` (a module binding, not a member) record
+/// nothing. The walk chases these one hop, exact-named, unique
+/// target only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonReexport {
+    /// Dotted module of the `__init__.py` (e.g. `unittest`).
+    pub module: String,
+    /// The bound local name (the alias when `as` renames).
+    pub name: String,
+    /// The submodule the name comes from (e.g.
+    /// `unittest.case`).
+    pub source_module: String,
+    /// The name inside the source module (e.g. `TestCase`).
+    pub source_name: String,
+    pub file_path: String,
+    pub git_file_hash: String,
+}
+
+/// One class-body name bound by assignment rather than `def`:
+/// `encode = codecs.charmap_encode` inside
+/// `encodings.charmap.Codec`. At runtime the assignment wins over
+/// any inherited `def`, so the functions-only definer scan must
+/// stop opaque at such a class instead of walking past it. Only
+/// bare-name targets at class depth count (`self.x = ...` binds
+/// the instance, not the class); bare annotations without a value
+/// bind nothing. Recording is inclusive (conditional bindings
+/// count): an extra name only ever turns a resolution honest-
+/// Unresolved, never misproved.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonClassAttr {
+    /// The class in its qualified spelling.
+    pub class_dotted: String,
+    /// The assigned name.
+    pub name: String,
+    pub file_path: String,
+    pub git_file_hash: String,
+}
+
 /// A file-scope variable of aggregate type.
 ///
 /// `extern struct machdep_calls ppc_md;` sits in a header, so a file calling

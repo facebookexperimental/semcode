@@ -279,6 +279,8 @@ pub struct DatabaseManager {
     dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore,
     data_access_store: crate::database::data_accesses::DataAccessStore,
     base_class_store: crate::database::base_classes::BaseClassStore,
+    python_reexport_store: crate::database::python_reexports::PythonReexportStore,
+    python_class_attr_store: crate::database::python_class_attrs::PythonClassAttrStore,
     registration_store: crate::database::registrations::RegistrationStore,
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
@@ -397,6 +399,19 @@ struct PythonMroWalk<'s, 'c> {
 /// stopping in the scan. `Unexpanded` failed even that (a gate
 /// refused, or the spelling is corrupt): it blocks the merge past
 /// itself.
+/// Inputs to mapping one spelled base: the spelling plus the
+/// child context it resolves against, the revision caches, and
+/// the package re-export map.
+struct PythonBaseQuery<'a> {
+    spelling: &'a str,
+    child_file: &'a str,
+    child_head: &'a str,
+    module: &'a str,
+    git_sha: &'a str,
+    type_cache: &'a mut HashMap<String, Vec<TypeInfo>>,
+    reexports: &'a HashMap<(String, String), (String, String, String)>,
+}
+
 enum PythonBaseMapping {
     Known { dotted: String, file: String },
     Expanded,
@@ -431,6 +446,12 @@ impl DatabaseManager {
                 connection.clone(),
             ),
             base_class_store: crate::database::base_classes::BaseClassStore::new(
+                connection.clone(),
+            ),
+            python_reexport_store: crate::database::python_reexports::PythonReexportStore::new(
+                connection.clone(),
+            ),
+            python_class_attr_store: crate::database::python_class_attrs::PythonClassAttrStore::new(
                 connection.clone(),
             ),
             registration_store: crate::database::registrations::RegistrationStore::new(
@@ -1434,6 +1455,22 @@ impl DatabaseManager {
     /// Record direct base-class edges.
     pub async fn insert_base_classes(&self, rows: Vec<crate::types::BaseClass>) -> Result<()> {
         self.base_class_store.insert_batch(rows).await
+    }
+
+    /// Record package re-export bindings.
+    pub async fn insert_python_reexports(
+        &self,
+        rows: Vec<crate::types::PythonReexport>,
+    ) -> Result<()> {
+        self.python_reexport_store.insert_batch(rows).await
+    }
+
+    /// Record class-body assignment names.
+    pub async fn insert_python_class_attrs(
+        &self,
+        rows: Vec<crate::types::PythonClassAttr>,
+    ) -> Result<()> {
+        self.python_class_attr_store.insert_batch(rows).await
     }
 
     /// Record functions installed in struct members.
@@ -5888,15 +5925,57 @@ impl DatabaseManager {
         .into_iter()
         .filter(|row| row.file_path.ends_with(".py"))
         .collect();
-        let current_files = self
+        let current_files: std::collections::HashSet<String> = self
             .processed_by_this_extractor()
             .await?
             .into_iter()
             .map(|(_, file)| file)
             .collect();
+        // Stale rows never load: a file the current extractor did
+        // not read proves nothing, whatever its content hashes to.
+        // (Base rows keep loading stale and gate per use instead --
+        // the linearizer's stale arm depends on seeing them.)
+        let reexports = crate::database::resolution::at_revision(
+            self.python_reexport_store.get_all().await?,
+            manifest,
+            |row| (row.file_path.as_str(), row.git_file_hash.as_str()),
+        )
+        .into_iter()
+        .filter(|row| {
+            row.file_path.ends_with(".py") && current_files.contains(row.file_path.as_str())
+        })
+        .map(|row| {
+            (
+                (row.module.clone(), row.name.clone()),
+                (
+                    row.source_module.clone(),
+                    row.source_name.clone(),
+                    row.file_path.clone(),
+                ),
+            )
+        })
+        .collect();
+        let mut class_attrs: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
+        for row in crate::database::resolution::at_revision(
+            self.python_class_attr_store.get_all().await?,
+            manifest,
+            |row| (row.file_path.as_str(), row.git_file_hash.as_str()),
+        )
+        .into_iter()
+        .filter(|row| {
+            row.file_path.ends_with(".py") && current_files.contains(row.file_path.as_str())
+        }) {
+            class_attrs
+                .entry((row.class_dotted.clone(), row.name.clone()))
+                .or_default()
+                .push(row.file_path.clone());
+        }
         cache.python_mro_state = Some(PythonMroState {
             bases,
             current_files,
+            reexports,
+            class_attrs,
         });
         Ok(())
     }
@@ -5991,15 +6070,16 @@ impl DatabaseManager {
     /// residual: the mapping answers the scope-exact local, and a
     /// same-named import shadows silently. Sound only where the
     /// scope rules hold — reviewers confirmed the boundary.
-    async fn map_python_base(
-        &self,
-        spelling: &str,
-        child_file: &str,
-        child_head: &str,
-        module: &str,
-        git_sha: &str,
-        type_cache: &mut HashMap<String, Vec<TypeInfo>>,
-    ) -> Result<PythonBaseMapping> {
+    async fn map_python_base(&self, query: PythonBaseQuery<'_>) -> Result<PythonBaseMapping> {
+        let PythonBaseQuery {
+            spelling,
+            child_file,
+            child_head,
+            module,
+            git_sha,
+            type_cache,
+            reexports,
+        } = query;
         let Some(head) = crate::types::strip_subscript_head(spelling) else {
             return Ok(PythonBaseMapping::Unexpanded);
         };
@@ -6024,6 +6104,18 @@ impl DatabaseManager {
         if !type_cache.contains_key(leaf) {
             let rows = self.find_types_git_aware(leaf, git_sha).await?;
             type_cache.insert(leaf.to_string(), rows);
+        }
+        // The chase may need the SOURCE name's rows (aliases
+        // rename): fetch them with the leaf's, before any borrow.
+        let chase_source = reexports
+            .get(&(spelled_head.to_string(), leaf.to_string()))
+            .map(|(_, source_name, _)| source_name.clone())
+            .filter(|source_name| source_name != leaf);
+        if let Some(source_name) = &chase_source {
+            if !type_cache.contains_key(source_name) {
+                let rows = self.find_types_git_aware(source_name, git_sha).await?;
+                type_cache.insert(source_name.clone(), rows);
+            }
         }
         let rows = type_cache.get(leaf).expect("inserted above");
         let mut best: Option<(&TypeInfo, u8)> = None;
@@ -6115,6 +6207,64 @@ impl DatabaseManager {
         if foreign_tied {
             return Ok(PythonBaseMapping::Unexpanded);
         }
+        if foreign.is_none() {
+            // Package re-export chase: `pkg.Name` where pkg's own
+            // `__init__.py` binds the name to a submodule member
+            // (`from .case import TestCase`). The map holds
+            // index-time singleton bindings only — a name bound to
+            // two sources (or poisoned any other way) is absent,
+            // never guessed — keyed by exact spelled head, so this
+            // ranks below a direct module-file hit (which returned
+            // above) and above a miss. The target must be a unique
+            // module-level class in the bound submodule's file;
+            // zero candidates fall through to today's `Expanded`,
+            // several tie opaque like every other persistent tie.
+            if let Some((source_module, source_name, _)) =
+                reexports.get(&(spelled_head.to_string(), leaf.to_string()))
+            {
+                let slash = source_module.replace('.', "/");
+                let candidates = [format!("{slash}.py"), format!("{slash}/__init__.py")];
+                // The target spells the SOURCE name (aliases
+                // rename): search its rows, fetched above.
+                let source_rows = type_cache.get(source_name).unwrap_or(rows);
+                let mut chased: Option<&TypeInfo> = None;
+                let mut chased_tied = false;
+                for typed in source_rows
+                    .iter()
+                    .filter(|typed| typed.file_path.ends_with(".py") && typed.name == *source_name)
+                {
+                    if !candidates.iter().any(|file| file == &typed.file_path) {
+                        continue;
+                    }
+                    let Some(qualifier) = typed.qualifier.as_deref() else {
+                        continue;
+                    };
+                    if qualifier
+                        != crate::TreeSitterAnalyzer::python_module_of(&typed.file_path).join(".")
+                    {
+                        continue;
+                    }
+                    if chased.is_some() {
+                        chased_tied = true;
+                        break;
+                    }
+                    chased = Some(typed);
+                }
+                if chased_tied {
+                    return Ok(PythonBaseMapping::Unexpanded);
+                }
+                if let Some(hit) = chased {
+                    return Ok(PythonBaseMapping::Known {
+                        dotted: format!(
+                            "{}.{}",
+                            hit.qualifier.as_deref().expect("matched with one"),
+                            hit.name
+                        ),
+                        file: hit.file_path.clone(),
+                    });
+                }
+            }
+        }
         match foreign {
             Some(hit) => Ok(PythonBaseMapping::Known {
                 dotted: format!(
@@ -6185,16 +6335,21 @@ impl DatabaseManager {
         let module = crate::TreeSitterAnalyzer::python_module_of(file).join(".");
         let mut direct = Vec::new();
         let mut known: Vec<(String, String)> = Vec::new();
+        // Copy the shared state reference out: the mapping call
+        // below borrows `walk` mutably for its caches, so it cannot
+        // also borrow the map through `walk`.
+        let state = walk.state;
         for row in &rows {
             let mapped = self
-                .map_python_base(
-                    &row.base,
-                    file,
-                    &child_head,
-                    &module,
-                    walk.git_sha,
-                    &mut walk.type_cache,
-                )
+                .map_python_base(PythonBaseQuery {
+                    spelling: &row.base,
+                    child_file: file,
+                    child_head: &child_head,
+                    module: &module,
+                    git_sha: walk.git_sha,
+                    type_cache: &mut walk.type_cache,
+                    reexports: &state.reexports,
+                })
                 .await?;
             match mapped {
                 PythonBaseMapping::Known { dotted, file } => {
@@ -6202,11 +6357,15 @@ impl DatabaseManager {
                         direct.push(PythonMroEntry::Known(dotted.clone()));
                         known.push((dotted, file));
                     } else {
-                        direct.push(PythonMroEntry::Unexpanded);
+                        direct.push(PythonMroEntry::Unexpanded(row.base.clone()));
                     }
                 }
-                PythonBaseMapping::Expanded => direct.push(PythonMroEntry::Expanded),
-                PythonBaseMapping::Unexpanded => direct.push(PythonMroEntry::Unexpanded),
+                PythonBaseMapping::Expanded => {
+                    direct.push(PythonMroEntry::Expanded(row.base.clone()));
+                }
+                PythonBaseMapping::Unexpanded => {
+                    direct.push(PythonMroEntry::Unexpanded(row.base.clone()));
+                }
             }
         }
         walk.visiting.push(dotted.to_string());
@@ -6257,10 +6416,22 @@ impl DatabaseManager {
             return Ok(CalleeResolution::Unresolved);
         };
         let empty_macros = HashSet::new();
+        let method_name = method.to_string();
         for entry in mro.iter().skip(1) {
             let crate::database::callee_resolution::PythonMroEntry::Known(entry) = entry else {
                 return Ok(CalleeResolution::Unresolved);
             };
+            // Class-body assignment: the runtime winner lives in
+            // this class but no row names it (or it shadows the
+            // `def` unorderably), so the scan stops opaque instead
+            // of walking past it to an ancestor.
+            if walk
+                .state
+                .class_attrs
+                .contains_key(&(entry.clone(), method_name.clone()))
+            {
+                return Ok(CalleeResolution::Unresolved);
+            }
             let spelling = format!("{entry}::{method}");
             // One fetch per MRO entry, feeding both the existence
             // check and the attempt below; the spelling cache keeps
@@ -6381,35 +6552,54 @@ impl DatabaseManager {
 
         let owned = final_res.or(last_not_visible);
         let result = match (engagement, owned) {
-            (Some(engagement), None) => {
-                // Both Unresolved paths reach here: the owner names
-                // no resolvable definer, so the MRO walk takes over.
-                // An owner-NotVisible returns below without walking:
-                // a hidden child definition wins over everything
-                // behind it. The walk's answer caches under the
-                // original key, as at base.
+            (Some(engagement), owned) => {
                 let crate::types::CallEdge::Tagged { call, .. } = edge else {
                     unreachable!("engagement holds only for tagged edges");
                 };
-                let mut walk = PythonMroWalk {
-                    git_sha,
-                    state: cache
-                        .python_mro_state
-                        .as_ref()
-                        .expect("loaded by engagement"),
-                    type_cache: HashMap::new(),
-                    memo: HashMap::new(),
-                    visiting: Vec::new(),
-                    candidates: &mut cache.candidates_by_spelling,
-                };
-                self.resolve_python_mro_call(
-                    call,
-                    &engagement.owner,
-                    &engagement.owner_file,
-                    caller,
-                    &mut walk,
-                )
-                .await?
+                let state = cache
+                    .python_mro_state
+                    .as_ref()
+                    .expect("loaded by engagement");
+                // A class-body assignment on the owner poisons both
+                // the hit and the walk: with no `def` the assignment
+                // IS the runtime winner (and no row names it), and
+                // beside a `def` the two are unorderable from rows.
+                // Either way the honest answer is Unresolved, never
+                // the ancestor the scan would find past it.
+                if state
+                    .class_attrs
+                    .contains_key(&(engagement.owner.clone(), (*call).clone()))
+                {
+                    CalleeResolution::Unresolved
+                } else if let Some(owned) = owned {
+                    owned
+                } else {
+                    // Both Unresolved paths reach here: the owner names
+                    // no resolvable definer, so the MRO walk takes over.
+                    // An owner-NotVisible returns below without walking:
+                    // a hidden child definition wins over everything
+                    // behind it. The walk's answer caches under the
+                    // original key, as at base.
+                    let mut walk = PythonMroWalk {
+                        git_sha,
+                        state: cache
+                            .python_mro_state
+                            .as_ref()
+                            .expect("loaded by engagement"),
+                        type_cache: HashMap::new(),
+                        memo: HashMap::new(),
+                        visiting: Vec::new(),
+                        candidates: &mut cache.candidates_by_spelling,
+                    };
+                    self.resolve_python_mro_call(
+                        call,
+                        &engagement.owner,
+                        &engagement.owner_file,
+                        caller,
+                        &mut walk,
+                    )
+                    .await?
+                }
             }
             (_, owned) => owned.unwrap_or(CalleeResolution::Unresolved),
         };

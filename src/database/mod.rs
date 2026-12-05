@@ -17,6 +17,8 @@ mod lore_date;
 pub mod macro_via;
 pub mod object_macros;
 pub mod processed_files;
+pub mod python_class_attrs;
+pub mod python_reexports;
 pub mod registrations;
 pub mod resolution;
 pub(crate) mod schema;

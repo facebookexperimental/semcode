@@ -832,7 +832,60 @@ git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
 **Indices:**
 - BTree on `child` and `base`
 
-### 18. schema_meta
+### 18. python_reexports
+
+What each package `__init__.py` binds through relative
+from-imports: one row per bound name (`from .case import TestCase`
+inside `unittest/__init__.py` files `unittest.TestCase ->
+unittest.case.TestCase`). Only singleton bindings are recorded — a
+name bound to two sources files nothing — so the MRO walk chases
+these one hop without guessing. Absolute from-imports, star
+imports, `from . import sub` module bindings, and conditional-only
+bindings file nothing.
+
+**Schema:**
+```
+module              (Utf8, NOT NULL)     - Dotted module of the `__init__.py`
+name                (Utf8, NOT NULL)     - The bound local name (`as` alias when renamed)
+source_module       (Utf8, NOT NULL)     - The submodule the name comes from
+source_name         (Utf8, NOT NULL)     - The name inside the source module
+file_path           (Utf8, NOT NULL)     - File containing the binding
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+```
+
+**Notes:**
+- A row is keyed by `(module, name, file_path, git_file_hash)`
+- Stale files never load into the walk: the chase falls back to
+  today's unclassified gap, exactly as before the table existed
+
+**Indices:**
+- BTree on `(module, name)`
+
+### 19. python_class_attrs
+
+Class-body names bound by assignment rather than `def`
+(`encode = codecs.charmap_encode` inside
+`encodings.charmap.Codec`): one row per (class, name). The MRO
+scan stops opaque at these instead of walking past them to an
+ancestor the runtime would never reach. Bare-name targets only;
+bare annotations bind nothing; nested class names bind. Stale
+files never load.
+
+**Schema:**
+```
+class_dotted        (Utf8, NOT NULL)     - The class in its qualified spelling
+name                (Utf8, NOT NULL)     - The assigned name
+file_path           (Utf8, NOT NULL)     - File containing the class
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+```
+
+**Notes:**
+- A row is keyed by `(class_dotted, name, file_path, git_file_hash)`
+
+**Indices:**
+- BTree on `(class_dotted, name)`
+
+### 20. schema_meta
 
 What wrote the index.
 

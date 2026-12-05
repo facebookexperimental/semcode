@@ -865,7 +865,7 @@ async fn python_da_revision_bump_rereads_only_python() {
         .extractor_version
         .as_ref()
         .unwrap()
-        .replace("+da.3", "+da.2");
+        .replace("+da.4", "+da.3");
     assert_ne!(
         old_version,
         py_record.extractor_version.as_ref().unwrap().as_str(),

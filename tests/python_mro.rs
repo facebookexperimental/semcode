@@ -34,6 +34,101 @@ fn write_fixture(repo: &Path) {
     std::fs::create_dir_all(repo.join("z")).unwrap();
     std::fs::create_dir_all(repo.join("a")).unwrap();
     std::fs::create_dir_all(repo.join("b")).unwrap();
+    // Package `testcase`: `__init__.py` re-exports `Mid` from `.sub`, the
+    // `unittest.TestCase` shape the re-export chase exists for.
+    std::fs::create_dir_all(repo.join("testcase")).unwrap();
+    std::fs::write(repo.join("testcase/__init__.py"), "from .sub import Mid\n").unwrap();
+    std::fs::write(
+        repo.join("testcase/sub.py"),
+        "class Base:\n\
+         \x20   def m(self):\n\
+         \x20       return 'qbase'\n\
+         class Mid(Base):\n\
+         \x20   pass\n",
+    )
+    .unwrap();
+    // Package `twins`: same-named `Twin` in two submodules, but the
+    // `__init__.py` binds only the left one; `Ghost` lives in
+    // `right.py` with no re-export at all.
+    std::fs::create_dir_all(repo.join("twins")).unwrap();
+    std::fs::create_dir_all(repo.join("tryexcept")).unwrap();
+    std::fs::create_dir_all(repo.join("aliased")).unwrap();
+    std::fs::create_dir_all(repo.join("modbind")).unwrap();
+    std::fs::create_dir_all(repo.join("double")).unwrap();
+    std::fs::write(repo.join("twins/__init__.py"), "from .left import Twin\n").unwrap();
+    std::fs::write(
+        repo.join("twins/left.py"),
+        "class Twin:\n\x20   def m(self):\n\x20       return 'left'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("twins/right.py"),
+        "class Twin:\n\
+         \x20   def m(self):\n\
+         \x20       return 'right'\n\
+         class Ghost:\n\
+         \x20   def m(self):\n\
+         \x20       return 'ghost'\n",
+    )
+    .unwrap();
+    // Package `tryexcept`: the `zoneinfo` shape — `try`/`except` binding
+    // `K` to two different sources poisons the name, so nothing
+    // is recorded for it.
+    std::fs::write(
+        repo.join("tryexcept/__init__.py"),
+        "try:\n\
+         \x20   from ._tryexcept_a import K\n\
+         except ImportError:\n\
+         \x20   from ._tryexcept_b import K\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tryexcept/_tryexcept_a.py"),
+        "class K:\n\x20   def m(self):\n\x20       return 'a'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tryexcept/_tryexcept_b.py"),
+        "class K:\n\x20   def m(self):\n\x20       return 'b'\n",
+    )
+    .unwrap();
+    // Package `aliased`: an aliased re-export binds the local name.
+    std::fs::write(
+        repo.join("aliased/__init__.py"),
+        "from .real import Actual as Shown\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("aliased/real.py"),
+        "class Actual:\n\x20   def m(self):\n\x20       return 'actual'\n",
+    )
+    .unwrap();
+    // Package `modbind`: `from . import sub` binds a module, never a
+    // member, so it records nothing chasable.
+    std::fs::write(repo.join("modbind/__init__.py"), "from . import sub\n").unwrap();
+    std::fs::write(
+        repo.join("modbind/sub.py"),
+        "class Thing:\n\x20   def m(self):\n\x20       return 'thing'\n",
+    )
+    .unwrap();
+    // Package `double`: two UNCONDITIONAL bindings of one name to two
+    // sources — the singleton rule's core case (the poison test
+    // covers the conditional try/except shape).
+    std::fs::write(
+        repo.join("double/__init__.py"),
+        "from ._double_a import J\nfrom ._double_b import J\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("double/_double_a.py"),
+        "class J:\n\x20   def m(self):\n\x20       return 'a'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("double/_double_b.py"),
+        "class J:\n\x20   def m(self):\n\x20       return 'b'\n",
+    )
+    .unwrap();
     // Twin modules for the mapping tie: `mid.O` addresses both,
     // and neither file outranks the other.
     std::fs::write(
@@ -134,6 +229,57 @@ fn write_fixture(repo: &Path) {
          \x20   class Other(M):\n\
          \x20       def go_nested(self):\n\
          \x20           return self.m()\n\
+         class ReexportUser(testcase.Mid):\n\
+         \x20   def go_reexport(self):\n\
+         \x20       return self.m()\n\
+         class TwinUser(twins.Twin):\n\
+         \x20   def go_twin(self):\n\
+         \x20       return self.m()\n\
+         class GhostUser(twins.Ghost):\n\
+         \x20   def go_ghost(self):\n\
+         \x20       return self.m()\n\
+         class PoisonUser(tryexcept.K):\n\
+         \x20   def go_poison(self):\n\
+         \x20       return self.m()\n\
+         class AliasUser(aliased.Shown):\n\
+         \x20   def go_alias(self):\n\
+         \x20       return self.m()\n\
+         class ModuleUser(modbind.sub):\n\
+         \x20   def go_module(self):\n\
+         \x20       return self.m()\n\
+         class DoubleBoundUser(double.J):\n\
+         \x20   def go_double(self):\n\
+         \x20       return self.m()\n\
+         class AssignBase:\n\
+         \x20   def m(self):\n\
+         \x20       return 'assignbase'\n\
+         class AssignChild(AssignBase):\n\
+         \x20   m = 42\n\
+         \x20   def go_assign(self):\n\
+         \x20       return self.m()\n\
+         class Both:\n\
+         \x20   def m(self):\n\
+         \x20       return 1\n\
+         \x20   m = 2\n\
+         \x20   def go_both(self):\n\
+         \x20       return self.m()\n\
+         class RealK:\n\
+         \x20   def m(self):\n\
+         \x20       return 'k'\n\
+         class ScanBase:\n\
+         \x20   def m(self):\n\
+         \x20       return 'scanbase'\n\
+         class ScanMid(ScanBase):\n\
+         \x20   m = 7\n\
+         class ScanUser(ScanMid):\n\
+         \x20   def go_scan(self):\n\
+         \x20       return self.m()\n\
+         class Mixed(BareX, RealK):\n\
+         \x20   def go_mixed(self):\n\
+         \x20       return self.m()\n\
+         class Mixed2(RealK, BareX):\n\
+         \x20   def go_mixed2(self):\n\
+         \x20       return self.m()\n\
          import helper_mod\n\
          class UsesHelper:\n\
          \x20   def __init__(self):\n\
@@ -634,7 +780,7 @@ async fn unexpanded_tail_stops_scan() {
     stale.extractor_version = stale
         .extractor_version
         .clone()
-        .map(|version| version.replace("+da.3", "+da.2"));
+        .map(|version| version.replace("+da.4", "+da.3"));
     db.mark_files_processed(records).await.unwrap();
     let resolution = resolve(
         &db,
@@ -782,7 +928,7 @@ async fn stale_owner_falls_through_to_bare() {
     stale.extractor_version = stale
         .extractor_version
         .clone()
-        .map(|version| version.replace("+da.3", "+da.2"));
+        .map(|version| version.replace("+da.4", "+da.3"));
     db.mark_files_processed(records).await.unwrap();
     let resolution = resolve(
         &db,
@@ -869,5 +1015,319 @@ async fn cross_file_tie_stops_unknown() {
     assert!(
         matches!(resolution, CalleeResolution::Unresolved),
         "tie must stop, not twin-answer: {resolution:?}"
+    );
+}
+
+/// A package re-export resolves through the `__init__.py`:
+/// `testcase.Mid` means the class `Mid` in `testcase/sub.py`, and the walk
+/// continues through `Mid`'s own bases to `Base.m`.
+#[tokio::test]
+async fn reexport_chase_resolves_through_package_init() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_reexport",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.ReexportUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert_eq!(
+        resolved_primary(&resolution),
+        ("m", Some("testcase.sub.Base")),
+        "{resolution:?}"
+    );
+}
+
+/// Two submodules define `Twin`, but the `__init__.py` binds only
+/// the left one: the chase follows the binding, it does not tie.
+/// (A double-bound name is the poison pin below, not this one.)
+#[tokio::test]
+async fn reexport_tie_selects_bound_source() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_twin",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.TwinUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert_eq!(
+        resolved_primary(&resolution),
+        ("m", Some("twins.left.Twin")),
+        "{resolution:?}"
+    );
+}
+
+/// No re-export, no chase: `Ghost` lives in `twins/right.py` with no
+/// `__init__.py` binding, so `twins.Ghost` is an unclassified gap.
+#[tokio::test]
+async fn reexport_absent_stays_unresolved() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_ghost",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.GhostUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "unbound package member must stay unknown: {resolution:?}"
+    );
+}
+
+/// The `zoneinfo` shape: `try`/`except` binding `K` to two
+/// different sources poisons the name — one binding or nothing
+/// was seen, so the walk records nothing and stays unknown.
+#[tokio::test]
+async fn reexport_double_bound_poison_stays_unresolved() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_poison",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.PoisonUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "double-bound re-export must stay unknown: {resolution:?}"
+    );
+}
+
+/// An aliased re-export chases under the local name to the source
+/// member: `aliased.Shown` is `Actual` in `aliased/real.py`.
+#[tokio::test]
+async fn reexport_alias_chases_source_name() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_alias",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.AliasUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert_eq!(
+        resolved_primary(&resolution),
+        ("m", Some("aliased.real.Actual")),
+        "{resolution:?}"
+    );
+}
+
+/// `from . import sub` binds a module, never a member: `modbind.sub`
+/// chases nothing and stays unknown.
+#[tokio::test]
+async fn reexport_module_binding_chases_nothing() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_module",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.ModuleUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "module binding must chase nothing: {resolution:?}"
+    );
+}
+
+/// A stale `__init__.py` (no re-export rows at this revision)
+/// falls back to today's behavior: `testcase.Mid` is an unclassified
+/// gap, exactly as before the chase existed.
+#[tokio::test]
+async fn reexport_stale_init_falls_back() {
+    let (_dir, db, sha) = index_fixture().await;
+    let mut records = db.get_all_processed_files().await.unwrap();
+    let stale = records
+        .iter_mut()
+        .find(|record| record.file.ends_with("testcase/__init__.py"))
+        .expect("testcase/__init__.py recorded");
+    stale.extractor_version = stale
+        .extractor_version
+        .clone()
+        .map(|version| version.replace("+da.4", "+da.3"));
+    db.mark_files_processed(records).await.unwrap();
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_reexport",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.ReexportUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "stale init must fall back to unknown: {resolution:?}"
+    );
+}
+
+/// The `charmap` shape: `AssignChild` binds `m` by assignment, so
+/// the runtime winner lives there unnamed — the scan stops opaque
+/// instead of answering the ancestor the functions rows name.
+#[tokio::test]
+async fn assignment_blocks_scan_to_ancestor() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_assign",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.AssignChild".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "assignment-bound member must stop the scan: {resolution:?}"
+    );
+}
+
+/// A `def` beside an assignment of the same name is unorderable
+/// from rows: the owner hit is poisoned to unknown rather than
+/// trusted.
+#[tokio::test]
+async fn assignment_beside_def_poisons_owner_hit() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_both",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.Both".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "def+assignment must poison the hit: {resolution:?}"
+    );
+}
+
+/// The marker-identity shape: `Mixed(BareX, RealK)` holds a bare
+/// gap AHEAD of a known class. The unknown `BareX` precedes
+/// `RealK` at runtime too, so the scan stops at the gap unknown —
+/// resolving past it would misprove whenever the unknown base
+/// defines the member. (With unit markers this deadlocks into a
+/// phantom conflict instead; same outcome, worse terminal — the
+/// merge unit pins the ordering.)
+#[tokio::test]
+async fn distinct_gap_ahead_of_known_stops() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_mixed",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.Mixed".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "gap ahead of the definer must stop: {resolution:?}"
+    );
+}
+
+/// The same shape gap-LAST resolves: `Mixed2(RealK, BareX)` finds
+/// `RealK.m` before any gap stops the scan.
+#[tokio::test]
+async fn distinct_gap_after_known_resolves() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_mixed2",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.Mixed2".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert_eq!(
+        resolved_primary(&resolution),
+        ("m", Some("shapes.RealK")),
+        "{resolution:?}"
+    );
+}
+
+/// Two unconditional bindings of one name to two sources: the
+/// singleton rule files nothing, so the chase stays unknown.
+/// (The poison test covers the conditional try/except shape; this one
+/// is the rule's core case.)
+#[tokio::test]
+async fn reexport_double_bound_unconditional_stays_unresolved() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_double",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.DoubleBoundUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "double-bound re-export must stay unknown: {resolution:?}"
+    );
+}
+
+/// An assignment on a mid-chain ancestor stops the scan: `ScanMid`
+/// binds `m`, so the runtime winner lives there unnamed — never
+/// the `ScanBase.m` the functions rows name past it.
+#[tokio::test]
+async fn assignment_mid_chain_blocks_scan_to_base() {
+    let (_dir, db, sha) = index_fixture().await;
+    let resolution = resolve(
+        &db,
+        &sha,
+        "go_scan",
+        CallEdge::Tagged {
+            call: "m".to_string(),
+            owner: "shapes.ScanUser".to_string(),
+        },
+        Context::Any,
+    )
+    .await;
+    assert!(
+        matches!(resolution, CalleeResolution::Unresolved),
+        "mid-chain assignment must stop the scan: {resolution:?}"
     );
 }

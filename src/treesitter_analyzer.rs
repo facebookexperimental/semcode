@@ -9,8 +9,8 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 use crate::types::{
     bare_use_site_target, AccessKind, ArgumentFunction, BaseClass, CallEdge, DataAccess,
     DispatchKind, DispatchSite, FieldInfo, FileInclude, FunctionInfo, GlobalTypeRegistry,
-    GlobalVariable, MacroParams, ParameterInfo, ReceiverForm, Registration, RegistrationKind,
-    TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
+    GlobalVariable, MacroParams, ParameterInfo, PythonClassAttr, PythonReexport, ReceiverForm,
+    Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
 };
 // TemporaryCallRelationship import removed - call relationships are now embedded in function JSON columns
 use crate::hash::compute_file_hash;
@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 3;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 4;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -313,6 +313,13 @@ pub struct FileAnalysis {
     pub includes: Vec<FileInclude>,
     /// Direct base classes each class names, as written.
     pub base_classes: Vec<BaseClass>,
+    /// Package re-exports each `__init__.py` proves (`from .sub
+    /// import Name`): the MRO walk chases these one hop.
+    pub python_reexports: Vec<PythonReexport>,
+    /// Class-body names bound by assignment rather than `def`:
+    /// the MRO scan stops opaque at these instead of walking
+    /// past them to an ancestor.
+    pub python_class_attrs: Vec<PythonClassAttr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -863,6 +870,11 @@ struct Table {
 /// against the cost of indexing the tree at all -- so this is set where
 /// recovery stops finding rather than where the returns thin out.
 const HEAL_ROUND_CAP: usize = 4;
+
+/// Bound re-export name -> (distinct (source module, source name)
+/// pairs, seen at module top level). The map shape is load-bearing:
+/// a name with two sources poisons, so it is named once, here.
+type PythonReexportBindings = HashMap<String, (HashSet<(String, String)>, bool)>;
 
 impl TreeSitterAnalyzer {
     pub fn new() -> Result<Self> {
@@ -2212,6 +2224,8 @@ impl TreeSitterAnalyzer {
                 globals: Vec::new(),
                 includes: Vec::new(),
                 base_classes: Vec::new(),
+                python_reexports: Vec::new(),
+                python_class_attrs: Vec::new(),
             });
         }
 
@@ -2242,6 +2256,8 @@ impl TreeSitterAnalyzer {
             mut unresolved_edges,
             globals,
             base_classes,
+            python_reexports,
+            python_class_attrs,
             // The field-expression walk fills this, not extraction.
             data_accesses: _,
             includes,
@@ -2336,6 +2352,8 @@ impl TreeSitterAnalyzer {
             globals,
             includes,
             base_classes,
+            python_reexports,
+            python_class_attrs,
         })
     }
 
@@ -2967,6 +2985,19 @@ impl TreeSitterAnalyzer {
                 file_path,
                 git_hash,
                 source_root,
+                language,
+            ),
+            python_reexports: Self::python_reexports(
+                tree.root_node(),
+                source_code,
+                &self.make_relative_path(file_path, source_root),
+                git_hash,
+            ),
+            python_class_attrs: Self::python_class_attrs(
+                tree.root_node(),
+                source_code,
+                &self.make_relative_path(file_path, source_root),
+                git_hash,
                 language,
             ),
         })
@@ -9116,6 +9147,432 @@ impl TreeSitterAnalyzer {
             true
         };
         preorder_prune(root, &mut visit);
+    }
+
+    /// Package re-exports: what an `__init__.py` binds through
+    /// relative from-imports (`from .case import TestCase` inside
+    /// `unittest/__init__.py` records `unittest.TestCase ->
+    /// unittest.case.TestCase`). Only what the file proves:
+    /// relative from-imports only (an absolute `from other import
+    /// N` never chases — the spelled module resolves normally, and
+    /// records nothing here); `from . import sub` binds a module,
+    /// not a member, and records nothing; a star voids its
+    /// statement. One row per bound name, and only when every
+    /// binding of the name in the file names the same source: a
+    /// try/except pair naming two sources (or any def, class, or
+    /// other assignment of the name) poisons that name — other
+    /// names are unaffected. At least one binding must sit at
+    /// module top level outside any `if`/`try` (a
+    /// `TYPE_CHECKING`-only import never binds at runtime).
+    /// Function-local imports never count.
+    fn python_reexports(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+    ) -> Vec<PythonReexport> {
+        if !relative_path.ends_with("__init__.py") {
+            return Vec::new();
+        }
+        let module = Self::python_module_of(relative_path).join(".");
+        // Bound name -> (distinct sources, seen unconditional).
+        let mut bindings: PythonReexportBindings = HashMap::new();
+        let mut cursor = root.walk();
+        for child in root.named_children(&mut cursor) {
+            Self::reexport_visit(child, source, &module, true, &mut bindings);
+        }
+        let mut rows = Vec::new();
+        for (name, (sources, unconditional)) in bindings {
+            if sources.len() != 1 || !unconditional {
+                continue;
+            }
+            let (source_module, source_name) =
+                sources.into_iter().next().expect("checked singleton");
+            rows.push(PythonReexport {
+                module: module.clone(),
+                name,
+                source_module,
+                source_name,
+                file_path: relative_path.to_string(),
+                git_file_hash: git_hash.to_string(),
+            });
+        }
+        rows
+    }
+
+    /// One subtree of the re-export walk: `unconditional` holds
+    /// only for direct children of the module. Function and class
+    /// bodies prune (their imports bind locally, never the
+    /// package); everything else recurses conditional.
+    fn reexport_visit(
+        node: tree_sitter::Node,
+        source: &str,
+        module: &str,
+        unconditional: bool,
+        bindings: &mut PythonReexportBindings,
+    ) {
+        match node.kind() {
+            "import_from_statement" => {
+                Self::record_reexport_stmt(node, source, module, unconditional, bindings);
+            }
+            "function_definition" | "class_definition" | "lambda" => {}
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::reexport_visit(child, source, module, false, bindings);
+                }
+            }
+        }
+    }
+
+    /// File one from-import statement's bindings: (bound local,
+    /// source member) pairs against the resolved source module.
+    /// Anything unresolvable voids the statement, never the file.
+    fn record_reexport_stmt(
+        stmt: tree_sitter::Node,
+        source: &str,
+        module: &str,
+        unconditional: bool,
+        bindings: &mut PythonReexportBindings,
+    ) {
+        let Some(module_name) = stmt.child_by_field_name("module_name") else {
+            // `from . import sub`: a module binding, not a member.
+            return;
+        };
+        let text = source[module_name.byte_range()].trim();
+        let level = text.len() - text.trim_start_matches('.').len();
+        if level == 0 {
+            // Absolute imports resolve through the spelled module
+            // itself; they never chase and record nothing here.
+            return;
+        }
+        let rest = text.trim_start_matches('.');
+        if rest.is_empty() {
+            return;
+        }
+        // This file is an `__init__.py`, so its module IS the
+        // package; deeper levels climb past it.
+        let mut package: Vec<&str> = module.split('.').collect();
+        if package.len() < level {
+            return;
+        }
+        package.truncate(package.len() - (level - 1));
+        let source_module = format!("{}.{rest}", package.join("."));
+        let module_id = module_name.id();
+        let mut cursor = stmt.walk();
+        let mut names: Vec<(String, String)> = Vec::new();
+        for child in stmt.children(&mut cursor) {
+            if child.id() == module_id {
+                continue;
+            }
+            match child.kind() {
+                "dotted_name" => {
+                    let name = source[child.byte_range()].trim().to_string();
+                    if !name.is_empty() && !name.contains('.') {
+                        names.push((name.clone(), name));
+                    }
+                }
+                "aliased_import" => {
+                    // No field names here (`dotted_name`, `as`,
+                    // `identifier`): the source is the first named
+                    // child, the bound local the last.
+                    let mut inner = child.walk();
+                    let named: Vec<tree_sitter::Node> = child.named_children(&mut inner).collect();
+                    let (source_node, local_node) = match named.as_slice() {
+                        [source, local] => (*source, *local),
+                        [single] => (*single, *single),
+                        _ => continue,
+                    };
+                    let name = source[source_node.byte_range()].trim().to_string();
+                    let alias = source[local_node.byte_range()].trim().to_string();
+                    if name.is_empty() || alias.is_empty() || name.contains('.') {
+                        continue;
+                    }
+                    names.push((alias, name));
+                }
+                "wildcard_import" => return,
+                _ => {}
+            }
+        }
+        for (local, name) in names {
+            let entry = bindings
+                .entry(local)
+                .or_insert_with(|| (HashSet::new(), false));
+            entry.0.insert((source_module.clone(), name));
+            entry.1 |= unconditional;
+        }
+    }
+
+    /// Class-body names bound by assignment rather than `def`
+    /// (`encode = codecs.charmap_encode`). One row per
+    /// (class, name): bare-name targets only (`self.x = ...`
+    /// binds the instance, not the class); bare annotations bind
+    /// nothing and file nothing; nested class names bind (a
+    /// shadowing nested class wins over an inherited `def` like
+    /// any assignment). The walk prunes nested function and
+    /// lambda bodies (locals) and nested class bodies (their own
+    /// class rows), but not decorators, defaults, or loop bodies:
+    /// those execute in class scope. Recording is inclusive —
+    /// conditionals count — since an extra name only ever turns
+    /// a resolution honest-Unresolved, never misproved. Residual:
+    /// `with ... as` bindings and `global`-redirected writes.
+    fn python_class_attrs(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+        language: Language,
+    ) -> Vec<PythonClassAttr> {
+        if language != Language::Python {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "class_definition" {
+                return true;
+            }
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier")
+            else {
+                return true;
+            };
+            let qualifier =
+                Self::owner_qualifier(Language::Python, Some(node), source, relative_path);
+            let name = source[name.byte_range()].trim();
+            let child =
+                qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}.{name}"));
+            if let Some(body) = node.child_by_field_name("body") {
+                Self::record_class_body_attrs(
+                    body,
+                    source,
+                    &child,
+                    relative_path,
+                    git_hash,
+                    &mut rows,
+                );
+            }
+            true
+        };
+        preorder_prune(root, &mut visit);
+        rows
+    }
+
+    /// One class body (or any statement inside it): file the names
+    /// this scope binds into the class namespace.
+    fn push_class_attr(
+        rows: &mut Vec<PythonClassAttr>,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+        name: &str,
+    ) {
+        if !name.is_empty() {
+            rows.push(PythonClassAttr {
+                class_dotted: child.to_string(),
+                name: name.to_string(),
+                file_path: relative_path.to_string(),
+                git_file_hash: git_hash.to_string(),
+            });
+        }
+    }
+
+    /// One class body (or any statement inside it): file the names
+    /// this scope binds into the class namespace.
+    fn record_class_body_attrs(
+        node: tree_sitter::Node,
+        source: &str,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+        rows: &mut Vec<PythonClassAttr>,
+    ) {
+        // Fields are matched by id, never by kind: `left` names a
+        // field, and no node kind spells it.
+        let left_id =
+            |node: tree_sitter::Node| node.child_by_field_name("left").map(|left| left.id());
+        match node.kind() {
+            "function_definition" | "lambda" => {
+                // Bodies bind locals; decorators and defaults
+                // execute in class scope and may bind (walrus).
+                let body = node.child_by_field_name("body").map(|body| body.id());
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == body {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "class_definition" => {
+                // The nested name binds here; its body is its own
+                // class's row, but its decorators execute here.
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .filter(|name| name.kind() == "identifier")
+                {
+                    Self::push_class_attr(
+                        rows,
+                        child,
+                        relative_path,
+                        git_hash,
+                        source[name.byte_range()].trim(),
+                    );
+                }
+                let skip = [
+                    node.child_by_field_name("name").map(|node| node.id()),
+                    node.child_by_field_name("superclasses")
+                        .map(|node| node.id()),
+                    node.child_by_field_name("body").map(|node| node.id()),
+                ];
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if skip.contains(&Some(kid.id())) {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "assignment" => {
+                // No `right` means a bare annotation (`x: int`),
+                // which binds nothing.
+                if node.child_by_field_name("right").is_none() {
+                    return;
+                }
+                let skip = left_id(node);
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::collect_target_names(left, source, rows, child, relative_path, git_hash);
+                }
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == skip {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "augmented_assignment" | "for_statement" => {
+                let skip = left_id(node);
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::collect_target_names(left, source, rows, child, relative_path, git_hash);
+                }
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == skip {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "named_expression" => {
+                // `y := 5`: the bound name is the first named
+                // child when it is an identifier; the value may
+                // bind more (nested walrus).
+                let mut cursor = node.walk();
+                let mut first = true;
+                for kid in node.named_children(&mut cursor) {
+                    if first && kid.kind() == "identifier" {
+                        Self::push_class_attr(
+                            rows,
+                            child,
+                            relative_path,
+                            git_hash,
+                            source[kid.byte_range()].trim(),
+                        );
+                    } else {
+                        Self::record_class_body_attrs(
+                            kid,
+                            source,
+                            child,
+                            relative_path,
+                            git_hash,
+                            rows,
+                        );
+                    }
+                    first = false;
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bare names a binding target binds: identifiers, straight
+    /// through tuples, lists, and splats. Anything else
+    /// (attributes, subscripts, calls) binds no class name.
+    /// Note: tree-sitter names tuple/list patterns by their
+    /// expression kinds here, so both spellings are accepted.
+    fn collect_target_names(
+        target: tree_sitter::Node,
+        source: &str,
+        rows: &mut Vec<PythonClassAttr>,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+    ) {
+        match target.kind() {
+            "identifier" => Self::push_class_attr(
+                rows,
+                child,
+                relative_path,
+                git_hash,
+                source[target.byte_range()].trim(),
+            ),
+            "tuple"
+            | "list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "pattern_list"
+            | "parenthesized_expression"
+            | "starred_expression"
+            | "list_splat_pattern"
+            | "list_splat" => {
+                let mut cursor = target.walk();
+                for kid in target.named_children(&mut cursor) {
+                    Self::collect_target_names(kid, source, rows, child, relative_path, git_hash);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn extract_types(
@@ -17364,6 +17821,123 @@ mod leading_comment_tests {
         assert_eq!(
             LeadingComments::new(source, comments).leading_at(6),
             vec![doc],
+        );
+    }
+
+    fn reexports_of(source: &str) -> Vec<(String, String, String, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        TreeSitterAnalyzer::python_reexports(tree.root_node(), source, "pkg/__init__.py", "h")
+            .into_iter()
+            .map(|row| (row.module, row.name, row.source_module, row.source_name))
+            .collect()
+    }
+
+    #[test]
+    fn reexport_shapes_file_singleton_bindings_only() {
+        assert_eq!(
+            reexports_of("from .sub import Mid\n"),
+            vec![(
+                "pkg".to_string(),
+                "Mid".to_string(),
+                "pkg.sub".to_string(),
+                "Mid".to_string()
+            )]
+        );
+        assert_eq!(
+            reexports_of("from .real import Actual as Shown\n"),
+            vec![(
+                "pkg".to_string(),
+                "Shown".to_string(),
+                "pkg.real".to_string(),
+                "Actual".to_string()
+            )]
+        );
+        // Two sources poison the name; absolute, star, module
+        // bindings, and conditional-only bindings file nothing.
+        assert!(reexports_of(
+            "try:\n    from ._q3a import K\nexcept ImportError:\n    from ._q3b import K\n"
+        )
+        .is_empty());
+        assert!(reexports_of("from os import path\n").is_empty());
+        assert!(reexports_of("from .sub import *\n").is_empty());
+        assert!(reexports_of("from . import sub\n").is_empty());
+        assert!(reexports_of("if X:\n    from .sub import Mid\n").is_empty());
+        // Same source twice (unconditional + guarded) still binds:
+        // one distinct source is what counts, not one statement.
+        assert_eq!(
+            reexports_of(
+                "from .sub import Mid\ntry:\n    from .sub import Mid\nexcept ImportError:\n    pass\n"
+            ),
+            vec![(
+                "pkg".to_string(),
+                "Mid".to_string(),
+                "pkg.sub".to_string(),
+                "Mid".to_string()
+            )]
+        );
+    }
+
+    fn attrs_of(source: &str) -> Vec<(String, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut rows: Vec<(String, String)> = TreeSitterAnalyzer::python_class_attrs(
+            tree.root_node(),
+            source,
+            "shapes.py",
+            "h",
+            Language::Python,
+        )
+        .into_iter()
+        .map(|row| (row.class_dotted, row.name))
+        .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Class-body assignment extraction: plain, annotated-with-
+    /// value, augmented, tuple, walrus, loop targets, and nested
+    /// class names file; bare annotations, `def`s, instance
+    /// attributes, and nested function locals do not.
+    #[test]
+    fn class_attrs_file_class_namespace_bindings_only() {
+        assert_eq!(
+            attrs_of("class C:\n    x = 1\n    y: int = 2\n    z += 3\n    a, b = 4, 5\n"),
+            vec![
+                ("shapes.C".to_string(), "a".to_string()),
+                ("shapes.C".to_string(), "b".to_string()),
+                ("shapes.C".to_string(), "x".to_string()),
+                ("shapes.C".to_string(), "y".to_string()),
+                ("shapes.C".to_string(), "z".to_string()),
+            ]
+        );
+        // Bare annotation binds nothing; `def` is a function row;
+        // `self.q` binds the instance; nested locals stay local.
+        assert!(
+            attrs_of(
+                "class C:\n    x: int\n    def m(self):\n        y = 1\n    def n(self):\n        self.q = 2\n"
+            )
+            .is_empty()
+        );
+        // Nested class names bind here; walrus and loop targets
+        // bind; owner mapping is dotted for nested classes.
+        assert_eq!(
+            attrs_of(
+                "class C:\n    class Inner:\n        v = 1\n    for i in range(3):\n        pass\n    v = (w := 5)\n"
+            ),
+            vec![
+                ("shapes.C".to_string(), "Inner".to_string()),
+                ("shapes.C".to_string(), "i".to_string()),
+                ("shapes.C".to_string(), "v".to_string()),
+                ("shapes.C".to_string(), "w".to_string()),
+                ("shapes.C.Inner".to_string(), "v".to_string()),
+            ]
         );
     }
 
