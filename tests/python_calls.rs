@@ -4501,3 +4501,155 @@ fn file_scope_annotation_read_belongs_to_def() {
     assert_eq!(dispatch[0].caller_name, "f", "{dispatch:?}");
     assert_eq!(dispatch[0].member, "T", "{dispatch:?}");
 }
+
+/// R5c-1 characterization: class aliases carry no construction
+/// proof today. The fixture reuses one real `__init__` and `m` so
+/// the negatives cannot pass vacuously.
+const ALIAS_FIXTURE: &str = "class Widget:\n\
+ \x20   def __init__(self):\n\
+ \x20       pass\n\
+ \x20   def m(self):\n\
+ \x20       pass\n\
+ class Gadget:\n\
+ \x20   def __init__(self):\n\
+ \x20       pass\n\
+ \x20   def m(self):\n\
+ \x20       pass\n";
+
+fn alias_src(tail: &str) -> String {
+    [ALIAS_FIXTURE, tail].concat()
+}
+
+/// An unconditional alias still calls by its own name: the whole
+/// edge list is exactly the as-written call, with no initializer
+/// edge beside it.
+#[test]
+fn alias_call_keeps_bare_name_only() {
+    let functions = functions_of_py(&alias_src(
+        "def f():\n\x20   Other = Widget\n\x20   Other()\n",
+    ));
+    assert_eq!(
+        calls_of(&functions, "f"),
+        &[CallEdge::Plain("C2".to_string())]
+    );
+}
+
+/// Construction through an alias leaves the receiver untyped: the
+/// alias call and the downstream use are pinned separately.
+#[test]
+fn alias_built_receiver_stays_untyped() {
+    let (functions, dispatch, _) = sites_of_py(&alias_src(
+        "def f():\n\x20   Other = Widget\n\x20   x = Other()\n\x20   x.m()\n",
+    ));
+    assert!(has_plain(calls_of(&functions, "f"), "Other"));
+    let rows: Vec<_> = dispatch
+        .iter()
+        .filter(|site| site.member == "m" && site.caller_name == "f")
+        .collect();
+    assert_eq!(rows.len(), 1, "{dispatch:?}");
+    assert_eq!(rows[0].receiver_type, None, "{dispatch:?}");
+}
+
+/// A same-file alias does not type the member call either.
+#[test]
+fn same_file_alias_member_call_stays_untyped() {
+    let functions = functions_of_py(&alias_src(
+        "def f():\n\x20   Other = Widget\n\x20   Other.m()\n",
+    ));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// An imported alias already types the member call through the
+/// import binding: the asymmetry with the same-file case is pinned
+/// as existing behavior.
+#[test]
+fn imported_alias_member_call_types_through_import() {
+    let functions = functions_of_py(
+        "from pkg import Widget\ndef f():\n\x20   Other = Widget\n\x20   Other.m()\n",
+    );
+    assert_eq!(tagged(calls_of(&functions, "f"), "m"), vec!["pkg.Widget"]);
+}
+
+/// Conditional, rebound, and same-value-duplicate bindings all
+/// file no initializer edge and leave the receiver untyped. The
+/// conditional uses a single write so the case tests
+/// conditionality independently of multiple writes; each case
+/// drives a use so the untyped row must exist, not merely be
+/// absent.
+#[test]
+fn ambiguous_alias_bindings_prove_nothing() {
+    for (label, body) in [
+        (
+            "conditional",
+            "def f(flag):\n\
+             \x20   if flag:\n\
+             \x20       B = Widget\n\
+             \x20   B()\n\
+             \x20   b = B()\n\
+             \x20   b.m()\n",
+        ),
+        (
+            "rebound",
+            "def f():\n\
+             \x20   B = Widget\n\
+             \x20   B = Gadget\n\
+             \x20   B()\n\
+             \x20   b = B()\n\
+             \x20   b.m()\n",
+        ),
+        (
+            "duplicate",
+            "def f():\n\
+             \x20   E = Widget\n\
+             \x20   E = Widget\n\
+             \x20   E()\n\
+             \x20   e = E()\n\
+             \x20   e.m()\n",
+        ),
+    ] {
+        let (functions, dispatch, _) = sites_of_py(&alias_src(body));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "__init__").is_empty(), "{label}");
+        assert!(tagged(calls, "m").is_empty(), "{label}");
+        let rows: Vec<_> = dispatch
+            .iter()
+            .filter(|site| site.member == "m" && site.caller_name == "f")
+            .collect();
+        assert_eq!(rows.len(), 1, "{label}: {dispatch:?}");
+        assert_eq!(rows[0].receiver_type, None, "{label}: {dispatch:?}");
+    }
+}
+
+/// Positive control: direct construction proves both `__init__`
+/// and the member receiver, so the negatives above are meaningful.
+#[test]
+fn direct_construction_proves_init_and_receiver() {
+    let (functions, dispatch, _) =
+        sites_of_py(&alias_src("def f():\n\x20   x = Widget()\n\x20   x.m()\n"));
+    let calls = calls_of(&functions, "f");
+    assert!(!tagged(calls, "__init__").is_empty());
+    assert_eq!(tagged(calls, "m"), vec!["test.Widget".to_string()]);
+    assert!(
+        dispatch.iter().all(|site| site.member != "m"),
+        "{dispatch:?}"
+    );
+}
+
+/// At module scope the alias receiver is untyped, and a module
+/// alias call files no row at all (no file-scope plain call files
+/// a row before R5d-2).
+#[test]
+fn module_alias_shapes_match_plain_call_rules() {
+    let (_, dispatch, _) = sites_of_py(&alias_src("Other = Widget\nx = Other()\nx.m()\n"));
+    let rows: Vec<_> = dispatch.iter().filter(|site| site.member == "m").collect();
+    assert_eq!(rows.len(), 1, "{dispatch:?}");
+    assert_eq!(rows[0].caller_name, "", "{dispatch:?}");
+    assert_eq!(rows[0].receiver_type, None, "{dispatch:?}");
+    let (functions, dispatch, unresolved) = sites_of_py(&alias_src("Other = Widget\nOther()\n"));
+    assert!(
+        functions.iter().all(|(_, calls)| calls.is_empty()),
+        "{functions:?}"
+    );
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
