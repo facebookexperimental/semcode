@@ -4373,3 +4373,131 @@ fn global_write_after_import_poisons() {
     );
     assert!(tagged(calls_of(&functions, "f"), "listdir").is_empty());
 }
+
+/// R5d-1 characterization: file-scope call homes. Plan v7 unanimous.
+/// No behavior change: these pins record what the extractor files
+/// today so R5d-2's flips show in its diff.
+type FileScopeSites = (
+    Vec<(String, Vec<CallEdge>)>,
+    Vec<semcode::DispatchSite>,
+    Vec<semcode::UnresolvedEdge>,
+);
+
+fn sites_of_py(source: &str) -> FileScopeSites {
+    let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+    let out = analyzer
+        .analyze_source_with_metadata(source, Path::new("test.py"), "testhash", None)
+        .unwrap();
+    let functions = out
+        .functions
+        .into_iter()
+        .map(|f| (f.name, f.calls.unwrap_or_default()))
+        .collect();
+    (functions, out.dispatch_sites, out.unresolved_edges)
+}
+
+/// A plain call outside any function files nothing anywhere: module
+/// top level, `__main__` guard body, and class suite are one rule.
+/// R5d-2 flips the bare calls to `module_bare` rows.
+#[test]
+fn file_scope_plain_calls_file_no_rows() {
+    for source in [
+        "def main():\n\x20   pass\nmain()\n",
+        "def main():\n\x20   pass\nif __name__ == \"__main__\":\n\x20   main()\n",
+        "def helper():\n\x20   pass\nclass K:\n\x20   x = helper()\n",
+    ] {
+        let (functions, dispatch, unresolved) = sites_of_py(source);
+        assert!(
+            functions.iter().all(|(_, calls)| calls.is_empty()),
+            "no function edge in {source:?}"
+        );
+        assert!(dispatch.is_empty(), "no dispatch row in {source:?}");
+        assert!(unresolved.is_empty(), "no unresolved row in {source:?}");
+    }
+}
+
+/// A module member call homes at the empty caller. The stored
+/// receiver spelling is deliberately not pinned here (F1 leak).
+#[test]
+fn file_scope_member_call_homes_empty_caller() {
+    let (_, dispatch, _) = sites_of_py("import helper\nhelper.run()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "run", "{dispatch:?}");
+    assert_eq!(dispatch[0].caller_name, "", "{dispatch:?}");
+}
+
+/// Shadowed file-scope receivers keep the module spelling: the
+/// leak R5d-2 keeps (S5 fails, `module:` stays, DB absent).
+#[test]
+fn file_scope_shadowed_receivers_keep_module_spelling() {
+    for source in [
+        "import helper\n[helper.run() for helper in hooks]\n",
+        "import helper\nf = lambda helper: helper.run()\n",
+        "import helper\nclass K:\n\x20   helper = make()\n\x20   x = helper.run()\n",
+        "helper.run()\nimport helper\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some("module:helper"),
+            "{source:?}: {dispatch:?}"
+        );
+    }
+}
+
+/// Rebinding shapes already read untyped: the row stays, the
+/// receiver does not.
+#[test]
+fn file_scope_rebinding_shapes_leave_receiver_untyped() {
+    for source in [
+        "import helper\nhelper.run()\nhelper = 3\n",
+        "import helper\nhelper.run()\ndef helper():\n\x20   pass\n",
+        "import helper\ndef f():\n\x20   global helper\n\x20   helper = 3\nhelper.run()\n",
+        "try:\n\x20   import helper\nexcept ImportError:\n\x20   import helper\nhelper.run()\n",
+        "import helper\nif x:\n\x20   import helper\nhelper.run()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(dispatch[0].receiver_type, None, "{source:?}: {dispatch:?}");
+    }
+}
+
+/// Unshadowed lambda, comprehension, and class-base heads read
+/// `module:` today; R5d-2 flips these to stripped receivers. The
+/// class case is a base expression, which runs at module scope.
+#[test]
+fn file_scope_unshadowed_sites_read_module_today() {
+    for source in [
+        "import helper\nf = lambda: helper.run()\n",
+        "import helper\n[helper.run() for x in hooks]\n",
+        "import helper\nclass K(helper.run()):\n\x20   pass\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert_eq!(dispatch.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(
+            dispatch[0].receiver_type.as_deref(),
+            Some("module:helper"),
+            "{source:?}: {dispatch:?}"
+        );
+    }
+}
+
+/// A default-argument call belongs to the def being defined: the
+/// edge files on `f`, and no file-scope row appears.
+#[test]
+fn file_scope_default_argument_call_belongs_to_def() {
+    let (functions, dispatch, _) = sites_of_py("def f(x=g()):\n\x20   pass\n");
+    assert!(has_plain(calls_of(&functions, "f"), "g"));
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// A return-annotation member read belongs to the def: the dispatch
+/// row carries the def as caller, and no file-scope row appears.
+#[test]
+fn file_scope_annotation_read_belongs_to_def() {
+    let (_, dispatch, _) = sites_of_py("def f() -> h.T():\n\x20   pass\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].caller_name, "f", "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "T", "{dispatch:?}");
+}

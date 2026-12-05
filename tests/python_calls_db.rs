@@ -350,3 +350,97 @@ fn bare_annotation_keeps_dispatch_row() {
         "{rows:?}"
     );
 }
+
+async fn index_module_scope_fixture() -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("helpermod.py"),
+        "def run():\n\
+         \x20   return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("modscope.py"),
+        "import helpermod\n\
+         helpermod.run()\n\
+         class K:\n\
+         \x20   def km(self):\n\
+         \x20       return 1\n\
+         k = K()\n\
+         k.km()\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(
+        repo,
+        &["commit", "-q", "-m", "python file-scope call fixture"],
+    );
+
+    let git_sha = git::get_git_sha(repo).unwrap().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(
+            repo.join(".semcode.db").to_str().unwrap(),
+            repo.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    db.create_tables().await.unwrap();
+    semcode::git_range::process_git_tree(
+        repo,
+        &git_sha,
+        &["py".to_string()],
+        db.clone(),
+        false,
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    (dir, db, git_sha)
+}
+
+/// R5d-1: a module-level member call is missing from callers and
+/// indirect callers. The dispatch row exists with an empty caller,
+/// but the `module:` receiver matches no definition, so neither
+/// query surfaces the site. R5d-2 inverts this pin.
+#[tokio::test]
+async fn file_scope_member_call_missing_from_callers() {
+    let (_dir, db, git_sha) = index_module_scope_fixture().await;
+    // The target resolves: the miss below is the receiver, not a
+    // missing definition.
+    let defs = db
+        .find_all_functions_git_aware("helpermod::run", &git_sha)
+        .await
+        .unwrap();
+    assert!(!defs.is_empty(), "helpermod.run must resolve");
+    // Plumbing control: a same-file typed call at module scope does
+    // surface, keyed by its site file and byte (`km` starts at 87).
+    let km = db
+        .find_indirect_callers("modscope.K::km", &git_sha)
+        .await
+        .unwrap();
+    assert!(
+        km.iter()
+            .any(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 87),
+        "positive control: {km:?}"
+    );
+    for spelling in ["helpermod::run", "run"] {
+        // Function-row callers never hold the empty-caller site.
+        let callers = db
+            .get_function_callers_git_aware(spelling, &git_sha)
+            .await
+            .unwrap();
+        assert!(callers.is_empty(), "{spelling}: {callers:?}");
+        // Stored bytes start at the member name: `run` at 27.
+        let indirect = db.find_indirect_callers(spelling, &git_sha).await.unwrap();
+        assert!(
+            !indirect
+                .iter()
+                .any(|c| c.site_file.ends_with("modscope.py") && c.site_byte_start == 27),
+            "{spelling}: {indirect:?}"
+        );
+    }
+}

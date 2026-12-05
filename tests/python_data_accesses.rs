@@ -943,3 +943,23 @@ fn import_bindings_never_type_containers() {
         );
     }
 }
+
+/// File-scope call heads: a module-level read homes at the empty caller, the same
+/// home member-call dispatch rows use.
+#[test]
+fn file_scope_read_homes_empty_caller() {
+    let accesses = accesses_of_py(
+        "class C:\n\
+         \x20   def __init__(self):\n\
+         \x20       self.x = 1\n\
+         c = C()\n\
+         c.x\n",
+    );
+    let reads = by_name(&accesses, "x");
+    assert!(
+        reads
+            .iter()
+            .any(|(kind, _, caller)| matches!(kind, AccessKind::Read) && caller.is_empty()),
+        "{reads:?}"
+    );
+}
