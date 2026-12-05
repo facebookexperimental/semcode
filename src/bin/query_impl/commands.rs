@@ -2359,15 +2359,7 @@ pub async fn handle_command(
             }
         }
         "check_health" | "health" | "check_db" => match db.check_optimization_health().await {
-            Ok((needs_optimization, message)) => {
-                println!("{}", message);
-                if needs_optimization {
-                    println!(
-                        "{}",
-                        "Run 'optimize_db' to optimize the database.".bright_black()
-                    );
-                }
-            }
+            Ok((_, message)) => println!("{}", message),
             Err(e) => {
                 println!("{} Failed to check database health: {}", "Error:".red(), e);
             }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::CallRelationship;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use colored::*;
@@ -6194,14 +6194,23 @@ impl DatabaseManager {
         Ok(())
     }
 
-    /// Check if database needs optimization based on fragment statistics
-    /// Returns (needs_optimization, diagnostic_message)
+    /// Report fragmentation and incomplete coverage of existing indices.
+    /// Returns whether maintenance is needed and a diagnostic message.
     pub async fn check_optimization_health(&self) -> Result<(bool, String)> {
+        self.check_health(true).await
+    }
+
+    /// Check the fragmentation thresholds used for automatic optimization.
+    pub async fn check_fragmentation_health(&self) -> Result<(bool, String)> {
+        self.check_health(false).await
+    }
+
+    async fn check_health(&self, check_index_coverage: bool) -> Result<(bool, String)> {
         use colored::Colorize;
 
         let table_names = self.connection.table_names().execute().await?;
-        let mut needs_optimization = false;
         let mut messages = Vec::new();
+        let mut index_messages = Vec::new();
 
         // Tables to check (prioritize the largest ones)
         let critical_tables = [
@@ -6219,102 +6228,99 @@ impl DatabaseManager {
         let mut total_fragments = 0;
         let mut total_small_fragments = 0;
 
-        for table_name in &critical_tables {
-            if !table_names.iter().any(|n| n == table_name) {
-                continue;
-            }
-
-            let table = self.connection.open_table(*table_name).execute().await?;
-
-            // Get table statistics
-            match table.stats().await {
-                Ok(stats) => {
-                    let frag_stats = &stats.fragment_stats;
-                    total_fragments += frag_stats.num_fragments;
-                    total_small_fragments += frag_stats.num_small_fragments;
-
-                    // Heuristics for when optimization is needed:
-                    // 1. More than 600 fragments triggers auto-optimization
-                    //    (LanceDB recommends <100 for optimal performance, but we use 600
-                    //     to avoid over-optimizing during incremental updates)
-                    if frag_stats.num_fragments > 600 {
-                        needs_optimization = true;
-                        messages.push(format!(
-                            "{}: {} fragments (auto-optimize threshold: 600)",
-                            table_name.yellow(),
-                            frag_stats.num_fragments.to_string().red()
-                        ));
-                    }
-
-                    // 2. More than 50% small fragments (< 100K rows each)
-                    if frag_stats.num_fragments > 0 {
-                        let small_fragment_pct = (frag_stats.num_small_fragments as f64
-                            / frag_stats.num_fragments as f64)
-                            * 100.0;
-                        if small_fragment_pct > 50.0 && frag_stats.num_small_fragments > 10 {
-                            needs_optimization = true;
-                            messages.push(format!(
-                                "{}: {:.1}% small fragments ({}/{})",
-                                table_name.yellow(),
-                                small_fragment_pct,
-                                frag_stats.num_small_fragments.to_string().red(),
-                                frag_stats.num_fragments
-                            ));
-                        }
-                    }
-
-                    // 3. Very small mean fragment size suggests many small inserts
-                    if frag_stats.lengths.mean < 1000 && stats.num_rows > 10000 {
-                        needs_optimization = true;
-                        messages.push(format!(
-                            "{}: small mean fragment size ({} rows/fragment)",
-                            table_name.yellow(),
-                            frag_stats.lengths.mean.to_string().red()
-                        ));
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to get stats for table {}: {}", table_name, e);
-                }
-            }
-        }
-
-        // Also check content shards (aggregate stats)
+        let content_shards: Vec<_> = (0..16).map(|shard| format!("content_{shard}")).collect();
         let mut content_fragments = 0;
-        let mut content_small_fragments = 0;
-        for shard in 0..16u8 {
-            let table_name = format!("content_{shard}");
-            if !table_names.iter().any(|n| n == &table_name) {
+
+        for table_name in table_names {
+            let critical = critical_tables.contains(&table_name.as_str());
+            let content_shard = content_shards.contains(&table_name);
+            if !check_index_coverage && !critical && !content_shard {
                 continue;
             }
 
             let table = self.connection.open_table(&table_name).execute().await?;
-            if let Ok(stats) = table.stats().await {
-                content_fragments += stats.fragment_stats.num_fragments;
-                content_small_fragments += stats.fragment_stats.num_small_fragments;
+            if check_index_coverage {
+                for index in table
+                    .list_indices()
+                    .await
+                    .with_context(|| format!("Failed to list indices for {table_name}"))?
+                {
+                    let name = format!("{table_name}.{}", index.name);
+                    let unindexed = index
+                        .num_unindexed_rows
+                        .with_context(|| format!("Index coverage unavailable for {name}"))?;
+                    if unindexed > 0 {
+                        let rows = if unindexed == 1 { "row" } else { "rows" };
+                        index_messages.push(format!("{name}: {unindexed} unindexed {rows}"));
+                    }
+                }
             }
-        }
 
-        if content_fragments > 0 {
-            total_fragments += content_fragments;
-            total_small_fragments += content_small_fragments;
+            if !critical && !content_shard {
+                continue;
+            }
 
-            // Content shards are expected to have more fragments due to sharding
-            // But still check if they're excessive (16 shards × 600 = 9600, use 3000 as threshold)
-            if content_fragments > 3000 {
-                needs_optimization = true;
+            let stats = table
+                .stats()
+                .await
+                .with_context(|| format!("Failed to get fragment statistics for {table_name}"))?;
+            let frag_stats = &stats.fragment_stats;
+            total_fragments += frag_stats.num_fragments;
+            total_small_fragments += frag_stats.num_small_fragments;
+
+            if content_shard {
+                content_fragments += frag_stats.num_fragments;
+                continue;
+            }
+
+            // Allow incremental updates to accumulate before triggering compaction.
+            if frag_stats.num_fragments > 600 {
                 messages.push(format!(
-                    "{}: {} fragments across 16 shards (threshold: 3000)",
-                    "content shards".yellow(),
-                    content_fragments.to_string().red()
+                    "{}: {} fragments (auto-optimize threshold: 600)",
+                    table_name.yellow(),
+                    frag_stats.num_fragments.to_string().red()
+                ));
+            }
+
+            // More than 50% small fragments (< 100K rows each).
+            if frag_stats.num_small_fragments > 10 {
+                let small_fragment_pct = (frag_stats.num_small_fragments as f64
+                    / frag_stats.num_fragments as f64)
+                    * 100.0;
+                if small_fragment_pct > 50.0 {
+                    messages.push(format!(
+                        "{}: {:.1}% small fragments ({}/{})",
+                        table_name.yellow(),
+                        small_fragment_pct,
+                        frag_stats.num_small_fragments.to_string().red(),
+                        frag_stats.num_fragments
+                    ));
+                }
+            }
+
+            // A small mean fragment size suggests many small inserts.
+            if frag_stats.lengths.mean < 1000 && stats.num_rows > 10000 {
+                messages.push(format!(
+                    "{}: small mean fragment size ({} rows/fragment)",
+                    table_name.yellow(),
+                    frag_stats.lengths.mean.to_string().red()
                 ));
             }
         }
 
-        // Build summary message
-        let summary = if needs_optimization {
-            let mut msg = format!("{}\n", "Optimizing database...".yellow());
-            for message in &messages {
+        // Content shards are expected to have more fragments in aggregate.
+        if content_fragments > 3000 {
+            messages.push(format!(
+                "{}: {} fragments across 16 shards (threshold: 3000)",
+                "content shards".yellow(),
+                content_fragments.to_string().red()
+            ));
+        }
+
+        let needs_maintenance = !messages.is_empty() || !index_messages.is_empty();
+        let summary = if needs_maintenance {
+            let mut msg = format!("{}\n", "Database needs maintenance".yellow());
+            for message in messages.iter().chain(&index_messages) {
                 msg.push_str(&format!("  • {}\n", message));
             }
             msg.push_str(&format!(
@@ -6322,17 +6328,26 @@ impl DatabaseManager {
                 total_fragments.to_string().yellow(),
                 total_small_fragments.to_string().yellow()
             ));
+            if check_index_coverage && !messages.is_empty() {
+                msg.push_str("Run 'optimize_db' to address fragmentation.\n");
+            }
             msg
         } else {
+            let status = if check_index_coverage {
+                "Database is healthy"
+            } else {
+                "Database fragmentation is below optimization thresholds"
+            };
             format!(
-                "{} Database is healthy ({} fragments, {} small)\n",
+                "{} {} ({} fragments, {} small)\n",
                 "✓".green().bold(),
+                status,
                 total_fragments.to_string().green(),
                 total_small_fragments.to_string().green()
             )
         };
 
-        Ok((needs_optimization, summary))
+        Ok((needs_maintenance, summary))
     }
 
     /// Get database storage statistics and compression info
@@ -10242,6 +10257,90 @@ mod tests {
     use arrow::array::{ArrayRef, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn health_reports_unindexed_rows_below_fragmentation_thresholds() {
+        use lancedb::index::{scalar::FtsIndexBuilder, Index};
+        use lancedb::table::OptimizeAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::new(dir.path().to_str().unwrap(), String::new())
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = |values: Vec<&str>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))]).unwrap()
+        };
+
+        // The empty vector table has no index. Several other tables have
+        // indices, including tables outside the fragmentation heuristics.
+        db.connection
+            .create_empty_table("vectors", schema.clone())
+            .execute()
+            .await
+            .unwrap();
+        let table_names = ["functions", "call_edges", "content_7", "lore"];
+        let mut tables = Vec::new();
+        for name in table_names {
+            let table = db
+                .connection
+                .create_table(name, vec![batch(vec!["first row"])])
+                .execute()
+                .await
+                .unwrap();
+            let index = if name == "lore" {
+                Index::FTS(FtsIndexBuilder::default())
+            } else {
+                Index::Auto
+            };
+            table
+                .create_index(&["value"], index)
+                .name("lookup".to_string())
+                .execute()
+                .await
+                .unwrap();
+            tables.push(table);
+        }
+
+        let (needs_maintenance, message) = db.check_optimization_health().await.unwrap();
+        assert!(!needs_maintenance, "{message}");
+        assert!(message.contains("Database is healthy"), "{message}");
+
+        for table in &tables {
+            table
+                .add(vec![batch(vec!["second row", "third row", "fourth row"])])
+                .execute()
+                .await
+                .unwrap();
+        }
+        let (needs_optimization, message) = db.check_fragmentation_health().await.unwrap();
+        assert!(!needs_optimization, "{message}");
+
+        let (needs_maintenance, message) = db.check_optimization_health().await.unwrap();
+        assert!(needs_maintenance, "{message}");
+        assert!(!message.contains("Database is healthy"), "{message}");
+        for name in table_names {
+            assert!(
+                message.contains(&format!("{name}.lookup: 3 unindexed rows")),
+                "{message}"
+            );
+        }
+        assert!(!message.contains("vectors."), "{message}");
+
+        for table in &tables {
+            table
+                .optimize(OptimizeAction::Index(Default::default()))
+                .await
+                .unwrap();
+        }
+        let (needs_maintenance, message) = db.check_optimization_health().await.unwrap();
+        assert!(!needs_maintenance, "{message}");
+        assert!(message.contains("Database is healthy"), "{message}");
+    }
 
     /// The checkout cache stays current across workdir moves: an
     /// everyday commit (loose ref) flips the answer through live HEAD

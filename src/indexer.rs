@@ -91,7 +91,7 @@ pub async fn check_and_optimize_if_needed(
     }
 
     // Quick health check (lock is dropped, safe to await)
-    match db_manager.check_optimization_health().await {
+    match db_manager.check_fragmentation_health().await {
         Ok((needs_optimization, message)) => {
             if needs_optimization {
                 info!("{}", message);
