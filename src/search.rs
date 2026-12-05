@@ -1384,9 +1384,7 @@ async fn query_function_or_macro_to_writer_with_options(
                     );
                     writeln!(writer, "{error_msg}")?;
 
-                    // Try git-aware fuzzy search for suggestions
-                    let func_suggestions =
-                        db.search_functions_fuzzy_git_aware(name, git_sha).await?;
+                    let func_suggestions = db.list_function_locations(name, git_sha).await?;
 
                     if !func_suggestions.is_empty() {
                         writeln!(writer, "\nDid you mean:")?;
@@ -1592,9 +1590,7 @@ pub async fn list_functions_and_macros_to_writer(
         git_sha.yellow()
     )?;
 
-    let functions = db
-        .search_functions_fuzzy_git_aware(pattern, git_sha)
-        .await?;
+    let functions = db.list_function_locations(pattern, git_sha).await?;
 
     if !functions.is_empty() {
         writeln!(writer, "\n{}", "=== Functions ===".bold().green())?;
