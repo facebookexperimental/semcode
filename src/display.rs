@@ -196,7 +196,7 @@ fn print_command_help() {
     println!();
     println!("{}", "General:".bold().cyan());
     println!(
-        "  {} ({}, {}) - Check if database needs optimization",
+        "  {} ({}, {}) - Check database fragmentation and index coverage",
         "check_health".yellow(),
         "health".yellow(),
         "check_db".yellow()

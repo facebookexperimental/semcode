@@ -1555,7 +1555,7 @@ pub async fn process_git_tree(
     println!("Types indexed: {}", stats.types_count);
 
     // Check if optimization is needed
-    match db_manager.check_optimization_health().await {
+    match db_manager.check_fragmentation_health().await {
         Ok((needs_optimization, message)) => {
             if needs_optimization {
                 println!("\n{}", message);
@@ -1920,7 +1920,7 @@ pub async fn process_git_range(
     info!("Types indexed: {}", stats.types_count);
 
     // Check if optimization is needed after git range indexing
-    match db_manager.check_optimization_health().await {
+    match db_manager.check_fragmentation_health().await {
         Ok((needs_optimization, message)) => {
             if needs_optimization {
                 info!("\n{}", message);
