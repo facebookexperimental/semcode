@@ -15,7 +15,7 @@ use crate::database::branches::IndexedBranchStore;
 use crate::database::functions::FunctionStore;
 use crate::database::lore_date::LoreDateFilter;
 use crate::database::schema::SchemaManager;
-use crate::database::search::{SearchManager, VectorSearchManager};
+use crate::database::search::{FunctionLocation, SearchManager, VectorSearchManager};
 use crate::database::symbol_filename::SymbolFilenameStore;
 use crate::database::type_references::{
     ReferrerKind, TypeReferenceStore, TABLE as TYPE_REFERENCES_TABLE,
@@ -4327,6 +4327,16 @@ impl DatabaseManager {
     ) -> Result<Vec<FunctionInfo>> {
         self.search_manager
             .search_functions_fuzzy_git_aware(pattern, git_sha)
+            .await
+    }
+
+    pub(crate) async fn list_function_locations(
+        &self,
+        pattern: &str,
+        git_sha: &str,
+    ) -> Result<Vec<FunctionLocation>> {
+        self.search_manager
+            .list_function_locations(pattern, git_sha)
             .await
     }
 
@@ -10464,6 +10474,102 @@ mod tests {
             is_virtual: false,
             method_qualifiers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn function_listing_and_suggestions_use_revision_metadata_without_loading_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let old_body = "int listing_match(void) { return 1; }";
+        let new_body = "int listing_match(void) { return 2; }";
+        let other_body = "int listing_match_extra(void) { return 0; }";
+        std::fs::write(repo.join("a.c"), format!("{old_body}\n")).unwrap();
+        std::fs::write(repo.join("b.c"), format!("{other_body}\n")).unwrap();
+        git(repo, &["add", "a.c", "b.c"]);
+        git(repo, &["commit", "-q", "-m", "first"]);
+        let first = git(repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.c"), format!("\n{new_body}\n")).unwrap();
+        git(repo, &["commit", "-q", "-a", "-m", "second"]);
+        let second = git(repo, &["rev-parse", "HEAD"]);
+
+        let row = |name, path, revision, line, body: &str| {
+            let hash = crate::git::get_git_file_hash_at_commit(repo, revision, path)
+                .unwrap()
+                .unwrap();
+            let mut function = test_function(name, path, &hash);
+            function.line_start = line;
+            function.line_end = line;
+            function.body = body.to_owned();
+            function
+        };
+        let db = test_db(repo).await;
+        db.set_git_only(true);
+        db.function_store
+            .insert_batch(vec![
+                row("listing_match", "a.c", &first, 1, old_body),
+                row("listing_match", "a.c", &second, 2, new_body),
+                row("listing_match_extra", "b.c", &second, 1, other_body),
+            ])
+            .await
+            .unwrap();
+        let full = db
+            .search_functions_fuzzy_git_aware("listing_match", &second)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].body, new_body);
+
+        // Removing the current body's shard makes a body lookup fail.
+        let hash = crate::hash::compute_blake3_hash(new_body);
+        let shard = u8::from_str_radix(&hash[..1], 16).unwrap();
+        db.connection
+            .drop_table(format!("content_{shard}"), &[])
+            .await
+            .unwrap();
+        // '%' is literal in the regex fallback and a wildcard in LIKE.
+        let suggestion_pattern = "listing%";
+        assert!(db
+            .search_functions_fuzzy_git_aware(suggestion_pattern, &second)
+            .await
+            .is_err());
+
+        for (pattern, revision, expected, count) in [
+            ("listing_match", &first, "listing_match (a.c:1)", 1),
+            ("listing_match", &second, "listing_match (a.c:2)", 1),
+            ("listing", &second, "listing_match_extra (b.c:1)", 2),
+        ] {
+            let mut output = Vec::new();
+            crate::search::list_functions_and_macros_to_writer(&db, pattern, revision, &mut output)
+                .await
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let output = anstream::adapter::strip_str(&output).to_string();
+            assert!(output.contains(expected), "{output}");
+            assert!(
+                output.contains(&format!("Found {count} functions")),
+                "{output}"
+            );
+        }
+
+        let mut output = Vec::new();
+        crate::search::query_function_or_macro_to_writer_verbose(
+            &db,
+            suggestion_pattern,
+            &second,
+            &mut output,
+            false,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        assert!(output.contains("Did you mean:"), "{output}");
+        assert!(output.contains("func --git listing_match ("), "{output}");
+        assert!(
+            output.contains("func --git listing_match_extra ("),
+            "{output}"
+        );
     }
 
     #[tokio::test]

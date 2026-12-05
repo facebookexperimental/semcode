@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::Result;
-use arrow::array::{Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
 use lancedb::index::scalar::FullTextSearchQuery;
 use lancedb::index::{vector::IvfPqIndexBuilder, Index as LanceIndex};
-use lancedb::query::{ExecutableQuery, QueryBase};
-use lancedb::DistanceType;
+use lancedb::query::{ExecutableQuery, Query, QueryBase, Select};
+use lancedb::{DistanceType, Table};
 
 use crate::database::content::ContentStore;
 use crate::database::functions::FunctionStore;
+use crate::database::get_column;
 use crate::database::lore_date::LoreDateFilter;
 use crate::types::{FieldInfo, FunctionInfo, ParameterInfo, TypeInfo, TypedefInfo};
 use crate::vectorizer::CodeVectorizer;
@@ -31,6 +32,12 @@ pub struct LoreEmailFilters<'a> {
 pub struct FunctionMatch {
     pub function: FunctionInfo,
     pub similarity_score: f32, // Higher is more similar (1.0 = identical, 0.0 = orthogonal)
+}
+
+pub(crate) struct FunctionLocation {
+    pub name: String,
+    pub file_path: String,
+    pub line_start: u32,
 }
 
 pub struct SearchManager {
@@ -227,24 +234,22 @@ impl SearchManager {
         Ok(functions)
     }
 
-    /// Git-aware function search: two-phase resolution with exact match priority
-    /// 1. Search by name to get file paths
-    /// 2. Resolve file paths to git_file_hashes for the specified git_sha
-    /// 3. Query again with specific git_file_hashes
-    pub async fn search_functions_fuzzy_git_aware(
+    /// Find candidate paths with exact match priority and resolve them at the revision.
+    async fn fuzzy_function_file_hashes(
         &self,
-        pattern: &str,
+        table: &Table,
+        escaped_pattern: &str,
         git_sha: &str,
-    ) -> Result<Vec<FunctionInfo>> {
-        // Phase 1: Search by name to get file paths
-        let table = self.connection.open_table("functions").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
+    ) -> Result<Vec<String>> {
+        let paths = table
+            .query()
+            .select(Select::columns(&["file_path"]))
+            .limit(1000); // Allow more candidates before revision filtering.
 
         // First try exact match
-        let exact_results = table
-            .query()
+        let exact_results = paths
+            .clone()
             .only_if(format!("name = '{escaped_pattern}'"))
-            .limit(1000)
             .execute()
             .await?
             .try_collect::<Vec<_>>()
@@ -254,24 +259,17 @@ impl SearchManager {
         let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
             exact_results
         } else {
-            table
-                .query()
+            paths
                 .only_if(format!("name LIKE '%{escaped_pattern}%'"))
-                .limit(1000) // Get more initially to account for filtering
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?
         };
 
-        // Extract unique file paths
         let mut file_paths = std::collections::HashSet::new();
         for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+            let file_path_array = get_column::<StringArray>(batch, "file_path")?;
             for i in 0..batch.num_rows() {
                 file_paths.insert(file_path_array.value(i).to_string());
             }
@@ -281,47 +279,76 @@ impl SearchManager {
             return Ok(Vec::new());
         }
 
-        // Phase 2: Resolve file paths to git_file_hashes
         let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
         let resolved_hashes = self
             .resolve_git_file_hashes(&file_paths_vec, git_sha)
             .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 3: Query with specific git_file_hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        self.search_functions_by_git_hashes(&hash_values, Some(&escaped_pattern))
-            .await
+        Ok(resolved_hashes.into_values().collect())
     }
 
-    /// Helper function to search functions by git_file_hashes with optional name filter
-    async fn search_functions_by_git_hashes(
+    fn fuzzy_functions_at_hashes(table: &Table, hashes: &[String], escaped_pattern: &str) -> Query {
+        let hash_conditions: Vec<_> = hashes
+            .iter()
+            .map(|hash| format!("git_file_hash = '{hash}'"))
+            .collect();
+        let filter = format!(
+            "({}) AND name LIKE '%{escaped_pattern}%'",
+            hash_conditions.join(" OR ")
+        );
+        table.query().only_if(filter).limit(100)
+    }
+
+    pub(crate) async fn list_function_locations(
         &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
+        pattern: &str,
+        git_sha: &str,
+    ) -> Result<Vec<FunctionLocation>> {
+        let table = self.connection.open_table("functions").execute().await?;
+        let escaped_pattern = pattern.replace("'", "''");
+        let git_hashes = self
+            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+            .await?;
+        let mut locations = Vec::new();
+
+        for chunk in git_hashes.chunks(100) {
+            let mut batches = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
+                .select(Select::columns(&["name", "file_path", "line_start"]))
+                .execute()
+                .await?;
+
+            while let Some(batch) = batches.try_next().await? {
+                let names = get_column::<StringArray>(&batch, "name")?;
+                let paths = get_column::<StringArray>(&batch, "file_path")?;
+                let lines = get_column::<Int64Array>(&batch, "line_start")?;
+                for row in 0..batch.num_rows() {
+                    locations.push(FunctionLocation {
+                        name: names.value(row).to_string(),
+                        file_path: paths.value(row).to_string(),
+                        line_start: lines.value(row) as u32,
+                    });
+                }
+            }
+        }
+
+        Ok(locations)
+    }
+
+    /// Search for functions at the revision and load their bodies.
+    pub async fn search_functions_fuzzy_git_aware(
+        &self,
+        pattern: &str,
+        git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
         let table = self.connection.open_table("functions").execute().await?;
+        let escaped_pattern = pattern.replace("'", "''");
+        let git_hashes = self
+            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+            .await?;
         let mut functions = Vec::new();
 
         // Process in chunks to avoid query size limits
         for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = hash_conditions.join(" OR ");
-
-            if let Some(pattern) = name_filter {
-                filter = format!("({filter}) AND name LIKE '%{pattern}%'");
-            }
-
-            let results = table
-                .query()
-                .only_if(filter)
-                .limit(100)
+            let results = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
