@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 5;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 6;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -12425,16 +12425,6 @@ impl TreeSitterAnalyzer {
                 let Some(child) = current.child(next) else {
                     continue;
                 };
-                // The guard holds no captures; the consequence
-                // still descends (a def nested in a match body
-                // poisons through it, as before).
-                if current.kind() == "case_clause" {
-                    let guard = current.child_by_field_name("guard").map(|held| held.id());
-                    if Some(child.id()) == guard {
-                        stack.push((current, current_scope, next + 1, hit));
-                        continue;
-                    }
-                }
                 let child_scope = match current.kind() {
                     "function_definition" => {
                         if current
@@ -12593,9 +12583,9 @@ impl TreeSitterAnalyzer {
         }
         // A capture inside a match pattern binds; a dotted or
         // call-shaped mention over-blocks, fail-closed. The guard
-        // holds no captures and the consequence is scanned by the
-        // generic descent below, so a def nested in a match body
-        // still poisons.
+        // holds no captures; it and the consequence are left to the
+        // generic descent below, so a guard `:=` and a def nested
+        // in a match body still poison.
         if scope == ScopeKind::Module && node.kind() == "case_clause" {
             let guard = node.child_by_field_name("guard").map(|held| held.id());
             let consequence = node

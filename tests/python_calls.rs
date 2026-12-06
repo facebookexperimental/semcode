@@ -4713,6 +4713,19 @@ fn file_scope_match_captures_shadow() {
     assert_eq!(dispatch[0].byte_start, 67, "{dispatch:?}");
 }
 
+/// A walrus in a match guard binds: the guard is walked by the
+/// generic descent, so the rebound head ships no dispatch row.
+#[test]
+fn file_scope_match_guard_walrus_binds() {
+    for source in [
+        "def helper():\n\x20   pass\nmatch x:\n\x20   case _ if (helper := other):\n\x20       pass\nhelper()\n",
+        "def helper():\n\x20   pass\nmatch x:\n\x20   case _ if helper := other:\n\x20       pass\nhelper()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        assert!(dispatch.is_empty(), "{source:?}: {dispatch:?}");
+    }
+}
+
 /// Destructured `del` and `as` targets bind by position;
 /// attribute and subscript writes are uses and leave rows alone.
 #[test]
