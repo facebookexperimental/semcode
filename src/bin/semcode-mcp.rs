@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -2641,11 +2642,22 @@ struct Args {
     /// Accept this HTTP Origin when supplied by a client (repeatable)
     #[arg(long, requires = "listen", value_name = "ORIGIN")]
     http_allowed_origin: Vec<String>,
+
+    /// Stop a tool call and answer it with a tool error after this many
+    /// seconds (default: no limit)
+    #[arg(long, value_name = "SECONDS", value_parser = parse_request_timeout)]
+    request_timeout: Option<Duration>,
 }
 
 // Tool workers wait on I/O that also uses Tokio's blocking pool. Leave
 // headroom in the default 512-thread pool for database and stdout operations.
 const MAX_CONCURRENT_REQUESTS: usize = 64;
+
+fn parse_request_timeout(value: &str) -> Result<Duration> {
+    let seconds: u64 = value.parse()?;
+    anyhow::ensure!(seconds > 0, "expected a timeout of at least 1 second");
+    Ok(Duration::from_secs(seconds))
+}
 
 fn parse_request_limit(value: &str) -> Result<usize> {
     let limit = value.parse()?;
@@ -6564,15 +6576,19 @@ type ToolRunner = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
 /// Tool calls run on blocking workers, at most as many at once as there are
 /// slots. A call beyond that is refused at once with a retryable error rather
 /// than queued, so a client can back off instead of waiting blind.
+///
+/// A call still running at the optional timeout is answered with a tool
+/// error and stopped like a cancelled one.
 struct McpHandler {
     info: ServerConfig,
     tools: Vec<Tool>,
     run_tool: ToolRunner,
     slots: Arc<Semaphore>,
+    timeout: Option<Duration>,
 }
 
 impl McpHandler {
-    fn new(server: Arc<McpServer>, limit: usize) -> Result<Self> {
+    fn new(server: Arc<McpServer>, limit: usize, timeout: Option<Duration>) -> Result<Self> {
         let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "semcode-mcp",
@@ -6588,7 +6604,7 @@ impl McpHandler {
             let server = server.clone();
             Box::pin(async move { server.handle_tool_call(&name, &arguments).await })
         });
-        Ok(Self::with_runner(info, tools, limit, run_tool))
+        Ok(Self::with_runner(info, tools, limit, run_tool).with_timeout(timeout))
     }
 
     fn with_runner(
@@ -6602,8 +6618,29 @@ impl McpHandler {
             tools,
             run_tool,
             slots: Arc::new(Semaphore::new(limit)),
+            timeout: None,
         }
     }
+
+    fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// The answer to a tool call still running at the timeout: a tool execution
+/// error, so the caller can narrow its query and retry.
+fn timed_out_result(timeout: Duration) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "Tool call timed out after {} seconds; narrow the query and retry.",
+                timeout.as_secs_f64()
+            ),
+        }],
+        "isError": true,
+    })
 }
 
 impl ServerHandler for McpHandler {
@@ -6635,7 +6672,10 @@ impl ServerHandler for McpHandler {
         let name = request.name.into_owned();
         let arguments = request.arguments.map_or(Value::Null, Value::Object);
         let runtime = tokio::runtime::Handle::current();
-        let result = tokio::task::spawn_blocking(move || {
+        // Stops the call when the client cancels it or it times out.
+        let stop = context.ct.child_token();
+        let worker_stop = stop.clone();
+        let worker = tokio::task::spawn_blocking(move || {
             // The worker owns the slot, so it is free again only once the work
             // has stopped, never merely because the client cancelled. It is
             // released when the worker returns, before rmcp writes the
@@ -6644,19 +6684,36 @@ impl ServerHandler for McpHandler {
             let _slot = slot;
             // Tools can contain synchronous work and futures that are !Send,
             // so poll them here, with async I/O and any tasks they spawn on
-            // the server runtime. A cancelled call is dropped at its next
+            // the server runtime. A stopped call is dropped at its next
             // await; work between awaits runs to the end.
             runtime.block_on(async {
+                // Check for a stop first, so a stopped call is not polled into
+                // another stretch of synchronous work.
                 tokio::select! {
+                    biased;
+                    () = worker_stop.cancelled() => None,
                     result = run_tool(name, arguments) => Some(result),
-                    () = context.ct.cancelled() => None,
                 }
             })
-        })
-        .await
-        .map_err(|error| ErrorData::internal_error(format!("Tool worker failed: {error}"), None))?
-        // rmcp discards the response to a cancelled request.
-        .ok_or_else(|| ErrorData::internal_error("Tool call cancelled", None))?;
+        });
+        let joined = match self.timeout {
+            None => worker.await,
+            Some(timeout) => match tokio::time::timeout(timeout, worker).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    // Answer now, even if the call is in synchronous work. Its
+                    // worker keeps the slot until the call is dropped.
+                    stop.cancel();
+                    Ok(Some(timed_out_result(timeout)))
+                }
+            },
+        };
+        let result = joined
+            .map_err(|error| {
+                ErrorData::internal_error(format!("Tool worker failed: {error}"), None)
+            })?
+            // rmcp discards the response to a cancelled request.
+            .ok_or_else(|| ErrorData::internal_error("Tool call cancelled", None))?;
         let mut result: CallToolResult = serde_json::from_value(result).map_err(|error| {
             ErrorData::internal_error(format!("Invalid tool result: {error}"), None)
         })?;
@@ -6839,7 +6896,7 @@ async fn run() -> Result<()> {
         .await;
     });
 
-    let handler = McpHandler::new(server, args.max_concurrent_requests)?;
+    let handler = McpHandler::new(server, args.max_concurrent_requests, args.request_timeout)?;
     if let Some(listener) = listener {
         return serve_http(
             handler,
@@ -7147,6 +7204,57 @@ mod tests {
 
         held.unblock.send(()).unwrap();
         client.call_until_admitted(3).await;
+        client.finish().await;
+    }
+
+    fn assert_timed_out(reply: &Value, id: u32) {
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Tool call timed out"), "{reply}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_call_is_answered_and_frees_its_slot() {
+        let (handler, _held) = held_handler(1, text_result);
+        let handler = handler.with_timeout(Some(Duration::from_millis(200)));
+        let mut client = TestClient::start(handler).await;
+
+        // `slow` is never released: the timeout answers it and drops it.
+        client.call(1, "slow").await;
+        assert_timed_out(&client.receive().await, 1);
+        client.call_until_admitted(2).await;
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_call_keeps_its_slot_until_its_work_stops() {
+        let (handler, held) = held_handler(1, text_result);
+        let handler = handler.with_timeout(Some(Duration::from_millis(200)));
+        let mut client = TestClient::start(handler).await;
+
+        // `busy` is in synchronous work: it is answered on time, but its
+        // slot stays taken until the work ends.
+        client.call(1, "busy").await;
+        assert_timed_out(&client.receive().await, 1);
+        client.call(2, "quick").await;
+        let reply = client.receive().await;
+        assert_eq!(reply["error"]["code"], -32001, "{reply}");
+
+        held.unblock.send(()).unwrap();
+        client.call_until_admitted(3).await;
+        client.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn calls_within_the_timeout_complete() {
+        let (handler, _held) = held_handler(1, text_result);
+        let handler = handler.with_timeout(Some(Duration::from_secs(5)));
+        let mut client = TestClient::start(handler).await;
+
+        client.call(1, "quick").await;
+        let reply = client.receive().await;
+        assert_eq!(reply["result"]["content"][0]["text"], "quick", "{reply}");
         client.finish().await;
     }
 
@@ -7984,7 +8092,7 @@ mod tests {
         };
 
         // Through the handler, so the schemas also convert to rmcp tools.
-        let handler = McpHandler::new(Arc::new(server), 1).unwrap();
+        let handler = McpHandler::new(Arc::new(server), 1, None).unwrap();
 
         // Should return exactly 3 meta-tools
         assert_eq!(
@@ -8007,7 +8115,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let handler = McpHandler::new(Arc::new(test_server(db)), 1).unwrap();
+        let handler = McpHandler::new(Arc::new(test_server(db)), 1, None).unwrap();
 
         // Should return all 20 tools
         assert_eq!(
