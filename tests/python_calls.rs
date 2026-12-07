@@ -5562,3 +5562,828 @@ fn module_alias_shapes_match_plain_call_rules() {
     );
     assert!(unresolved.is_empty(), "{unresolved:?}");
 }
+
+const R5D6_FIX: &str = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+
+/// Walrus-binding function rows: a walrus in a pruned position binds the
+/// enclosing scope, so later reads cannot trust the earlier type.
+/// Each case files no `m` tag after the walrus (only the legitimate
+/// `__init__` from the `x = Foo()` call itself).
+#[test]
+fn walrus_hidden_positions_go_silent() {
+    for (label, body) in [
+        ("comp", "    [g(x := make()) for _ in xs]\n"),
+        ("gen", "    g((x := make()) for _ in xs)\n"),
+        ("assign-rhs", "    y = (x := make())\n"),
+        ("annot-rhs", "    y: Bar = (x := make())\n"),
+        ("aug-rhs", "    y = 1\n    y += (x := make())\n"),
+        ("def-default", "    def g(y=(x := make())):\n        pass\n"),
+        ("class-base", "    class K((x := make())):\n        pass\n"),
+        (
+            "class-kw",
+            "    class K(Base, metaclass=(x := make())):\n        pass\n",
+        ),
+        ("lambda-default", "    cb = lambda y=(x := make()): y\n"),
+    ] {
+        let source = [R5D6_FIX, "def f(xs):\n    x = Foo()\n", body, "    x.m()\n"].concat();
+        let functions = functions_of_py(&source);
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+        assert_eq!(
+            tagged(calls, "__init__"),
+            vec!["test.Foo".to_string()],
+            "{label}"
+        );
+    }
+    // Eager annotations evaluate where the def runs: a walrus in a
+    // nested def's annotation binds the enclosing function.
+    let eager = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    def g(a: (x := make()) = None):\n        pass\n    x.m()\n",
+    );
+    assert!(tagged(calls_of(&eager, "f"), "m").is_empty());
+}
+
+/// Walrus-binding subscript stores: a plain subscript target leaves
+/// right-hand-side reads alone (stay-green: `d[k] = x.m()` keeps its
+/// tag — a separate, older gap silences reads only where the target
+/// itself names `x`). A walrus in the target binds at the statement
+/// end, so the right-hand side still sees the old value; reads after
+/// the statement see unknown. An augmented store evaluates its target
+/// first, so its right-hand side sees unknown too.
+#[test]
+fn walrus_subscript_target_reads_old_then_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let plain = functions_of_py(&format!("{fx}def f():\n    x = Foo()\n    d[k] = x.m()\n"));
+    assert_eq!(
+        tagged(calls_of(&plain, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let old = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[x := make()] = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&old, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let silent = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[x := make()] = 1\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&silent, "f"), "m").is_empty());
+    let aug = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[(x := make())] += x.m()\n"
+    ));
+    assert!(tagged(calls_of(&aug, "f"), "m").is_empty());
+    // A read of the same name later inside the target sees the walrus
+    // value, not the old one: tuple and nested-subscript targets go
+    // silent, while a read before the walrus keeps its proof.
+    let tuple = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[(x := make()), x.m()] = 1\n"
+    ));
+    assert!(tagged(calls_of(&tuple, "f"), "m").is_empty());
+    let nested = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[x := make()][x.m()] = 1\n"
+    ));
+    assert!(tagged(calls_of(&nested, "f"), "m").is_empty());
+    let earlier = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[x.m(), (x := make())] = 1\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&earlier, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    // Only genuine reads count: a property name, a keyword label, or a
+    // shadowed parameter reads nothing, so the right-hand side keeps
+    // its proof through them.
+    let fx_obj = format!("{fx}class Obj:\n    x = 1\nobj = Obj()\n");
+    let attr_name = functions_of_py(&format!(
+        "{fx_obj}def f():\n    x = Foo()\n    d[(x := make()), obj.x] = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&attr_name, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let shadowed = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[(x := make()), lambda x: x] = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&shadowed, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let keyworded = functions_of_py(&format!(
+        "{fx}def g(q):\n    pass\ndef f():\n    x = Foo()\n    d[(x := make()), g(x=1)] = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&keyworded, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding record order: a right-hand-side walrus records before the
+/// target's own binding, so `x = Foo((x := make())); x.m()` keeps its
+/// tag on Foo instead of losing it to the walrus marker.
+#[test]
+fn walrus_call_arg_keeps_target_proof() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo((x := make()))\n    x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding stay-green: reads before the walrus keep their tag, and a
+/// walrus inside a nested body leaves the outer name alone.
+#[test]
+fn walrus_hidden_positions_keep_earlier_and_outer() {
+    let before = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f(xs):\n    x = Foo()\n    x.m()\n    [g(x := make()) for _ in xs]\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&before, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let outer = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    def g():\n        y = (x := make())\n    x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&outer, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let outer_lambda = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    cb = lambda: (x := make())\n    x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&outer_lambda, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding module rows: header walruses at module scope poison the
+/// module binding, so later functions cannot trust it.
+#[test]
+fn walrus_module_rows_poison() {
+    for (label, stmt) in [
+        ("def-default", "def g(y=(x := make())):\n    pass\n"),
+        ("def-decorator", "@(x := deco)\ndef g():\n    pass\n"),
+        ("class-base", "class K((x := make())):\n    pass\n"),
+        (
+            "def-default-if",
+            "if c:\n    def g(y=(x := make())):\n        pass\n",
+        ),
+    ] {
+        let source = [
+            "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef deco(f):\n    return f\nx = Foo()\n",
+            stmt,
+            "def h():\n    x.m()\n",
+        ]
+        .concat();
+        let functions = functions_of_py(&source);
+        let calls = calls_of(&functions, "h");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Walrus-binding loop rows: a header or right-hand-side walrus under a loop
+/// kills reads after it.
+#[test]
+fn walrus_loop_rows_kill() {
+    for (label, body) in [
+        ("assign-rhs", "        y = (x := make())\n"),
+        (
+            "def-default",
+            "        def g(y=(x := make())):\n            pass\n",
+        ),
+        (
+            "class-base",
+            "        class K((x := make())):\n            pass\n",
+        ),
+    ] {
+        let source = [
+            "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f(q):\n    x = Foo()\n    for i in q:\n",
+            body,
+            "    x.m()\n",
+        ]
+        .concat();
+        let functions = functions_of_py(&source);
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Walrus-binding module lambdas: a walrus under a lambda body never runs at
+/// module load, so the module binding stands — both for a bare lambda
+/// expression statement and for one assigned to a name. A walrus in
+/// the assigned value itself does bind: the module row goes silent.
+#[test]
+fn walrus_module_lambda_keeps_outer() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let assigned = functions_of_py(&format!(
+        "{fx}x = Foo()\ncb = lambda: (x := make())\ndef f():\n    x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&assigned, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let bare = functions_of_py(&format!(
+        "{fx}x = Foo()\nlambda: (x := make())\ndef f():\n    x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&bare, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let value = functions_of_py(&format!(
+        "{fx}x = Foo()\ncb = (x := make())\ndef f():\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&value, "f"), "m").is_empty());
+}
+
+/// Walrus-binding chained assignment: the inner target's walrus binds when the
+/// inner store runs, after the value reads. Reads after the statement
+/// see the write; a same-name read later in the chain sees the walrus
+/// value, so both halves go silent there — the value's loss is the
+/// safe-side cost, since no one stamp serves a later target read and
+/// an earlier value read together.
+#[test]
+fn walrus_chained_assignment_reads_old() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\n    def n(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n    def n(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    y = d[x := make()] = x.m()\n    x.n()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    assert!(tagged(calls_of(&functions, "f"), "n").is_empty());
+    // A read of the same name later inside the nested target sees the
+    // walrus value: the nested store stamps at the walrus end, so both
+    // halves go silent — the value's loss is the safe-side cost, since
+    // no one stamp serves a later target read and an earlier value read
+    // together.
+    let later = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    y = d[(x := make()), x.m()] = x.m()\n",
+    );
+    assert!(tagged(calls_of(&later, "f"), "m").is_empty());
+}
+
+/// Walrus-binding a walrus in the chained value stamps at its own end: the
+/// value read before it keeps the old value. The remap is keyed by
+/// the original byte and name together.
+#[test]
+fn walrus_chained_value_walrus_reads_old() {
+    let value = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    y = d[(x := make())] = (x.m(), (x := make()))\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&value, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding attribute objects: a walrus in the attribute's object binds
+/// when the target evaluates, after the right-hand side. The
+/// statement-end stamp stays invisible to the right-hand side's own
+/// reads and kills later ones — including through a subscript.
+#[test]
+fn walrus_attribute_object_binds_at_end() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let old = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    (x := make()).attr = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&old, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    let silent = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    (x := make()).attr = 1\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&silent, "f"), "m").is_empty());
+    let nested = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[(x := make())].attr = 1\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&nested, "f"), "m").is_empty());
+}
+
+/// Walrus-binding class headers: the bases run before the class binds, so a
+/// walrus for any other name poisons the module row, while a
+/// same-name walrus dies with the bind — the class table answers.
+/// Decorated and nested classes behave the same way.
+#[test]
+fn walrus_class_header_samename_keeps_class() {
+    let same = functions_of_py(
+        "def make():\n    return 1\nclass X((X := make())):\n    pass\ndef f():\n    X()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&same, "f"), "__init__"),
+        vec!["test.X".to_string()]
+    );
+    let decorated = functions_of_py(
+        "def dec(c):\n    return c\ndef make():\n    return 1\n@dec\nclass X((X := make())):\n    pass\ndef f():\n    X()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&decorated, "f"), "__init__"),
+        vec!["test.X".to_string()]
+    );
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let nested = functions_of_py(&format!(
+        "{fx}def g():\n    class X((X := make())):\n        pass\n    return X()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&nested, "g"), "__init__"),
+        vec!["test.g.<locals>.X".to_string()]
+    );
+    let other = functions_of_py(&format!(
+        "{fx}class X((Z := make())):\n    pass\ndef f():\n    Z.m()\n"
+    ));
+    assert!(tagged(calls_of(&other, "f"), "m").is_empty());
+    // A conditional class rebinds where it runs: the same-name rule
+    // holds there too, and the conditional definition stays visible.
+    let conditional = functions_of_py(
+        "def make():\n    return 1\nif c:\n    class X((X := make())):\n        pass\ndef f():\n    X()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&conditional, "f"), "__init__"),
+        vec!["test.X".to_string()]
+    );
+}
+
+/// Walrus-binding module targets: a walrus in a module-level store's target —
+/// attribute object or augmented subscript — binds at module scope and
+/// poisons the row, the way a right-hand-side walrus does.
+#[test]
+fn walrus_module_target_walrus_poisons() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let attr = functions_of_py(&format!(
+        "{fx}x = Foo()\n(x := make()).attr = 1\ndef f():\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&attr, "f"), "m").is_empty());
+    let aug = functions_of_py(&format!(
+        "{fx}x = Foo()\nd[x := make()] += 1\ndef f():\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&aug, "f"), "m").is_empty());
+}
+
+/// Walrus-binding chained later targets: every nested store's target runs after
+/// the current one, so a same-name callee use in any of them sees the
+/// walrus value. The value read in the third row goes silent with them:
+/// no one stamp serves it and the later target read together.
+#[test]
+fn walrus_chained_later_targets_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n    def n(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n    def n(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "outer-inner",
+            "x = Foo()\n    d[x := make()] = e[x.m()] = 1\n",
+        ),
+        (
+            "attr-store",
+            "x = Foo()\n    d[x := make()] = x.m().a = 1\n",
+        ),
+        (
+            "value-read",
+            "x = Foo()\n    d[x := make()] = e[x.m()] = x.n()\n",
+        ),
+        (
+            "attr-outer",
+            "x = Foo()\n    (x := make()).a = e[x.m()] = 1\n",
+        ),
+        (
+            "nested-outer",
+            "x = Foo()\n    y = d[x := make()] = e[x.m()] = 1\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+        assert!(tagged(calls, "n").is_empty(), "{label}: {calls:?}");
+    }
+    // The unchained value keeps its proof: no later target reads it.
+    let functions = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    y = d[x := make()] = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding attribute later reads: the object scan takes the later-read
+/// rule too — a call through the object after the walrus sees the
+/// walrus value.
+#[test]
+fn walrus_attribute_later_read_goes_silent() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef g(q):\n    pass\ndef f():\n    x = Foo()\n    g((x := make()), x.m()).a = 1\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Walrus-binding unpack stores: a name the target also plain-stores keeps its
+/// statement-start kill — the store runs before the walrus it shares
+/// the statement with, so later reads see the store, not the old value.
+#[test]
+fn walrus_unpack_store_keeps_kill() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    x, d[x.m(), (x := make())] = make(), 1\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Walrus-binding deferred calls: a lambda body runs after the statement, so a
+/// call through the name there needs the statement-start stamp to read
+/// the post-statement value.
+#[test]
+fn walrus_deferred_call_keeps_kill() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    d[lambda: x.m(), (x := make())] = 1\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Walrus-binding condition branches: the condition runs first, whatever the
+/// bytes say, so a branch reading through a condition-bound walrus
+/// needs its own stamp where the branches sit.
+#[test]
+fn walrus_condition_branch_reads_new() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    d[x.m() if (x := make()) else 0] = 1\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+    // A conditional value keeps textual order: the branch reads sit
+    // before the condition binds, so they keep the old value.
+    let plain = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    y = x.m() if (x := make()) else 0\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&plain, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding comprehension filters: the filter runs before the element it
+/// guards, so an element reading through a filter-bound walrus needs
+/// its own stamp where the element sits.
+#[test]
+fn walrus_comp_filter_reads_new() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "list",
+            "x = Foo()\n    d[[x.m() for _ in q if (x := make())]] = 1\n",
+        ),
+        (
+            "set",
+            "x = Foo()\n    d[{x.m() for _ in q if (x := make())}] = 1\n",
+        ),
+        (
+            "dict",
+            "x = Foo()\n    d[{x.m(): 0 for _ in q if (x := make())}] = 1\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Walrus-binding the generator filter form has its own owner: the filter
+/// extra silences it, and the deferred keep stays out of that shape.
+#[test]
+fn walrus_comp_filter_genexp_reads_new() {
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    d[(x.m() for _ in q if (x := make()))] = 1\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+    // A read before the generator keeps the old value: the extra
+    // starts where the generator sits, past it.
+    let before = functions_of_py(
+        "class Foo:\n    def k(self):\n        pass\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\ndef f():\n    x = Foo()\n    d[x.k(), (x.m() for _ in q if (x := make()))] = 1\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&before, "f"), "k"),
+        vec!["test.Foo".to_string()]
+    );
+    assert!(tagged(calls_of(&before, "f"), "m").is_empty());
+}
+
+/// Walrus-binding pre-walrus reads inside later-running constructs: a read that
+/// runs before the walrus keeps the old value, but no one stamp serves
+/// it together with a later read of the same walrus — any stamp
+/// silencing the later read also covers the earlier byte. Both halves
+/// go silent as the safe-side cost.
+#[test]
+fn walrus_early_and_late_reads_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n    def n(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n    def n(self):\n        pass\ndef make():\n    return Bar()\n";
+    let cond = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[x.m() if x.n() and (x := make()) else 0].a = 1\n"
+    ));
+    assert!(tagged(calls_of(&cond, "f"), "m").is_empty());
+    assert!(tagged(calls_of(&cond, "f"), "n").is_empty());
+    let comp = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[[x.m() for _ in x.n() if (x := make())]].a = 1\n"
+    ));
+    assert!(tagged(calls_of(&comp, "f"), "m").is_empty());
+    assert!(tagged(calls_of(&comp, "f"), "n").is_empty());
+}
+
+/// Walrus-binding reads that run after the walrus binds keep the start stamp:
+/// generator bodies run per item at iteration, a comprehension loop
+/// rebinds its walrus every trip, and stars evaluate before keywords.
+#[test]
+fn walrus_post_walrus_target_reads_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "genexp-tuple",
+            "x = Foo()\n    d[(x.m() for _ in q), (x := make())] = 1\n",
+        ),
+        (
+            "genexp-arg",
+            "x = Foo()\n    d[g(x.m() for _ in q), (x := make())] = 1\n",
+        ),
+        (
+            "list-tuple",
+            "x = Foo()\n    d[[(x.m(), (x := make())) for _ in q]] = 1\n",
+        ),
+        (
+            "list-filtercond",
+            "x = Foo()\n    d[[0 for _ in q if x.m() if (x := make())]] = 1\n",
+        ),
+        (
+            "dict-kv",
+            "x = Foo()\n    d[{x.m(): (x := make()) for _ in q}] = 1\n",
+        ),
+        (
+            "kw-star",
+            "x = Foo()\n    d[g(k=x.m(), *[(x := make())])] = 1\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Walrus-binding early reads keep the old value: a generator's first
+/// iterable evaluates at creation, and a keyword before a
+/// later-keyword walrus runs before it binds.
+#[test]
+fn walrus_early_target_reads_keep_old() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n    def n(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n    def n(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body, member) in [
+        (
+            "genexp-iter",
+            "x = Foo()\n    d[(0 for _ in x.m()), (x := make())] = x.n()\n",
+            "m",
+        ),
+        (
+            "genexp-iter-rhs",
+            "x = Foo()\n    d[(0 for _ in x.m()), (x := make())] = x.n()\n",
+            "n",
+        ),
+        (
+            "later-kw",
+            "x = Foo()\n    d[g(k=x.m(), v=(x := make()))] = x.n()\n",
+            "m",
+        ),
+        (
+            "later-kw-rhs",
+            "x = Foo()\n    d[g(k=x.m(), v=(x := make()))] = x.n()\n",
+            "n",
+        ),
+        (
+            "later-dstar",
+            "x = Foo()\n    d[g(k=x.m(), **{'v': (x := make())})] = x.n()\n",
+            "m",
+        ),
+        (
+            "later-dstar-rhs",
+            "x = Foo()\n    d[g(k=x.m(), **{'v': (x := make())})] = x.n()\n",
+            "n",
+        ),
+        (
+            // A walrus in the same value runs inside it: the read
+            // before it keeps the old value.
+            "same-value-or",
+            "x = Foo()\n    d[g(k=x.m() or (x := make()))] = 1\n",
+            "m",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert_eq!(
+            tagged(calls, member),
+            vec!["test.Foo".to_string()],
+            "{label}: {calls:?}"
+        );
+    }
+}
+
+/// Walrus-binding deferred reads through the right-hand side: a lambda or
+/// generator body there runs after the target binds.
+#[test]
+fn walrus_rhs_deferred_reads_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "rhs-lambda",
+            "x = Foo()\n    d[(x := make())] = lambda: x.m()\n",
+        ),
+        (
+            "rhs-genexp",
+            "x = Foo()\n    d[(x := make())] = (x.m() for _ in q)\n",
+        ),
+        (
+            "rhs-lambda-attr",
+            "x = Foo()\n    g((x := make())).a = lambda: x.m()\n",
+        ),
+        (
+            "rhs-chained",
+            "x = Foo()\n    y = d[(x := make())] = lambda: x.m()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Walrus-binding attribute objects keep the start stamp too: a deferred or
+/// loop-carried read inside the object runs after the walrus binds.
+#[test]
+fn walrus_attribute_deferred_reads_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "attr-lambda",
+            "x = Foo()\n    g(lambda: x.m(), (x := make())).a = 1\n",
+        ),
+        (
+            "attr-genexp",
+            "x = Foo()\n    g((x.m() for _ in q), (x := make())).a = 1\n",
+        ),
+        (
+            "attr-list-loop",
+            "x = Foo()\n    g([(x.m(), (x := make())) for _ in q]).a = 1\n",
+        ),
+        (
+            "attr-kw-star",
+            "x = Foo()\n    g(k=x.m(), *[(x := make())]).a = 1\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// A comment inside a conditional target keeps the true edges:
+/// the shape guard counts expressions, not extras. (A 1-space
+/// continuation line parses as ERROR and the statement goes
+/// invisible instead — indentation, not the comment, is the cause;
+/// see the residuals pin.)
+#[test]
+fn walrus_conditional_comment_keeps_read() {
+    let functions = functions_of_py(
+        "class Foo:\n    def n(self):\n        pass\ndef f():\n    x = Foo()\n    q = 1\n    d[(x.n() if q  # note\n            else 0), (x := q)] = 1\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "n"),
+        vec!["test.Foo".to_string()]
+    );
+    // The right-hand side keeps its edge too: without the exclusion
+    // the comment trips the fail-closed shape guard and kills it.
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    let rhs = functions_of_py(&format!(
+        "{fx}def f():\n    x = Foo()\n    d[(0 if flag  # note\n            else 1), (x := make())].a = x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&rhs, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+}
+
+/// Walrus-binding accepted residuals, same-on-base: conditional and filter
+/// walruses keep textual order outside plain targets, a plain
+/// comprehension statement reads loop-carried, a star runs before
+/// its keywords outside plain targets and augmented stores too,
+/// and target or plain-value reads file the old type. Each files
+/// Foo.
+#[test]
+fn walrus_ordering_residuals_match_base() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "cond-rhs",
+            "x = Foo()\n    y = x.m() if (x := make()) else 0\n",
+        ),
+        (
+            "comp-rhs",
+            "x = Foo()\n    y = [x.m() for _ in q if (x := make())]\n",
+        ),
+        (
+            "nested-comp",
+            "x = Foo()\n    y = d[[x.m() for _ in q if (x := make())]] = 1\n",
+        ),
+        (
+            "aug-sub",
+            "x = Foo()\n    d[[x.m() for _ in q if (x := make())]] += 1\n",
+        ),
+        (
+            "aug-cond",
+            "x = Foo()\n    d[x.m() if (x := make()) else 0] += 1\n",
+        ),
+        (
+            "nested-cond",
+            "x = Foo()\n    y = g(x.m() if (x := make()) else 0).a = 1\n",
+        ),
+        (
+            "plain-loop",
+            "x = Foo()\n    [(x.m(), (x := make())) for _ in q]\n",
+        ),
+        (
+            // A 1-space continuation parses as ERROR and the
+            // statement goes invisible: the branch files Foo though
+            // the condition binds first. Indentation, not ordering.
+            "indent-1sp",
+            "x = Foo()\n    d[x.m() if (x := make())\n else 0] = 1\n",
+        ),
+        (
+            // A star runs before a keyword outside targets too, but
+            // plain values keep textual order: the keyword files Foo
+            // though the star binds first.
+            "star-kw-rhs",
+            "x = Foo()\n    y = g(k=x.m(), *[(x := make())])\n",
+        ),
+        (
+            // Augmented stores keep textual order for every shape:
+            // the target runs after the value reads.
+            "aug-lambda",
+            "x = Foo()\n    d[(lambda: x.m()), (x := make())] += 1\n",
+        ),
+        (
+            "aug-genexp",
+            "x = Foo()\n    d[(x.m() for _ in q), (x := make())] += 1\n",
+        ),
+        (
+            "aug-loop",
+            "x = Foo()\n    d[[(x.m(), (x := make())) for _ in q]] += 1\n",
+        ),
+        (
+            "aug-kwstar",
+            "x = Foo()\n    d[g(k=x.m(), *[(x := make())])] += 1\n",
+        ),
+        (
+            // The target runs after the value: a target read sees the
+            // walrus value, but files the old one.
+            "target-after-value",
+            "x = Foo()\n    d[x.m()] = (x := make())\n",
+        ),
+        (
+            // A lambda in a plain value can only run after the rest
+            // of the arguments bind, but files the old value.
+            "lambda-plain-value",
+            "x = Foo()\n    g(lambda: x.m(), (x := make()))\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert_eq!(
+            tagged(calls, "m"),
+            vec!["test.Foo".to_string()],
+            "{label}: {calls:?}"
+        );
+    }
+}
+
+/// Walrus-binding kept pairs in chained stores stamp at the value start: a
+/// deferred read before the walrus end still runs after the bind.
+#[test]
+fn walrus_chained_kept_reads_go_silent() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body) in [
+        (
+            "kept-lambda",
+            "x = Foo()\n    y = d[(lambda: x.m()), (x := make())] = 1\n",
+        ),
+        (
+            "kept-list-loop",
+            "x = Foo()\n    y = d[[(x.m(), (x := make())) for _ in q]] = 1\n",
+        ),
+        (
+            "kept-kw-star",
+            "x = Foo()\n    y = d[g(k=x.m(), *[(x := make())])] = 1\n",
+        ),
+        (
+            "kept-genexp",
+            "x = Foo()\n    y = d[(x.m() for _ in q), (x := make())] = 1\n",
+        ),
+        (
+            "kept-attr-lambda",
+            "x = Foo()\n    y = g((lambda: x.m()), (x := make())).a = 1\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}

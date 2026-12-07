@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 7;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 8;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -11853,6 +11853,24 @@ impl TreeSitterAnalyzer {
         for stmt in top {
             match stmt.kind() {
                 "class_definition" => {
+                    // Walruses in the bases run before the class binds
+                    // its name: poison them first, the way visited ones
+                    // are poisoned, so the class win lands on top. A
+                    // same-name walrus is dead the moment the class
+                    // binds — poisoning it would only divert later
+                    // reads past the class table — so it stays out.
+                    let defined = stmt
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(&mut built.globals, name);
+                    }
                     Self::python_module_class_win(
                         stmt,
                         source,
@@ -11870,7 +11888,8 @@ impl TreeSitterAnalyzer {
                 // A function definition rebinds its name to something
                 // no call can prove: a later `def C` shadows an
                 // earlier `class C`, so the class table must not read
-                // through it.
+                // through it. Walruses in the defaults bind at module
+                // scope: poison them the way visited ones are.
                 "function_definition" => {
                     if let Some(name_node) = stmt.child_by_field_name("name") {
                         if name_node.kind() == "identifier" {
@@ -11880,8 +11899,31 @@ impl TreeSitterAnalyzer {
                             );
                         }
                     }
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(&mut built.globals, name);
+                    }
                 }
                 "decorated_definition" => {
+                    // Walruses in the decorators and the headers bind
+                    // at module scope: poison them the way visited ones
+                    // are. The helper skips the definition body. A
+                    // same-name walrus dies when the definition binds,
+                    // so it stays out the way the plain arms' do.
+                    let defined = stmt
+                        .child_by_field_name("definition")
+                        .and_then(|definition| definition.child_by_field_name("name"))
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(&mut built.globals, name);
+                    }
                     if let Some(definition) = stmt.child_by_field_name("definition") {
                         if definition.kind() == "function_definition" {
                             if let Some(name_node) = definition.child_by_field_name("name") {
@@ -11915,21 +11957,14 @@ impl TreeSitterAnalyzer {
                 }
                 "expression_statement" => {
                     // A walrus inside still binds: poison its targets
-                    // before the assignment binds.
-                    let mut walrus = |node: tree_sitter::Node| -> bool {
-                        if node.kind() == "named_expression" {
-                            if let Some(name_node) = node.named_child(0) {
-                                if name_node.kind() == "identifier" {
-                                    Self::poison_declared(
-                                        &mut built.globals,
-                                        source[name_node.byte_range()].trim().to_string(),
-                                    );
-                                }
-                            }
-                        }
-                        true
-                    };
-                    preorder_prune(stmt, &mut walrus);
+                    // before the assignment binds. The helper skips
+                    // nested bodies — a walrus under a lambda leaves
+                    // the module binding alone.
+                    let mut targets = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut targets);
+                    for (_, name) in targets {
+                        Self::poison_declared(&mut built.globals, name);
+                    }
                     let mut inner = stmt.walk();
                     let assignment = stmt
                         .children(&mut inner)
@@ -13542,6 +13577,13 @@ impl TreeSitterAnalyzer {
                             );
                         }
                     }
+                    // Walruses in the headers bind at module scope:
+                    // poison them the way visited ones are.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(globals, name);
+                    }
                     false
                 }
                 "class_definition" => {
@@ -13553,9 +13595,34 @@ impl TreeSitterAnalyzer {
                             }
                         }
                     }
+                    // Walruses in the bases bind at module scope:
+                    // poison them the way visited ones are. A same-name
+                    // walrus dies where the class binds, so it stays
+                    // out the way the module walker's does.
+                    let defined = node
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(globals, name);
+                    }
                     false
                 }
-                "lambda" => false,
+                "lambda" => {
+                    // Walruses in the parameters bind at module scope:
+                    // poison them the way visited ones are.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
                 "assignment" | "augmented_assignment" => {
                     let Some(left) = node.child_by_field_name("left") else {
                         return false;
@@ -13571,6 +13638,19 @@ impl TreeSitterAnalyzer {
                         for name in bound {
                             Self::poison_declared(globals, name);
                         }
+                    }
+                    // The arm never descends: a walrus in the
+                    // right-hand side or in a target subscript binds at
+                    // module scope the same way a visited one does.
+                    let mut targets = Vec::new();
+                    if let Some(right) = node.child_by_field_name("right") {
+                        Self::python_walrus_targets(right, source, &mut targets);
+                    }
+                    if left.kind() != "identifier" {
+                        Self::python_walrus_targets(left, source, &mut targets);
+                    }
+                    for (_, name) in targets {
+                        Self::poison_declared(globals, name);
                     }
                     false
                 }
@@ -13778,6 +13858,582 @@ impl TreeSitterAnalyzer {
             }
         };
         preorder_prune(function, &mut visit);
+    }
+
+    /// Walrus targets under one node that bind in the current scope:
+    /// (walrus end byte, name) for every `(name := …)` outside a nested
+    /// body. Def and class headers (decorators, parameters, bases) and
+    /// lambda parameters are scanned; bodies never are — a walrus under
+    /// a nested def or lambda leaves the outer name alone. A
+    /// comprehension or generator subtree is scanned whole: its `for`
+    /// targets are plain identifiers, never walrus targets, while a
+    /// walrus in the element binds the enclosing scope.
+    fn python_walrus_targets(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<(usize, String)>,
+    ) {
+        match node.kind() {
+            "function_definition" | "class_definition" => {
+                let body = node.child_by_field_name("body").map(|held| held.id());
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Some(child.id()) == body {
+                        continue;
+                    }
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+            "lambda" => {
+                if let Some(parameters) = node.child_by_field_name("parameters") {
+                    Self::python_walrus_targets(parameters, source, out);
+                }
+            }
+            "named_expression" => {
+                if let Some(name_node) = node.named_child(0) {
+                    if name_node.kind() == "identifier" {
+                        let name = source[name_node.byte_range()].trim().to_string();
+                        if !name.is_empty() {
+                            out.push((node.end_byte(), name));
+                        }
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+        }
+    }
+
+    /// Whether a target read runs after the statement's walruses bind:
+    /// a lambda body (runs when called), a generator body outside its
+    /// first iterable (runs per item at iteration), or a keyword
+    /// argument beside a walrus in an earlier slot of the same call
+    /// (stars evaluate before keywords, whatever the source order;
+    /// keywords and double-stars run in source order). Such reads see
+    /// the walrus value, so only a statement-start stamp kills them.
+    /// Shadowed or not — a shadowed body still needs the stamp for
+    /// its own calls; a bare use files no edge either way.
+    fn python_deferred_call(target: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if node.kind() == "lambda" {
+                let parameters = node.child_by_field_name("parameters").map(|held| held.id());
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Some(child.id()) == parameters {
+                        continue;
+                    }
+                    if Self::python_target_reads_after(child, source, name, 0) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if node.kind() == "generator_expression" {
+                // An extra-owned generator (filter-bound walrus with
+                // an element read) stays out: the extra silences it
+                // alone.
+                let mut pairs = Vec::new();
+                Self::python_walrus_targets(target, source, &mut pairs);
+                let owned = pairs.iter().any(|(wat, bound)| {
+                    bound == name && Self::python_comp_filter_match(node, source, name, *wat)
+                });
+                if !owned {
+                    // The first iterable evaluates when the object is
+                    // created, where it sits; the pattern, the body
+                    // and the rest run per item, after the statement.
+                    // Later fors count whole.
+                    let mut cursor = node.walk();
+                    let children: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
+                    let mut first_for_seen = false;
+                    for child in &children {
+                        if child.kind() == "for_in_clause" && !first_for_seen {
+                            first_for_seen = true;
+                            let eager = child.child_by_field_name("right").map(|held| held.id());
+                            let mut inner = child.walk();
+                            for part in child.children(&mut inner) {
+                                if Some(part.id()) == eager {
+                                    continue;
+                                }
+                                if Self::python_target_reads_after(part, source, name, 0) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        } else if Self::python_target_reads_after(*child, source, name, 0) {
+                            found = true;
+                        }
+                        if found {
+                            break;
+                        }
+                    }
+                }
+            }
+            if node.kind() == "call" {
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    let slots: Vec<tree_sitter::Node> = args.children(&mut cursor).collect();
+                    for (i, slot) in slots.iter().enumerate() {
+                        // Stars run before every keyword, whatever the
+                        // source order; keywords and double-stars run
+                        // in source order among themselves.
+                        let ordered =
+                            slot.kind() == "keyword_argument" || slot.kind() == "dictionary_splat";
+                        if !ordered || !Self::python_target_reads_after(*slot, source, name, 0) {
+                            continue;
+                        }
+                        // Only a walrus in an earlier slot runs before
+                        // this value: a positional or star anywhere, or
+                        // an earlier keyword or double-star. A walrus
+                        // in the same value runs inside it, where the
+                        // byte-gated later-read rule already silences
+                        // reads after it.
+                        let mut earlier = Vec::new();
+                        for (j, other) in slots.iter().enumerate() {
+                            if j >= i
+                                && (other.kind() == "keyword_argument"
+                                    || other.kind() == "dictionary_splat")
+                            {
+                                continue;
+                            }
+                            Self::python_walrus_targets(*other, source, &mut earlier);
+                        }
+                        if earlier.iter().any(|(_, bound)| bound == name) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Whether the walrus binds inside a comprehension loop that also
+    /// reads the name: every trip rebinds it, so element, filter and
+    /// later-iterable reads see the old value on the first trip and
+    /// the walrus value after — nothing textual proves either. The
+    /// first iterable runs once, before any trip, and goes silent
+    /// with them: only a statement-start stamp silences those reads
+    /// together. Shapes the filter extra owns stay out, by the shared
+    /// predicate: the extra silences those alone. Generator
+    /// expressions stay out too: their bodies are deferred reads,
+    /// owned above.
+    fn python_loop_carried(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if matches!(
+                node.kind(),
+                "list_comprehension" | "set_comprehension" | "dictionary_comprehension"
+            ) {
+                if !Self::python_comp_filter_match(node, source, name, walrus_end) {
+                    let mut held = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut held);
+                    if held
+                        .iter()
+                        .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                        && Self::python_target_reads_after(node, source, name, 0)
+                    {
+                        found = true;
+                    }
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Where a branch must read this walrus: the byte a branch read
+    /// answers to. A branch of a conditional expression reads while its
+    /// condition binds it — the condition runs first, whatever the
+    /// bytes say — so the branch needs a stamp where it sits; no
+    /// walrus-end stamp reaches back to it.
+    fn python_cond_branch_stamp(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> Option<usize> {
+        let mut found = None;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found.is_some() {
+                return false;
+            }
+            if node.kind() == "conditional_expression" {
+                // `consequence if condition else alternative`, as
+                // positional children: the condition runs first,
+                // whatever the bytes say. An unknown shape fails
+                // closed. Comments ride along as named extras, so they
+                // stay out of the count.
+                let mut cursor = node.walk();
+                let named: Vec<tree_sitter::Node> = node
+                    .children(&mut cursor)
+                    .filter(|held| held.is_named() && held.kind() != "comment")
+                    .collect();
+                if named.len() != 3 {
+                    found = Some(node.start_byte());
+                    return false;
+                }
+                let mut held = Vec::new();
+                Self::python_walrus_targets(named[1], source, &mut held);
+                if held
+                    .iter()
+                    .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                {
+                    for branch in [&named[0], &named[2]] {
+                        if Self::python_target_reads_after(*branch, source, name, 0) {
+                            found = Some(node.start_byte());
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// The plain stores in an assignment target: bare names a tuple or
+    /// list binds, through nesting and splats. Subscripts, attributes,
+    /// calls, lambdas and walruses bind nothing plain — the helper owns
+    /// the walruses — so those subtrees stay pruned.
+    fn python_plain_stores(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+        match node.kind() {
+            "attribute"
+            | "subscript"
+            | "call"
+            | "lambda"
+            | "named_expression"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {}
+            "identifier" => {
+                let name = source[node.byte_range()].trim().to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_plain_stores(child, source, out);
+                }
+            }
+        }
+    }
+
+    /// Whether the target reads the name after the walrus runs: any
+    /// callee use past the walrus end, outside the walrus itself. Such
+    /// a read sees the walrus value, so the walrus stamps at its own
+    /// end; anything else stamps at the statement end, which stays
+    /// invisible to the right-hand side's earlier reads — and silences
+    /// it where the target re-reads the name. Only callee uses count:
+    /// a bare read files no edge, while a property name (`obj.x`) or a
+    /// keyword label reads nothing at all. A use under a lambda runs
+    /// after the bind, so it counts; a shadowed body still needs the
+    /// stamp for its own calls. A comprehension element runs during the
+    /// target, so it counts too.
+    fn python_target_has_later_read(
+        target: tree_sitter::Node,
+        right: Option<tree_sitter::Node>,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        Self::python_target_reads_after(target, source, name, walrus_end)
+            || right.is_some_and(|held| Self::python_chain_reads_after(held, source, name))
+    }
+
+    /// Whether the comprehension pairs a filter-bound walrus with an
+    /// element read: the filter extra owns the shape, stamping where
+    /// the element sits. The stamp below and the loop-carried keep
+    /// share this predicate, so the ownership never drifts between
+    /// them: neutering the stamp never moves a shape into the keep.
+    fn python_comp_filter_match(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        let mut element_read = false;
+        let mut filter_binds = false;
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "for_in_clause" | "if_clause") {
+                continue;
+            }
+            if child.is_named() && Self::python_target_reads_after(child, source, name, 0) {
+                element_read = true;
+            }
+        }
+        let mut collect = |node: tree_sitter::Node| -> bool {
+            if filter_binds {
+                return false;
+            }
+            if node.kind() == "if_clause" {
+                let mut held = Vec::new();
+                Self::python_walrus_targets(node, source, &mut held);
+                if held
+                    .iter()
+                    .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                {
+                    filter_binds = true;
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(node, &mut collect);
+        filter_binds && element_read
+    }
+
+    /// Where a filter must read this walrus: the byte an element read
+    /// answers to. A comprehension filter runs before the element it
+    /// guards, whatever the bytes say, so the element needs a stamp
+    /// where it sits; no walrus-end stamp reaches back to it. The
+    /// iterable runs first and stays out.
+    fn python_comp_filter_stamp(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> Option<usize> {
+        let mut found = None;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found.is_some() {
+                return false;
+            }
+            match node.kind() {
+                "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression" => {
+                    if Self::python_comp_filter_match(node, source, name, walrus_end) {
+                        found = Some(node.start_byte());
+                        return false;
+                    }
+                    true
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Whether any chained target under the value reads the name: every
+    /// nested store's target runs after the current one, so no byte
+    /// gate applies. Walrus bindings never count — a name node is no
+    /// callee use — while their values may still read.
+    fn python_chain_reads_after(right: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if matches!(node.kind(), "assignment" | "augmented_assignment") {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if Self::python_target_reads_after(left, source, name, 0) {
+                        found = true;
+                    }
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    if Self::python_chain_reads_after(right, source, name) {
+                        found = true;
+                    }
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(right, &mut visit);
+        found
+    }
+
+    /// The read half of the later-read rule, one node at a time.
+    fn python_target_reads_after(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        match node.kind() {
+            "identifier" => {
+                node.start_byte() > walrus_end
+                    && source[node.byte_range()].trim() == name
+                    && Self::python_is_callee_use(node)
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Self::python_target_reads_after(child, source, name, walrus_end) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether the identifier calls something: a call head, through
+    /// attribute and subscript chains and parentheses. Anything else —
+    /// a property name, a keyword label, a bound parameter, a bare
+    /// read — files no edge.
+    fn python_is_callee_use(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            match parent.kind() {
+                "attribute" => {
+                    if parent
+                        .child_by_field_name("attribute")
+                        .is_some_and(|held| held.id() == current.id())
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                "subscript" => {
+                    if !parent
+                        .child_by_field_name("value")
+                        .is_some_and(|held| held.id() == current.id())
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                "parenthesized_expression" => {
+                    current = parent;
+                }
+                "call" => {
+                    return parent
+                        .child_by_field_name("function")
+                        .is_some_and(|held| held.id() == current.id());
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the name keeps its statement-start stamp: the target
+    /// also plain-stores it, or a read runs after the walrus binds —
+    /// a deferred body, a loop-carried trip, or a pre-star keyword,
+    /// through the target or the right-hand side alike. Only the
+    /// start stamp kills those reads.
+    fn python_keep_start_stamp(
+        left: tree_sitter::Node,
+        right: Option<tree_sitter::Node>,
+        source: &str,
+        name: &str,
+        target_walrus: &[(usize, String)],
+    ) -> bool {
+        let mut plain = Vec::new();
+        Self::python_plain_stores(left, source, &mut plain);
+        if plain.iter().any(|held| held == name) {
+            return true;
+        }
+        if Self::python_deferred_call(left, source, name)
+            || right.is_some_and(|held| Self::python_deferred_call(held, source, name))
+        {
+            return true;
+        }
+        target_walrus.iter().any(|(wat, bound)| {
+            bound == name && Self::python_loop_carried(left, source, name, *wat)
+        })
+    }
+
+    /// Walrus targets under a nested store's target, with their own
+    /// bytes: in a chained assignment the inner store binds its target
+    /// when it runs, after the value reads. Timeline callers stamp the
+    /// nested pairs at the statement end and the kept pairs, keyed by
+    /// their own bytes, at the value start. Only chained stores nest
+    /// this way — no expression holds an assignment — so the walk
+    /// prunes nothing else.
+    fn python_walrus_nested_store_targets(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<(usize, String)>,
+        kept: &mut Vec<(usize, String)>,
+    ) {
+        // Every nested store's target under the value. Textually later
+        // targets run later, so one byte-gated check across all of them
+        // orders every walrus: a callee use past its end sees its value.
+        let mut lefts: Vec<tree_sitter::Node> = Vec::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if matches!(current.kind(), "assignment" | "augmented_assignment") {
+                if let Some(left) = current.child_by_field_name("left") {
+                    lefts.push(left);
+                }
+                if let Some(right) = current.child_by_field_name("right") {
+                    stack.push(right);
+                }
+            } else {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut walruses: Vec<(usize, String)> = Vec::new();
+        for left in &lefts {
+            Self::python_walrus_targets(*left, source, &mut walruses);
+        }
+        for (at, name) in walruses {
+            // Byte-gated across every nested target, plus the
+            // condition-first rule in the walrus's own target.
+            let later = lefts
+                .iter()
+                .any(|held| Self::python_target_reads_after(*held, source, &name, at))
+                || lefts
+                    .iter()
+                    .any(|held| Self::python_cond_branch_stamp(*held, source, &name, at).is_some());
+            if !later {
+                // A deferred or loop-carried read through the value
+                // runs after the nested bind: the caller stamps those
+                // pairs at the value start instead.
+                let keep = lefts.iter().any(|held| {
+                    let mut single = Vec::new();
+                    Self::python_walrus_targets(*held, source, &mut single);
+                    single
+                        .iter()
+                        .any(|(bat, bound)| *bat == at && bound == &name)
+                        && Self::python_keep_start_stamp(*held, Some(node), source, &name, &single)
+                });
+                if keep {
+                    kept.push((at, name));
+                } else {
+                    out.push((at, name));
+                }
+            }
+        }
     }
 
     /// Stamp one binding into a scope's timeline, with a killing event
@@ -14003,6 +14659,15 @@ impl TreeSitterAnalyzer {
                             }
                         }
                     }
+                    // Walruses in the headers bind in the enclosing
+                    // scope each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
                     false
                 }
                 // A class body binds the class namespace, never the
@@ -14020,9 +14685,29 @@ impl TreeSitterAnalyzer {
                             }
                         }
                     }
+                    // Walruses in the bases bind in the enclosing scope
+                    // each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
                     false
                 }
-                "lambda" => false,
+                "lambda" => {
+                    // Walruses in the parameters bind in the enclosing
+                    // scope each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
                 "assignment" | "augmented_assignment" => {
                     let Some(left) = node.child_by_field_name("left") else {
                         return false;
@@ -14039,6 +14724,22 @@ impl TreeSitterAnalyzer {
                             if !skip.contains(&name) {
                                 bound.insert(name);
                             }
+                        }
+                    }
+                    // Walruses in the right-hand side and in a target
+                    // subscript bind each trip: the head owns them too.
+                    // The arm never descends, so the prune sites above
+                    // never see them either.
+                    let mut targets = Vec::new();
+                    if let Some(right) = node.child_by_field_name("right") {
+                        Self::python_walrus_targets(right, source, &mut targets);
+                    }
+                    if left.kind() != "identifier" {
+                        Self::python_walrus_targets(left, source, &mut targets);
+                    }
+                    for (_, name) in targets {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
                         }
                     }
                     false
@@ -14391,7 +15092,135 @@ impl TreeSitterAnalyzer {
                 let Some(left) = node.child_by_field_name("left") else {
                     return false;
                 };
+                // A walrus in the right-hand side binds at its own end,
+                // the way a visited one does: later reads see unknown.
+                // The arm never descends, so the prune sites above never
+                // see it either — this covers every target shape,
+                // including attribute stores, which bind nothing
+                // themselves. Recorded before the target's own stamps
+                // below, the way source order reads: the timeline takes
+                // the last binding recorded at or before the read.
+                if !in_loop {
+                    if let Some(right) = node.child_by_field_name("right") {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(right, source, &mut targets);
+                        let mut nested: Vec<(usize, String)> = Vec::new();
+                        let mut kept: Vec<(usize, String)> = Vec::new();
+                        Self::python_walrus_nested_store_targets(
+                            right,
+                            source,
+                            &mut nested,
+                            &mut kept,
+                        );
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            // A nested store binds its target when it
+                            // runs, after the value reads: those stamp
+                            // at the statement end, unless the nested
+                            // target reads the name again. The rest
+                            // stamp where they stand. A kept pair
+                            // stamps at the value start instead.
+                            let at = if kept.contains(&(at, name.clone())) {
+                                right.start_byte()
+                            } else if nested.contains(&(at, name.clone())) {
+                                node.end_byte()
+                            } else {
+                                at
+                            };
+                            Self::python_stamp_binding(
+                                at,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
                 if left.kind() == "attribute" {
+                    // A walrus in the attribute's object binds when the
+                    // target evaluates, after the right-hand side: the
+                    // statement-end stamp stays invisible to the
+                    // right-hand side's own reads and kills later ones.
+                    // A read of the same name later inside the object
+                    // stamps at the walrus end instead, the way a
+                    // subscript target's does.
+                    if !in_loop {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(left, source, &mut targets);
+                        let right = node.child_by_field_name("right");
+                        for (wat, name) in &targets {
+                            if read.skip.contains(name) {
+                                continue;
+                            }
+                            let at = if Self::python_target_has_later_read(
+                                left, right, source, name, *wat,
+                            ) {
+                                *wat
+                            } else {
+                                node.end_byte()
+                            };
+                            Self::python_stamp_binding(
+                                at,
+                                name.clone(),
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                            // A branch reading through a condition-bound
+                            // walrus needs its own stamp where the
+                            // branches sit: the condition runs first.
+                            if let Some(extra) =
+                                Self::python_cond_branch_stamp(left, source, name, *wat)
+                            {
+                                Self::python_stamp_binding(
+                                    extra,
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                            // A filter reading through a filter-bound
+                            // walrus needs its own stamp where the
+                            // element sits: the filter runs first.
+                            if let Some(extra) =
+                                Self::python_comp_filter_stamp(left, source, name, *wat)
+                            {
+                                Self::python_stamp_binding(
+                                    extra,
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                            // Deferred and loop-carried reads need the
+                            // statement-start stamp too, the way the
+                            // bound path keeps it.
+                            if Self::python_keep_start_stamp(left, right, source, name, &targets) {
+                                Self::python_stamp_binding(
+                                    node.start_byte(),
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                        }
+                    }
                     return false;
                 }
                 if left.kind() == "identifier" {
@@ -14530,11 +15359,30 @@ impl TreeSitterAnalyzer {
                 }
                 let mut bound = Vec::new();
                 Self::python_left_binds(left, source, &mut bound);
+                // Walrus targets in the target bind at the statement
+                // end (below), so they skip the statement-start stamp:
+                // the right-hand side reads what the bind has not yet
+                // replaced. Names that keep the stamp (below) still
+                // take it.
+                let mut target_walrus = Vec::new();
+                Self::python_walrus_targets(left, source, &mut target_walrus);
+                let right = node.child_by_field_name("right");
                 for name in bound {
                     if read.skip.contains(&name) {
                         continue;
                     }
                     if in_loop {
+                        continue;
+                    }
+                    if target_walrus.iter().any(|(_, held)| held == &name)
+                        && !Self::python_keep_start_stamp(
+                            left,
+                            right,
+                            source,
+                            &name,
+                            &target_walrus,
+                        )
+                    {
                         continue;
                     }
                     Self::python_stamp_binding(
@@ -14546,6 +15394,70 @@ impl TreeSitterAnalyzer {
                         write.bindings,
                         &mut *write.events,
                     );
+                }
+                // A walrus in an assignment target binds at the
+                // statement end: the right-hand side reads what the
+                // bind has not yet replaced. A read of the same name
+                // later inside the target sees the walrus value
+                // instead, so it stamps at the walrus end: that keeps
+                // `d[x := w] = x.m()` on the old value while silencing
+                // `d[(x := w), x.m()]` and `d[x := w][x.m()]`.
+                if !in_loop {
+                    for (wat, name) in target_walrus {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        let at = if Self::python_target_has_later_read(
+                            left, right, source, &name, wat,
+                        ) {
+                            wat
+                        } else {
+                            node.end_byte()
+                        };
+                        Self::python_stamp_binding(
+                            at,
+                            name.clone(),
+                            None,
+                            conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                        // A branch reading through a condition-bound
+                        // walrus needs its own stamp where the branches
+                        // sit: the condition runs first. A same-name
+                        // value read may go silent with it — no one
+                        // stamp serves both.
+                        if let Some(extra) =
+                            Self::python_cond_branch_stamp(left, source, &name, wat)
+                        {
+                            Self::python_stamp_binding(
+                                extra,
+                                name.clone(),
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                        // A filter reading through a filter-bound walrus
+                        // needs its own stamp where the element sits:
+                        // the filter runs first.
+                        if let Some(extra) =
+                            Self::python_comp_filter_stamp(left, source, &name, wat)
+                        {
+                            Self::python_stamp_binding(
+                                extra,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
                 }
                 false
             }
@@ -14559,6 +15471,52 @@ impl TreeSitterAnalyzer {
                             // pre-statement value.
                             Self::python_stamp_binding(
                                 node.end_byte(),
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    } else if !in_loop {
+                        // An augmented store evaluates its target first:
+                        // a walrus there binds at its own end, before the
+                        // right-hand side runs. Recorded before the
+                        // right-hand side's own below, the way source
+                        // order reads.
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(left, source, &mut targets);
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            Self::python_stamp_binding(
+                                at,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                // A walrus in the right-hand side binds at its own end,
+                // the way a visited one does; the arm never descends.
+                // (No nested-store partition here: an augmented value
+                // is an expression, which holds no assignment.)
+                if !in_loop {
+                    if let Some(right) = node.child_by_field_name("right") {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(right, source, &mut targets);
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            Self::python_stamp_binding(
+                                at,
                                 name,
                                 None,
                                 conditional,
@@ -15538,8 +16496,8 @@ impl TreeSitterAnalyzer {
     /// Walk one function body stamping rebinding into its timeline.
     /// Straight-line code stamps; conditionals stamp with a killing
     /// event; loop bodies stamp nothing — the loop's head event owns
-    /// them. Comprehensions prune: their write.bindings never leak, except a
-    /// walrus inside one, which stays unmodeled.
+    /// them. Comprehensions prune: their write.bindings never leak, except
+    /// a walrus inside one, which stamps unknown in the enclosing scope.
     fn python_overlay_block(
         node: tree_sitter::Node,
         source: &str,
@@ -15560,7 +16518,9 @@ impl TreeSitterAnalyzer {
                 // A nested definition rebinds its name to something no
                 // call can prove: stamp it, then prune (its body gets
                 // its own walk). A `def K` shadows a class K the same
-                // way a module-level one does.
+                // way a module-level one does. Walruses in the headers
+                // bind here, so they stamp unknown the way visited ones
+                // do; the body stays pruned.
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if name_node.kind() == "identifier" {
                         let name = source[name_node.byte_range()].trim().to_string();
@@ -15580,6 +16540,24 @@ impl TreeSitterAnalyzer {
                         }
                     }
                 }
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (at, name) in headers {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
                 return;
             }
             "class_definition" => {
@@ -15587,7 +16565,34 @@ impl TreeSitterAnalyzer {
                 // name: kill it the way a conditional write kills. A
                 // straight-line one needs no stamp — the class table
                 // reads it, and the capture resolver orders it after
-                // earlier bindings itself.
+                // earlier bindings itself. Walruses in the bases bind
+                // here either way, so they stamp unknown — except a
+                // same-name one, whose value the class rebind kills.
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    let defined = node
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    for (at, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
                 if Self::python_class_def_straight(node) {
                     return;
                 }
@@ -15605,7 +16610,30 @@ impl TreeSitterAnalyzer {
             | "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
-            | "generator_expression" => return,
+            | "generator_expression" => {
+                // The subtree binds nothing itself, but a walrus in it
+                // binds the enclosing scope: stamp those targets unknown
+                // and prune the rest.
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (at, name) in headers {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                return;
+            }
             "if_statement" => {
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
