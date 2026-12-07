@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 6;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 7;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -665,17 +665,37 @@ type AccessScope = (
     Option<String>,
 );
 
+/// One timestamped value binding: its byte, its name, the type it
+/// proves (if any), and where that value comes from (if known).
+type PythonBinding = (usize, String, Option<String>, Option<PythonValueOrigin>);
+
+/// A cross-scope name resolution: the type (if bound) beside where its
+/// value comes from (if known). `None` is an unbound name.
+type PythonResolved = Option<(Option<String>, Option<PythonValueOrigin>)>;
+
 /// Flow facts for one Python file: timestamped bindings per
-/// function scope (byte, name, type) in source order, textual
-/// rebinding events per scope (byte offset, name; `None` is a star
-/// import and kills every name), loop head events beside their loop
-/// (a loop that can rebind anything pushes a star), and the
+/// function scope (byte, name, type, value origin) in source order,
+/// textual rebinding events per scope (byte offset, name; `None` is a
+/// star import and kills every name), loop head events beside their
+/// loop (a loop that can rebind anything pushes a star), and the
 /// attribute deletions with their deleter's function span and byte.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PythonFlow {
-    bindings: Vec<Vec<(usize, String, Option<String>)>>,
+    bindings: Vec<Vec<PythonBinding>>,
     events: Vec<Vec<(usize, Option<String>)>>,
     attr_dels: Vec<(String, String, usize, usize, usize)>,
+}
+
+/// Where one timestamped value comes from: a class definition (or
+/// `cls`, or a copy of either) versus an instance-typed value (a call
+/// result, `self`, an annotated parameter, or a copy). `None` at a
+/// binding means the origin is unknown, and the call head still files
+/// the edge there. The call-head arm drops `__init__` edges only for
+/// explicit `Instance`; receivers never consult it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PythonValueOrigin {
+    Class,
+    Instance,
 }
 
 /// Where one rebinding sits: straight-line code runs once in order,
@@ -699,7 +719,7 @@ struct PythonScopeRead<'a> {
 /// The per-scope timeline one overlay walk fills: timestamped bindings
 /// beside their killing events.
 struct PythonScopeWrite<'a> {
-    bindings: &'a mut Vec<(usize, String, Option<String>)>,
+    bindings: &'a mut Vec<PythonBinding>,
     events: &'a mut Vec<(usize, Option<String>)>,
 }
 
@@ -708,7 +728,7 @@ struct PythonScopeWrite<'a> {
 /// one bundle, so the class pass takes seven arguments, not nine.
 struct PythonTimelines<'a> {
     scopes: &'a [AccessScope],
-    bindings: &'a [Vec<(usize, String, Option<String>)>],
+    bindings: &'a [Vec<PythonBinding>],
     events: &'a [Vec<(usize, Option<String>)>],
 }
 
@@ -722,7 +742,7 @@ type PythonBodyClasses = Vec<(String, String, usize, bool, bool)>;
 type PythonEnclosingTimeline = (
     usize,
     usize,
-    Vec<(usize, String, Option<String>)>,
+    Vec<PythonBinding>,
     Vec<(usize, Option<String>)>,
 );
 
@@ -9047,13 +9067,13 @@ impl TreeSitterAnalyzer {
                                 if let Some(idx) = holder {
                                     let bound = scopes.scopes[idx].2.contains_key(call.as_str())
                                         || scopes.flow.bindings.get(idx).is_some_and(|bound| {
-                                            bound.iter().any(|(at, known, _)| {
+                                            bound.iter().any(|(at, known, _, _)| {
                                                 known == call.as_str() && *at <= byte
                                             })
                                         })
                                         || scopes.globals.contains_key(call.as_str());
                                     if !bound {
-                                        if let Some(qualified) = Self::python_site_resolve(
+                                        if let Some((qualified, origin)) = Self::python_site_resolve(
                                             scopes,
                                             ctx.tree.root_node(),
                                             ctx.source,
@@ -9064,7 +9084,12 @@ impl TreeSitterAnalyzer {
                                             // not just classes: an annotation
                                             // alias proves nothing to
                                             // construct. Only a recorded class
-                                            // files the edge.
+                                            // files the edge — and only where
+                                            // the resolver's report says its
+                                            // value is a class, never an
+                                            // instance it was copied from.
+                                            // Unknown origins still file
+                                            // the edge.
                                             let known =
                                                 scopes.scope_classes.values().any(|defined| {
                                                     defined.values().any(|q| q == &qualified)
@@ -9074,7 +9099,12 @@ impl TreeSitterAnalyzer {
                                                             .any(|(_, q, _, _, _)| q == &qualified)
                                                     },
                                                 );
-                                            if known && !qualifieds.contains(&qualified) {
+                                            let class_answered = origin
+                                                .is_none_or(|o| o == PythonValueOrigin::Class);
+                                            if known
+                                                && class_answered
+                                                && !qualifieds.contains(&qualified)
+                                            {
                                                 qualifieds.push(qualified);
                                             }
                                         }
@@ -13753,31 +13783,20 @@ impl TreeSitterAnalyzer {
     /// Stamp one binding into a scope's timeline, with a killing event
     /// where the binding is conditional: reads before the byte keep the
     /// earlier value, reads after an unconditional one take this one,
-    /// and reads after a conditional one take nothing. A rebinding the
-    /// timeline already proves records nothing: the value stands
-    /// confirmed.
+    /// and reads after a conditional one take nothing. Every
+    /// unconditional write is stamped, even where the timeline already
+    /// proves the same type: reads take the last value written, not
+    /// the last time its type changed, so a closure can see it.
     fn python_stamp_binding(
         byte: usize,
         name: String,
         ty: Option<String>,
         conditional: bool,
-        bindings: &mut Vec<(usize, String, Option<String>)>,
+        origin: Option<PythonValueOrigin>,
+        bindings: &mut Vec<PythonBinding>,
         events: &mut Vec<(usize, Option<String>)>,
     ) {
-        let confirmed = bindings.iter().rev().find_map(|(at, known, proven)| {
-            if known == &name && *at < byte {
-                Some(proven.clone())
-            } else {
-                None
-            }
-        });
-        // A confirming write changes nothing a read can see — but only
-        // where it runs unconditionally. A conditional confirm still
-        // kills what follows: the other branch may hold anything.
-        if !conditional && confirmed.is_some_and(|proven| proven == ty) {
-            return;
-        }
-        bindings.push((byte, name.clone(), ty));
+        bindings.push((byte, name.clone(), ty, origin));
         if conditional {
             events.push((byte, Some(name)));
         }
@@ -13789,7 +13808,7 @@ impl TreeSitterAnalyzer {
     fn python_overlay_delete(
         node: tree_sitter::Node,
         source: &str,
-        bindings: &mut Vec<(usize, String, Option<String>)>,
+        bindings: &mut Vec<PythonBinding>,
         events: &mut Vec<(usize, Option<String>)>,
         conditional: bool,
         in_loop: bool,
@@ -13806,6 +13825,7 @@ impl TreeSitterAnalyzer {
                             name,
                             None,
                             conditional,
+                            None,
                             bindings,
                             events,
                         );
@@ -14131,7 +14151,7 @@ impl TreeSitterAnalyzer {
             return None;
         }
         let mut is_static = false;
-        let mut is_classmethod = false;
+        let is_classmethod = Self::python_is_classmethod(function, source);
         if let Some(decorated) = function
             .parent()
             .filter(|parent| parent.kind() == "decorated_definition")
@@ -14148,15 +14168,38 @@ impl TreeSitterAnalyzer {
                 if text == "staticmethod" || text.ends_with(".staticmethod") {
                     is_static = true;
                 }
-                if text == "classmethod" || text.ends_with(".classmethod") {
-                    is_classmethod = true;
-                }
             }
         }
         if is_static || !(is_classmethod || name == "self") {
             return None;
         }
         file.and_then(|file| Self::python_owner_qualifier(function, source, file))
+    }
+
+    /// Whether a method's first parameter binds its class: a
+    /// classmethod's first parameter, whatever it is called. Origins
+    /// are named by method, not by spelling.
+    fn python_is_classmethod(function: tree_sitter::Node, source: &str) -> bool {
+        let Some(decorated) = function
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+        else {
+            return false;
+        };
+        let mut cursor = decorated.walk();
+        for child in decorated.children(&mut cursor) {
+            if child.kind() != "decorator" {
+                continue;
+            }
+            let text = source[child.byte_range()]
+                .trim()
+                .trim_start_matches('@')
+                .trim();
+            if text == "classmethod" || text.ends_with(".classmethod") {
+                return true;
+            }
+        }
+        false
     }
 
     /// The declared type a scope chain holds about a bare name, without
@@ -14203,7 +14246,7 @@ impl TreeSitterAnalyzer {
             if index < built.flow.bindings.len()
                 && built.flow.bindings[index]
                     .iter()
-                    .any(|(at, known, _)| known == name && *at <= byte)
+                    .any(|(at, known, _, _)| known == name && *at <= byte)
             {
                 return true;
             }
@@ -14283,37 +14326,40 @@ impl TreeSitterAnalyzer {
     }
     /// What one scope's stamped timeline proves about a bare name at
     /// one byte: the latest binding at or before the byte wins, and a
-    /// killing event before it unproves. `None` means the scope never
-    /// binds the name — fall through to the outer scope. `Some` is the
-    /// binding, `None` inside it a name bound but unproven: a
-    /// parameter or an earlier statement shadows the outer scope
-    /// whether or not it proves a type. Loop-back reads stay a
-    /// residual: a write later in the same loop is not stamped yet
+    /// killing event before it unproves, whether or not a binding
+    /// timestamps the name. `None` means the scope never binds the
+    /// name — fall through to the outer scope. `Some` is the binding,
+    /// `None` inside it a name bound but unproven: a parameter or an
+    /// earlier statement shadows the outer scope whether or not it
+    /// proves a type. The answer pairs the winning write's type with
+    /// its value origin, or `None` where no write answers. Loop-back
+    /// reads stay a residual: a write later in the same loop is not
     /// while the overlay walks, so a factory head shadowed only
     /// after the read misproves, and the site pass kills reads of
     /// rebound names, not of names their derivation read.
     fn python_timeline_lookup(
-        bindings: &[(usize, String, Option<String>)],
+        bindings: &[PythonBinding],
         events: &[(usize, Option<String>)],
         byte: usize,
         name: &str,
-    ) -> Option<Option<String>> {
-        let mut latest: Option<&Option<String>> = None;
-        for (at, known, proven) in bindings {
+    ) -> PythonResolved {
+        let mut latest: Option<(&Option<String>, &Option<PythonValueOrigin>)> = None;
+        for (at, known, proven, origin) in bindings {
             if known == name && *at <= byte {
-                latest = Some(proven);
+                latest = Some((proven, origin));
             }
         }
-        // A killing event unproves even where no binding timestamps
-        // the name: loop-body and conditional writes stamp no
-        // bindings of their own, but the name may still hold anything
-        // where the class table or a copy would read it.
+        // A killing event unproves even where a binding timestamps the
+        // name: loop-body writes stamp nothing, and conditional writes
+        // stamp only a conditional binding, but the name may still hold
+        // anything where the class table or a copy would read it. Kill
+        // records carry the name, never the right-hand side's type.
         if events.iter().any(|(at, rebound)| {
             *at < byte && rebound.as_deref().is_none_or(|rebound| rebound == name)
         }) {
-            return Some(None);
+            return Some((None, None));
         }
-        latest.cloned()
+        latest.map(|(proven, origin)| (proven.clone(), *origin))
     }
 
     /// One rebinding statement into a scope's timeline, with its textual
@@ -14322,14 +14368,13 @@ impl TreeSitterAnalyzer {
     /// binding form stamps unknown. The event byte is the end of the
     /// bound name for plain and augmented assignments — the right-hand
     /// side reads what the bind has not yet replaced — and the
-    /// statement start for everything else. A rebinding the timeline
-    /// already proves records nothing: the value stands confirmed.
+    /// statement start for everything else.
     /// Returns whether the walk recurses: binding forms never nest a
     /// scope, so only loop and conditional bodies do.
     fn python_overlay_visit(
         node: tree_sitter::Node,
         source: &str,
-        resolve: &dyn Fn(usize, &str) -> Option<Option<String>>,
+        resolve: &dyn Fn(usize, &str) -> PythonResolved,
         attrs: &mut HashMap<String, HashMap<String, Option<String>>>,
         ctx: PythonRebindCtx,
         read: &PythonScopeRead<'_>,
@@ -14367,80 +14412,117 @@ impl TreeSitterAnalyzer {
                         .child_by_field_name("type")
                         .and_then(|type_node| Self::python_type_name(type_node, source));
                     let right = node.child_by_field_name("right");
-                    let rhs_proven = right.and_then(|right| {
-                        // The timeline stamped so far shadows the
-                        // declarations: a parameter or an earlier
-                        // statement binds the name, whatever the
-                        // outer scope says. Only an unbound name
-                        // falls through to it. A proven copy still
-                        // consults a straight class past its winning
-                        // write, the way a direct read does.
-                        let lookup = |proven_name: &str| match Self::python_timeline_lookup(
-                            write.bindings,
-                            write.events,
-                            right.start_byte(),
-                            proven_name,
-                        ) {
-                            Some(ty) if ty.is_some() => match read
-                                .class_scopes
-                                .scopes
-                                .iter()
-                                .filter(|(start, end, _, _)| {
-                                    right.start_byte() >= *start && right.start_byte() < *end
-                                })
-                                .min_by_key(|(start, end, _, _)| *end - *start)
-                            {
-                                Some((holder_start, holder_end, _, _)) => {
-                                    let winner = Self::python_winning_at(
-                                        write.bindings,
-                                        right.start_byte(),
-                                        proven_name,
-                                    )
-                                    .unwrap_or(*holder_start);
-                                    match Self::python_winning_class_at(
-                                        read.class_scopes.body_classes,
-                                        *holder_start,
-                                        *holder_end,
-                                        right.start_byte(),
-                                        winner,
-                                        proven_name,
-                                    ) {
-                                        Some((at, qualified, true, in_loop))
-                                            if Self::python_class_proves(
-                                                in_loop,
-                                                write.bindings,
-                                                write.events,
-                                                proven_name,
-                                                at,
-                                            ) =>
-                                        {
-                                            Some(Some(qualified))
-                                        }
-                                        Some(_) => Some(None),
-                                        None => Some(ty),
-                                    }
-                                }
-                                None => Some(ty),
-                            },
-                            Some(ty) => Some(ty),
-                            None => resolve(right.start_byte(), proven_name),
-                        };
-                        Self::python_value_type(right, source, &lookup, &|head| {
-                            Self::python_class_lookup(
-                                read.class_scopes.scopes,
-                                read.class_scopes.scope_classes,
-                                read.class_scopes.body_classes,
+                    let (rhs_proven, rhs_ident_origin) = right
+                        .map(|right| {
+                            // The timeline stamped so far shadows the
+                            // declarations: a parameter or an earlier
+                            // statement binds the name, whatever the
+                            // outer scope says. Only an unbound name
+                            // falls through to it. A proven copy still
+                            // consults a straight class past its winning
+                            // write, the way a direct read does.
+                            let lookup = |proven_name: &str| match Self::python_timeline_lookup(
+                                write.bindings,
+                                write.events,
                                 right.start_byte(),
-                                head,
-                            )
+                                proven_name,
+                            ) {
+                                Some((ty, origin)) if ty.is_some() => match read
+                                    .class_scopes
+                                    .scopes
+                                    .iter()
+                                    .filter(|(start, end, _, _)| {
+                                        right.start_byte() >= *start && right.start_byte() < *end
+                                    })
+                                    .min_by_key(|(start, end, _, _)| *end - *start)
+                                {
+                                    Some((holder_start, holder_end, _, _)) => {
+                                        let winner = Self::python_winning_at(
+                                            write.bindings,
+                                            right.start_byte(),
+                                            proven_name,
+                                        )
+                                        .unwrap_or(*holder_start);
+                                        match Self::python_winning_class_at(
+                                            read.class_scopes.body_classes,
+                                            *holder_start,
+                                            *holder_end,
+                                            right.start_byte(),
+                                            winner,
+                                            proven_name,
+                                        ) {
+                                            Some((at, qualified, true, in_loop))
+                                                if Self::python_class_proves(
+                                                    in_loop,
+                                                    write.bindings,
+                                                    write.events,
+                                                    proven_name,
+                                                    at,
+                                                ) =>
+                                            {
+                                                Some((
+                                                    Some(qualified),
+                                                    Some(PythonValueOrigin::Class),
+                                                ))
+                                            }
+                                            Some(_) => Some((None, None)),
+                                            None => Some((ty, origin)),
+                                        }
+                                    }
+                                    None => Some((ty, origin)),
+                                },
+                                Some((ty, origin)) => Some((ty, origin)),
+                                None => resolve(right.start_byte(), proven_name),
+                            };
+                            // An identifier right-hand side resolves once: the
+                            // lookup reports the type and where the value
+                            // came from together — the class-table override
+                            // and the cross-scope resolve included — never a
+                            // second query or a re-derived predicate. Any
+                            // other right-hand side goes through the
+                            // value-type query, whose adapter keeps unbound
+                            // names unbound.
+                            if right.kind() == "identifier" {
+                                let (ty, origin) = lookup(source[right.byte_range()].trim())
+                                    .unwrap_or((None, None));
+                                let ident_origin = ty.clone().and(origin);
+                                (ty, ident_origin)
+                            } else {
+                                let proven = Self::python_value_type(
+                                    right,
+                                    source,
+                                    &|head| lookup(head).map(|(ty, _)| ty),
+                                    &|head| {
+                                        Self::python_class_lookup(
+                                            read.class_scopes.scopes,
+                                            read.class_scopes.scope_classes,
+                                            read.class_scopes.body_classes,
+                                            right.start_byte(),
+                                            head,
+                                        )
+                                    },
+                                );
+                                (proven, None)
+                            }
                         })
-                    });
+                        .unwrap_or((None, None));
+                    // Origin of the proven value, stamped beside it: a
+                    // proven call builds an instance; a proven copy keeps
+                    // the lookup's reported origin; an annotation governs
+                    // an instance type. Unknown stays unknown: an unknown
+                    // origin still files the edge.
+                    let origin = match right.map(|right| right.kind()) {
+                        Some("call") => rhs_proven.as_ref().map(|_| PythonValueOrigin::Instance),
+                        Some("identifier") => rhs_ident_origin,
+                        _ => annotation.as_ref().map(|_| PythonValueOrigin::Instance),
+                    };
                     let ty = rhs_proven.or(annotation);
                     Self::python_stamp_binding(
                         node.end_byte(),
                         name,
                         ty,
                         conditional,
+                        origin,
                         write.bindings,
                         &mut *write.events,
                     );
@@ -14460,6 +14542,7 @@ impl TreeSitterAnalyzer {
                         name,
                         None,
                         conditional,
+                        None,
                         write.bindings,
                         &mut *write.events,
                     );
@@ -14479,6 +14562,7 @@ impl TreeSitterAnalyzer {
                                 name,
                                 None,
                                 conditional,
+                                None,
                                 write.bindings,
                                 &mut *write.events,
                             );
@@ -14510,6 +14594,7 @@ impl TreeSitterAnalyzer {
                                 name,
                                 None,
                                 conditional,
+                                None,
                                 write.bindings,
                                 &mut *write.events,
                             );
@@ -14530,6 +14615,7 @@ impl TreeSitterAnalyzer {
                                 name,
                                 None,
                                 conditional,
+                                None,
                                 write.bindings,
                                 &mut *write.events,
                             );
@@ -14559,6 +14645,7 @@ impl TreeSitterAnalyzer {
                             name,
                             None,
                             conditional,
+                            None,
                             write.bindings,
                             &mut *write.events,
                         );
@@ -14584,6 +14671,7 @@ impl TreeSitterAnalyzer {
                         name,
                         None,
                         conditional,
+                        None,
                         write.bindings,
                         &mut *write.events,
                     );
@@ -14791,7 +14879,7 @@ impl TreeSitterAnalyzer {
     /// prove. Callers pass the class's own definition byte.
     fn python_class_proves(
         in_loop: bool,
-        bindings: &[(usize, String, Option<String>)],
+        bindings: &[PythonBinding],
         events: &[(usize, Option<String>)],
         name: &str,
         def_at: usize,
@@ -14799,7 +14887,7 @@ impl TreeSitterAnalyzer {
         if !in_loop {
             return true;
         }
-        if bindings.iter().any(|(_, known, _)| known == name) {
+        if bindings.iter().any(|(_, known, _, _)| known == name) {
             return false;
         }
         !events.iter().any(|(at, rebound)| {
@@ -14809,13 +14897,9 @@ impl TreeSitterAnalyzer {
 
     /// The latest binding byte at or before one position, if any
     /// binding timestamps the name there.
-    fn python_winning_at(
-        bindings: &[(usize, String, Option<String>)],
-        byte: usize,
-        name: &str,
-    ) -> Option<usize> {
+    fn python_winning_at(bindings: &[PythonBinding], byte: usize, name: &str) -> Option<usize> {
         let mut won: Option<usize> = None;
-        for (at, known, _) in bindings.iter() {
+        for (at, known, _, _) in bindings.iter() {
             if known == name && *at <= byte && won.is_none_or(|held| *at >= held) {
                 won = Some(*at);
             }
@@ -15120,7 +15204,7 @@ impl TreeSitterAnalyzer {
         inner_def_byte: usize,
         name: &str,
         source: &str,
-    ) -> Option<Option<String>> {
+    ) -> PythonResolved {
         let scopes = class_scopes.scopes;
         let body_classes = class_scopes.body_classes;
         let scope_idx = entry.1;
@@ -15180,15 +15264,15 @@ impl TreeSitterAnalyzer {
         } else {
             min_mention
         };
-        let mut latest: Option<(usize, Option<String>)> = None;
-        for (at, known, proven) in bindings.iter() {
+        let mut latest: Option<(usize, Option<String>, Option<PythonValueOrigin>)> = None;
+        for (at, known, proven, origin) in bindings.iter() {
             if known == name {
                 let replace = match latest {
-                    Some((held, _)) => *at >= held,
+                    Some((held, _, _)) => *at >= held,
                     None => true,
                 };
                 if replace {
-                    latest = Some((*at, proven.clone()));
+                    latest = Some((*at, proven.clone(), *origin));
                 }
             }
         }
@@ -15210,19 +15294,19 @@ impl TreeSitterAnalyzer {
                 if Self::python_class_proves(in_loop, bindings, events, name, at)
                     && Self::python_class_survives(events, name, at, holder_end)
                 {
-                    Some(Some(qualified))
+                    Some((Some(qualified), Some(PythonValueOrigin::Class)))
                 } else {
                     // The class loses to a binding, a kill, or a later
                     // write the loop will make.
-                    Some(None)
+                    Some((None, None))
                 }
             }
             // A conditional definition kills, and so does a
             // loop-bodied one where the name binds elsewhere.
-            Some(_) => Some(None),
+            Some(_) => Some((None, None)),
             None => None,
         };
-        let Some((latest_at, proven)) = latest else {
+        let Some((latest_at, proven, latest_origin)) = latest else {
             // No binding: a kill anywhere in the scope shadows, and a
             // declaration answers after that. A class after the inner
             // definition binds the name where nothing else does.
@@ -15243,12 +15327,12 @@ impl TreeSitterAnalyzer {
                     if Self::python_class_proves(in_loop, bindings, events, name, at)
                         && Self::python_class_survives(events, name, at, holder_end)
                     {
-                        return Some(Some(qualified));
+                        return Some((Some(qualified), Some(PythonValueOrigin::Class)));
                     }
-                    return Some(None);
+                    return Some((None, None));
                 }
                 Some(_) if !escapes.is_empty() => {
-                    return Some(None);
+                    return Some((None, None));
                 }
                 _ => {}
             }
@@ -15256,14 +15340,16 @@ impl TreeSitterAnalyzer {
                 .iter()
                 .any(|(_, rebound)| rebound.as_deref().is_none_or(|rebound| rebound == name))
             {
-                return Some(None);
+                return Some((None, None));
             }
             return match scopes[scope_idx].2.get(name) {
                 None => None,
                 Some(ty) => match supersede(holder_start) {
-                    Some(Some(qualified)) => Some(Some(qualified)),
-                    Some(None) => Some(None),
-                    None => Some(ty.clone()),
+                    Some((Some(qualified), _)) => {
+                        Some((Some(qualified), Some(PythonValueOrigin::Class)))
+                    }
+                    Some((None, _)) => Some((None, None)),
+                    None => Some((ty.clone(), None)),
                 },
             };
         };
@@ -15300,13 +15386,13 @@ impl TreeSitterAnalyzer {
                 latest_at,
                 name,
             );
-            let (mut effective_at, mut effective) = match &class_win {
+            let (mut effective_at, mut effective, mut effective_origin) = match &class_win {
                 Some((at, qualified, true, in_loop))
                     if Self::python_class_proves(*in_loop, bindings, events, name, *at) =>
                 {
-                    (*at, Some(qualified.clone()))
+                    (*at, Some(qualified.clone()), Some(PythonValueOrigin::Class))
                 }
-                _ => (latest_at, proven),
+                _ => (latest_at, proven, latest_origin),
             };
             // A conditional definition kills instead of proving. A
             // loop-bodied class kills where the name binds elsewhere.
@@ -15317,7 +15403,7 @@ impl TreeSitterAnalyzer {
             if matches!(class_win, Some((_, _, false, _)))
                 || matches!(class_win, Some((at, _, true, in_loop)) if in_loop && !Self::python_class_proves(true, bindings, events, name, at))
             {
-                return Some(None);
+                return Some((None, None));
             }
             // A class after the inner definition dominates escapes
             // after it and races earlier ones: every mid-body call
@@ -15338,68 +15424,70 @@ impl TreeSitterAnalyzer {
                     if Self::python_class_proves(in_loop, bindings, events, name, at) {
                         effective_at = at;
                         effective = Some(qualified);
+                        effective_origin = Some(PythonValueOrigin::Class);
                     } else {
-                        return Some(None);
+                        return Some((None, None));
                     }
                 }
                 Some(_) if !escapes.is_empty() => {
-                    return Some(None);
+                    return Some((None, None));
                 }
                 _ => {}
             }
             // A kill at or after the winning write unproves it,
             // however timeless the kill.
             if !Self::python_class_survives(events, name, effective_at, holder_end) {
-                return Some(None);
+                return Some((None, None));
             }
-            return Some(effective);
+            return Some((effective, effective_origin));
         }
         // The invocation timing is uncertain: every value the name can
         // hold must agree.
-        let mut votes: Vec<(Option<String>, usize)> = Vec::new();
+        let mut votes: Vec<(Option<String>, usize, Option<PythonValueOrigin>)> = Vec::new();
         let mut mentioned = false;
         match Self::python_timeline_lookup(bindings, events, inner_def_byte, name) {
             None => {}
-            Some(ty) => {
+            Some((ty, origin)) => {
                 mentioned = true;
                 let at = Self::python_winning_at(bindings, inner_def_byte, name)
                     .unwrap_or(inner_def_byte);
-                votes.push((ty, at));
+                votes.push((ty, at, origin));
             }
         }
         if votes.is_empty() {
             if let Some(ty) = scopes[scope_idx].2.get(name) {
                 mentioned = true;
-                votes.push((ty.clone(), holder_start));
+                votes.push((ty.clone(), holder_start, None));
             }
         }
-        for (at, known, proven) in bindings.iter() {
+        for (at, known, proven, origin) in bindings.iter() {
             if known == name && *at > inner_def_byte {
                 mentioned = true;
-                votes.push((proven.clone(), *at));
+                votes.push((proven.clone(), *at, *origin));
             }
         }
         for (at, rebound) in events.iter() {
             if *at > inner_def_byte && rebound.as_deref().is_none_or(|rebound| rebound == name) {
                 mentioned = true;
-                votes.push((None, *at));
+                votes.push((None, *at, None));
             }
         }
         // A class after the inner definition races every mid-body
         // invocation, whose timing the analysis never knows: where
         // the name is otherwise known here, it contributes
-        // uncertainty, whatever it proves.
+        // uncertainty, whatever it proves. The race check starts at
+        // the definition itself, not at the newest vote: a later
+        // same-type rewrite must not hide a class it raced past.
         if mentioned {
-            let maxbyte = votes.iter().map(|(_, at)| *at).max().unwrap_or(0);
             if let Some((at, _, _, _)) = Self::python_post_class_at(
                 body_classes,
                 holder_start,
                 holder_end,
                 inner_def_byte,
-                maxbyte,
+                inner_def_byte,
                 name,
             ) {
-                votes.push((None, at));
+                votes.push((None, at, None));
             }
         }
         if !mentioned {
@@ -15408,7 +15496,14 @@ impl TreeSitterAnalyzer {
         let mut distinct = std::collections::HashSet::new();
         let mut unknown = false;
         let mut maxbyte = 0usize;
-        for (vote, at) in votes {
+        // The class verdict follows the origins: an explicit Instance
+        // anywhere in the agreeing votes drops it, while the agreed
+        // type still answers — so receivers keep their type where
+        // `__init__` edges drop. Unknown origins abstain: the edge is
+        // filed where nothing is known.
+        let mut instance_seen = false;
+        let mut class_seen = false;
+        for (vote, at, origin) in votes {
             maxbyte = maxbyte.max(at);
             match vote {
                 Some(ty) => {
@@ -15416,15 +15511,27 @@ impl TreeSitterAnalyzer {
                 }
                 None => unknown = true,
             }
+            match origin {
+                Some(PythonValueOrigin::Instance) => instance_seen = true,
+                Some(PythonValueOrigin::Class) => class_seen = true,
+                None => {}
+            }
         }
         if unknown || distinct.len() != 1 {
-            return Some(None);
+            return Some((None, None));
         }
         let ty = distinct.into_iter().next();
+        let verdict_origin = if instance_seen {
+            Some(PythonValueOrigin::Instance)
+        } else if class_seen {
+            Some(PythonValueOrigin::Class)
+        } else {
+            None
+        };
         match supersede(maxbyte) {
-            Some(Some(qualified)) => Some(Some(qualified)),
-            Some(None) => Some(None),
-            None => Some(ty),
+            Some((Some(qualified), _)) => Some((Some(qualified), Some(PythonValueOrigin::Class))),
+            Some((None, _)) => Some((None, None)),
+            None => Some((ty, verdict_origin)),
         }
     }
 
@@ -15436,7 +15543,7 @@ impl TreeSitterAnalyzer {
     fn python_overlay_block(
         node: tree_sitter::Node,
         source: &str,
-        resolve: &dyn Fn(usize, &str) -> Option<Option<String>>,
+        resolve: &dyn Fn(usize, &str) -> PythonResolved,
         attrs: &mut HashMap<String, HashMap<String, Option<String>>>,
         ctx: PythonRebindCtx,
         read: &PythonScopeRead<'_>,
@@ -15466,6 +15573,7 @@ impl TreeSitterAnalyzer {
                                 name,
                                 None,
                                 ctx == PythonRebindCtx::Conditional,
+                                None,
                                 write.bindings,
                                 &mut *write.events,
                             );
@@ -15543,6 +15651,7 @@ impl TreeSitterAnalyzer {
                             name,
                             None,
                             ctx == PythonRebindCtx::Conditional,
+                            None,
                             write.bindings,
                             &mut *write.events,
                         );
@@ -15610,7 +15719,7 @@ impl TreeSitterAnalyzer {
                     Self::python_overlay_block(child, source, resolve, attrs, ctx, read, write);
                 }
                 let mut killed: Vec<String> = Vec::new();
-                for (_, name, _) in write.bindings[from..].iter() {
+                for (_, name, _, _) in write.bindings[from..].iter() {
                     if !killed.iter().any(|held| held == name) {
                         killed.push(name.clone());
                     }
@@ -15717,7 +15826,7 @@ impl TreeSitterAnalyzer {
         enclosing.sort_by_key(|(span, _, _, _)| *span);
         let def_byte = function.start_byte();
         let func_chain = Self::python_func_chain(function);
-        let resolve = |byte: usize, name: &str| -> Option<Option<String>> {
+        let resolve = |byte: usize, name: &str| -> PythonResolved {
             for entry in enclosing.iter() {
                 if let Some(verdict) = Self::python_capture_state(
                     &PythonClassScopes {
@@ -15732,10 +15841,16 @@ impl TreeSitterAnalyzer {
                     name,
                     source,
                 ) {
+                    // Cross-scope copies keep the resolved type and its
+                    // origin together, so a deeper closure reads the
+                    // value the outer scope actually holds. Module-scope
+                    // captures carry no origin yet — module statements
+                    // are never overlaid (nothing overlays module scope) — so a
+                    // copy out of the module still files the edge.
                     return Some(verdict);
                 }
             }
-            Self::python_lookup_declared(snapshot, byte, name)
+            Self::python_lookup_declared(snapshot, byte, name).map(|ty| (ty, None))
         };
         // Parameters seed the timeline: each annotated parameter
         // resolves its own annotation where the function is defined
@@ -15761,7 +15876,7 @@ impl TreeSitterAnalyzer {
                 let Some(name_node) = name_node else {
                     continue;
                 };
-                let (name, ty) = if name_node.kind() == "identifier" {
+                let (name, ty, origin) = if name_node.kind() == "identifier" {
                     let name = source[name_node.byte_range()].trim().to_string();
                     let annotated = match child.kind() {
                         "typed_parameter" | "typed_default_parameter" => child
@@ -15793,8 +15908,19 @@ impl TreeSitterAnalyzer {
                             None
                         }
                     });
+                    // Origins are named by method, not by spelling: a
+                    // classmethod's first parameter binds its class
+                    // whatever it is called; every other proven
+                    // parameter binds an instance.
+                    let origin = ty.as_ref().map(|_| {
+                        if implicit && Self::python_is_classmethod(function, source) {
+                            PythonValueOrigin::Class
+                        } else {
+                            PythonValueOrigin::Instance
+                        }
+                    });
 
-                    (name, ty)
+                    (name, ty, origin)
                 } else {
                     let mut cursor = name_node.walk();
                     let Some(id) = name_node
@@ -15804,12 +15930,12 @@ impl TreeSitterAnalyzer {
                         continue;
                     };
                     first_param = false;
-                    (source[id.byte_range()].trim().to_string(), None)
+                    (source[id.byte_range()].trim().to_string(), None, None)
                 };
                 if name.is_empty() || skip.contains(&name) {
                     continue;
                 }
-                built.flow.bindings[index].push((start, name, ty));
+                built.flow.bindings[index].push((start, name, ty, origin));
             }
         }
         // Every loop holds what its subtree can rebind across
@@ -15847,7 +15973,7 @@ impl TreeSitterAnalyzer {
                         let mut bound: std::collections::HashSet<String> = built.flow.bindings
                             [index]
                             .iter()
-                            .map(|(_, known, _)| known.clone())
+                            .map(|(_, known, _, _)| known.clone())
                             .collect();
                         let (names, _) = Self::python_loop_rebinds(block, source, &skip);
                         if let Some(names) = names {
@@ -16171,14 +16297,16 @@ impl TreeSitterAnalyzer {
                     *index < timelines.bindings.len() && *index < timelines.events.len()
                 });
             let timeline = |byte: usize, name: &str| {
-                timeline_index.and_then(|index| {
-                    Self::python_timeline_lookup(
-                        &timelines.bindings[index],
-                        &timelines.events[index],
-                        byte,
-                        name,
-                    )
-                })
+                timeline_index
+                    .and_then(|index| {
+                        Self::python_timeline_lookup(
+                            &timelines.bindings[index],
+                            &timelines.events[index],
+                            byte,
+                            name,
+                        )
+                    })
+                    .map(|(ty, _)| ty)
             };
             // Writes after a return may never run on a completing path.
             // Positions collect in a separate pass: the prune walk
@@ -16631,6 +16759,7 @@ impl TreeSitterAnalyzer {
                             class_start,
                             proven_name,
                         )
+                        .map(|(ty, _)| ty)
                         .unwrap_or(None),
                     );
                 }
@@ -16645,7 +16774,7 @@ impl TreeSitterAnalyzer {
             if let (Some(timelines), Some(index)) = (timelines, timeline_idx) {
                 let local = timelines.bindings[index]
                     .iter()
-                    .any(|(_, known, _)| known == proven_name)
+                    .any(|(_, known, _, _)| known == proven_name)
                     || timelines.events[index].iter().any(|(_, rebound)| {
                         rebound
                             .as_deref()
@@ -16676,6 +16805,7 @@ impl TreeSitterAnalyzer {
                             class_start,
                             proven_name,
                         )
+                        .map(|(ty, _)| ty)
                         .unwrap_or(None),
                     );
                 }
@@ -16692,7 +16822,7 @@ impl TreeSitterAnalyzer {
                     }
                     let outer_local = timelines.bindings[other]
                         .iter()
-                        .any(|(_, known, _)| known == proven_name)
+                        .any(|(_, known, _, _)| known == proven_name)
                         || timelines.events[other].iter().any(|(_, rebound)| {
                             rebound
                                 .as_deref()
@@ -17020,7 +17150,7 @@ impl TreeSitterAnalyzer {
         source: &str,
         byte: usize,
         name: &str,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<PythonValueOrigin>)> {
         if let Some(idx) = built
             .scopes
             .iter()
@@ -17045,7 +17175,7 @@ impl TreeSitterAnalyzer {
                 byte,
                 name,
             ) {
-                Some(Some(ty)) => match superseded {
+                Some((Some(ty), origin)) => match superseded {
                     Some((at, qualified, true, in_loop))
                         if Self::python_class_proves(
                             in_loop,
@@ -17055,14 +17185,14 @@ impl TreeSitterAnalyzer {
                             at,
                         ) =>
                     {
-                        return Some(qualified);
+                        return Some((qualified, Some(PythonValueOrigin::Class)));
                     }
                     // A conditional definition kills, and so does a
                     // loop-bodied one where the name binds elsewhere.
                     Some(_) => return None,
-                    None => return Some(ty),
+                    None => return Some((ty, origin)),
                 },
-                Some(None) => match superseded {
+                Some((None, _)) => match superseded {
                     // A kill after the definition unproves the class
                     // the way any later rebinding does; only a class
                     // that dominates every kill still proves.
@@ -17080,7 +17210,7 @@ impl TreeSitterAnalyzer {
                             byte,
                         ) =>
                     {
-                        return Some(qualified);
+                        return Some((qualified, Some(PythonValueOrigin::Class)));
                     }
                     _ => return None,
                 },
@@ -17128,7 +17258,7 @@ impl TreeSitterAnalyzer {
                                 Self::python_scope_exceptions(func, source).contains(name)
                             });
                         if in_loop || !declared_elsewhere {
-                            return Some(qualified);
+                            return Some((qualified, Some(PythonValueOrigin::Class)));
                         }
                     } else {
                         return None;
@@ -17178,14 +17308,18 @@ impl TreeSitterAnalyzer {
                     name,
                     source,
                 ) {
-                    Some(Some(ty)) => return Some(ty),
-                    Some(None) => return None,
+                    Some((Some(ty), origin)) => return Some((ty, origin)),
+                    Some((None, _)) => return None,
                     None => {}
                 }
             }
-            return Self::python_lookup_declared(built, byte, name).flatten();
+            return Self::python_lookup_declared(built, byte, name)
+                .flatten()
+                .map(|ty| (ty, None));
         }
-        Self::python_lookup_declared(built, byte, name).flatten()
+        Self::python_lookup_declared(built, byte, name)
+            .flatten()
+            .map(|ty| (ty, None))
     }
 
     /// Give each Python dispatch site the type of its receiver, where
@@ -17225,7 +17359,8 @@ impl TreeSitterAnalyzer {
                     }
                 }
                 site.receiver_type =
-                    Self::python_site_resolve(&built, root, source, site.byte_start, stripped);
+                    Self::python_site_resolve(&built, root, source, site.byte_start, stripped)
+                        .map(|(ty, _)| ty);
                 // A resolved spelling that names a visible same-file
                 // class records qualified, so the edge meets its
                 // definition; anything else stays as written.
@@ -17264,7 +17399,8 @@ impl TreeSitterAnalyzer {
                 );
             }
             if base_type.is_none() {
-                base_type = Self::python_site_resolve(&built, root, source, site.byte_start, base);
+                base_type = Self::python_site_resolve(&built, root, source, site.byte_start, base)
+                    .map(|(ty, _)| ty);
             }
             let Some(base_type) = base_type else {
                 continue;

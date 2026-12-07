@@ -4726,6 +4726,190 @@ fn file_scope_match_guard_walrus_binds() {
     }
 }
 
+fn expect_calls(source: &str, caller: &str, expected: &[CallEdge]) {
+    let functions = functions_of_py(source);
+    assert_eq!(calls_of(&functions, caller), expected, "{source:?}");
+}
+
+const INSTANCE_CALL_FIX: &str = "class Widget:\n\
+    \x20   def __init__(self):\n\
+    \x20       pass\n\
+    \x20   def m(self):\n\
+    \x20       pass\n";
+
+fn fixture_e(body: &str) -> String {
+    let indented: Vec<String> = body.lines().map(|l| format!("        {l}")).collect();
+    format!(
+        "class E:\n    def __init__(self):\n        pass\n    def m(self):\n        pass\n    @classmethod\n    def k(cls):\n{}\n",
+        indented.join("\n")
+    )
+}
+
+fn fixture_e_c1(body: &str) -> String {
+    [INSTANCE_CALL_FIX, &fixture_e(body)].concat()
+}
+
+fn init(owner: &str) -> CallEdge {
+    CallEdge::Tagged {
+        call: "__init__".to_string(),
+        owner: owner.to_string(),
+    }
+}
+
+fn plain(name: &str) -> CallEdge {
+    CallEdge::Plain(name.to_string())
+}
+
+fn recv(member: &str, owner: &str) -> CallEdge {
+    CallEdge::Tagged {
+        call: member.to_string(),
+        owner: owner.to_string(),
+    }
+}
+
+/// Instance-call must-drops: calling an instance — directly, through a copy,
+/// through a rebinding, or after a post-`def` class — files no
+/// `__init__` edge. The resolver reports where its answer came from;
+/// the call head keeps the edge only for class-originated values.
+#[test]
+fn closure_instance_use_files_no_init() {
+    for (source, caller, expected) in [
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    def g():\n        x()\n"].concat(),
+            "g", vec![plain("x")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    class Q:\n        def g(self):\n            x()\n"].concat(),
+            "g", vec![plain("x")]),
+        ("def f():\n    class K:\n        def __init__(self):\n            pass\n    x = K()\n    def g():\n        x()\n".to_string(),
+            "g", vec![plain("x")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    y = x\n    def g():\n        y()\n"].concat(),
+            "g", vec![plain("y")]),
+        ("def f():\n    class K:\n        def __init__(self):\n            pass\n    K = K()\n    def g():\n        K()\n".to_string(),
+            "g", vec![plain("K")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget\n    def g():\n        x()\n    x = Widget()\n"].concat(),
+            "g", vec![plain("x")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    K = Widget()\n    def g():\n        K()\n    class K:\n        def __init__(self):\n            pass\n"].concat(),
+            "g", vec![plain("K")]),
+        ("class Widget:\n    def __init__(self):\n        pass\n    def m(self):\n        y = self\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y")]),
+        ([INSTANCE_CALL_FIX, "def f(x: Widget):\n    y = x\n    def g():\n        y()\n"].concat(),
+            "g", vec![plain("y")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    class x:\n        pass\n    x = Widget()\n    def g():\n        x()\n"].concat(),
+            "g", vec![plain("x")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    x = Widget()\n    def g():\n        x()\n"].concat(),
+            "g", vec![plain("x")]),
+        ("class Widget:\n    def __init__(self):\n        pass\n    @classmethod\n    def k(cls):\n        y = cls\n        y = Widget()\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y")]),
+        (fixture_e("y = E()\nclass y:\n    pass\ny = E()\ndef g():\n    y()"),
+            "g", vec![plain("y")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    def h():\n        y = x\n        def g():\n            y()\n"].concat(),
+            "g", vec![plain("y")]),
+        // Kill control, green before instance-call drops: a conditional rewrite kills
+        // the name — `y = K` proves nothing anyway, because a bare alias
+        // is unproven — so no type answers and nothing constructs. (The
+        // mid-body `g()` pair two cases below is the real mixed vote:
+        // any known instance drops the class verdict.)
+        ("def f():\n    class K:\n        def __init__(self):\n            pass\n    y = K\n    if c:\n        y = K()\n    def g():\n        y()\n".to_string(),
+            "g", vec![plain("y")]),
+        ([INSTANCE_CALL_FIX, "def f(a, x: Widget):\n    y = x\n    def g():\n        y()\n"].concat(),
+            "g", vec![plain("y")]),
+        (fixture_e("y = E()\ndef g():\n    y()\ng()\ny = cls"),
+            "g", vec![plain("y")]),
+        (fixture_e("y = cls\ndef g():\n    y()\ng()\ny = E()"),
+            "g", vec![plain("y")]),
+        (fixture_e("y = E()\nif c:\n    y = E()\ny = E()\ndef g():\n    y()"),
+            "g", vec![plain("y")]),
+        ("def f():\n    x = 1\n    class x:\n        pass\n    x = 2\n    def g():\n        x()\n".to_string(),
+            "g", vec![plain("x")]),
+        (fixture_e("y = cls\ndef g():\n    y()\nclass y:\n    pass\ng()\ny = cls"),
+            "g", vec![plain("y")]),
+        (fixture_e("y = cls\ndef g():\n    y()\nclass y:\n    pass\nuse(g)\ny = cls"),
+            "g", vec![plain("y")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    def g():\n        x.m()\n    class x:\n        pass\n    g()\n    x = Widget()\n"].concat(),
+            "g", vec![]),
+    ] {
+        expect_calls(&source, caller, &expected);
+    }
+}
+
+/// Instance-call keeps: class-originated values still construct, in closures
+/// as in straight lines — including `cls` under any spelling, the
+/// escaped post-`def` class, and the last write winning the rebind
+/// pair. A method read off an instance keeps its receiver.
+#[test]
+fn closure_class_use_keeps_init() {
+    for (source, caller, expected) in [
+        ([INSTANCE_CALL_FIX, "def f():\n    K = Widget()\n    class K:\n        def __init__(self):\n            pass\n    def g():\n        K()\n"].concat(),
+            "g", vec![plain("K"), init("test.f.<locals>.K")]),
+        (fixture_e("y = cls\ndef g():\n    y()"),
+            "g", vec![plain("y"), init("test.E")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    K = Widget()\n    def g():\n        K()\n    class K:\n        def __init__(self):\n            pass\n    return g\n"].concat(),
+            "g", vec![plain("K"), init("test.f.<locals>.K")]),
+        (fixture_e_c1("y = Widget()\ny = cls\ndef g():\n    y()"),
+            "g", vec![plain("y"), init("test.E")]),
+        ("class E:\n    def __init__(self):\n        pass\n    def m(self):\n        pass\n    @classmethod\n    def k(klass):\n        y = klass\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y"), init("test.E")]),
+        ("class E:\n    def __init__(self):\n        pass\n    def m(self):\n        pass\n    @classmethod\n    def k(self):\n        y = self\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y"), init("test.E")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    def g():\n        x.m()\n"].concat(),
+            "g", vec![recv("m", "test.Widget")]),
+        ("class Widget:\n    def __init__(self):\n        pass\n    @classmethod\n    def k(cls):\n        y = Widget()\n        y = cls\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y"), init("test.Widget")]),
+        ("def f():\n    class K:\n        def __init__(self):\n            pass\n    K = K()\n    class K:\n        def __init__(self):\n            pass\n    y = K\n    def g():\n        y()\n".to_string(),
+            "g", vec![plain("y"), init("test.f.<locals>.K")]),
+        (fixture_e("y = E()\ndef g():\n    y.m()\ng()\ny = cls"),
+            "g", vec![recv("m", "test.E")]),
+        ("class M(type):\n    def m(self):\n        y = self\n        def g():\n            y()\n".to_string(),
+            "g", vec![plain("y")]),
+    ] {
+        expect_calls(&source, caller, &expected);
+    }
+}
+
+/// Instance-call moves: the delete corrects owners and receivers the skip had
+/// frozen at a same-name class — every write is recorded now, so the
+/// last write's type answers.
+#[test]
+fn closure_skip_delete_moves_owners() {
+    for (source, caller, expected) in [
+        (fixture_e("y = cls\ndef g():\n    y()\nclass y:\n    pass\ny = cls\nreturn g"),
+            "g", vec![plain("y"), init("test.E")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    def g():\n        x.m()\n    class x:\n        pass\n    x = Widget()\n    return g\n"].concat(),
+            "g", vec![recv("m", "test.Widget")]),
+        (fixture_e("y = cls\ndef g():\n    y.m()\nclass y:\n    pass\ny = cls\nreturn g"),
+            "g", vec![recv("m", "test.E")]),
+        (fixture_e("y = cls\nclass y:\n    pass\ny = cls\ndef g():\n    y()"),
+            "g", vec![plain("y"), init("test.E")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    class x:\n        pass\n    x = Widget()\n    x.m()\n"].concat(),
+            "f", vec![plain("Widget"), init("test.Widget"), recv("m", "test.Widget")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    class x:\n        pass\n    x = Widget()\n    def g():\n        x.m()\n"].concat(),
+            "g", vec![recv("m", "test.Widget")]),
+        (fixture_e("y = cls\nclass y:\n    pass\ny = E()\ny.m()"),
+            "k", vec![plain("E"), init("test.E"), recv("m", "test.E")]),
+        (fixture_e("y = cls\nclass y:\n    pass\ny = E()\ndef g():\n    y.m()"),
+            "g", vec![recv("m", "test.E")]),
+        (fixture_e("y = cls\ndef g():\n    y.m()\ng()\ny = E()"),
+            "g", vec![recv("m", "test.E")]),
+        (fixture_e("y = cls\nclass y:\n    pass\ny = E()\ndef g():\n    y()"),
+            "g", vec![plain("y")]),
+    ] {
+        expect_calls(&source, caller, &expected);
+    }
+}
+
+/// Instance-call gains: a same-type rewrite the skip used to drop now lets
+/// the final unconditional write through — the closure can see the
+/// last write.
+#[test]
+fn closure_skip_delete_gains_rows() {
+    for (source, caller, expected) in [
+        (fixture_e("y = cls\nif c:\n    y = cls\ny = cls\ndef g():\n    y()"),
+            "g", vec![plain("y"), init("test.E")]),
+        ([INSTANCE_CALL_FIX, "def f():\n    x = Widget()\n    for i in q:\n        x = Widget()\n    x = Widget()\n    def g():\n        x.m()\n"].concat(),
+            "g", vec![recv("m", "test.Widget")]),
+    ] {
+        expect_calls(&source, caller, &expected);
+    }
+}
+
 /// Destructured `del` and `as` targets bind by position;
 /// attribute and subscript writes are uses and leave rows alone.
 #[test]
