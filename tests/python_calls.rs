@@ -7129,3 +7129,318 @@ fn chained_subscript_and_nested_heads_stay_green() {
         assert_eq!(tagged(calls, "m"), vec!["test.Foo"], "{label}: {calls:?}");
     }
 }
+
+/// Class-header refusals: the alias target's class header is
+/// refused by rule (metaclass, call, subscript, rebound-object,
+/// star-import, unpacking, decorated or shadowed base, second
+/// definition), so the alias call files its exact as-written edge
+/// list. Same before and after call-site proving.
+#[test]
+fn class_header_aliases_stay_bare() {
+    const OBJECT_FIXTURE: &str = "from m import *\nclass Widget(object):\n    def __init__(self):\n        pass\n    def m(self):\n        pass\nclass Gadget:\n    def __init__(self):\n        pass\n    def m(self):\n        pass\n";
+    for (_label, fixture, tail, caller, expected) in [
+        (
+            "metaclass-base",
+            ALIAS_FIXTURE,
+            "class M:\n    pass\ndef f():\n    class K(metaclass=M):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "header-direct-control",
+            ALIAS_FIXTURE,
+            "class M:\n    pass\ndef f():\n    class K(metaclass=M):\n        pass\n    K()\n",
+            "f",
+            vec![plain("K"), init("test.f.<locals>.K")],
+        ),
+        (
+            "call-base",
+            ALIAS_FIXTURE,
+            "def mk():\n    pass\ndef f():\n    class K(mk()):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("mk")],
+        ),
+        (
+            "subscript-base",
+            ALIAS_FIXTURE,
+            "def f():\n    class K((Gadget,)[0]):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "module-rebound-object",
+            ALIAS_FIXTURE,
+            "object = Gadget\ndef f():\n    class K(object):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "star-import-object-base",
+            OBJECT_FIXTURE,
+            "def f():\n    Alias = Widget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "binding-direct-control",
+            OBJECT_FIXTURE,
+            "def f():\n    Widget()\n",
+            "f",
+            vec![plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "unpack-base",
+            ALIAS_FIXTURE,
+            "def f():\n    class K(**{}):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "star-base",
+            ALIAS_FIXTURE,
+            "def f():\n    class K(*[Gadget]):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "two-hop-metaclass",
+            ALIAS_FIXTURE,
+            "class M:\n    pass\ndef f():\n    class B(metaclass=M):\n        pass\n    class K(B):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "decorated-base",
+            ALIAS_FIXTURE,
+            "def deco(c):\n    return c\ndef f():\n    @deco\n    class B:\n        pass\n    class K(B):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "local-shadowing-base",
+            ALIAS_FIXTURE,
+            "class Base:\n    pass\ndef f():\n    Base = Gadget\n    class K(Base):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "local-object-base",
+            ALIAS_FIXTURE,
+            "def f():\n    object = Gadget\n    class K(object):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "enclosing-object-base",
+            ALIAS_FIXTURE,
+            "def f():\n    object = Gadget\n    def g():\n        class K(object):\n            pass\n        Alias = K\n        Alias()\n    g()\n",
+            "g",
+            vec![plain("Alias")],
+        ),
+        // The second-class fixture deliberately repeats `class Widget`: the second
+        // definition catches a rule-3 failure. Split in
+        // two: the combined row could never fail (dedup merges a
+        // leaked alias edge with the direct call's own edges).
+        (
+            "second-class-killer",
+            ALIAS_FIXTURE,
+            "class Widget:\n    def __init__(self):\n        pass\ndef g():\n    Alias = Widget\n    Alias()\n",
+            "g",
+            vec![plain("Alias")],
+        ),
+        (
+            "type-position-direct-control",
+            ALIAS_FIXTURE,
+            "class Widget:\n    def __init__(self):\n        pass\ndef h():\n    Widget()\n",
+            "h",
+            vec![plain("Widget"), init("test.Widget")],
+        ),
+    ] {
+        expect_calls(&format!("{fixture}{tail}"), caller, &expected);
+    }
+}
+
+const FOLDED_GUARD_FIX: &str =
+    "def f(x):\n    Alias = Widget\n    match x:\n        case _ if (Alias := Gadget):\n            pass\n    Alias()\n";
+
+/// Binding refusals: the alias binding itself is refused
+/// (decorated or imported right-hand side, rebound, conditional,
+/// smuggled, annotated, walrus-poisoned, folded match guard), so
+/// the alias call files its exact as-written edge list. Same
+/// before and after call-site proving.
+#[test]
+fn binding_aliases_stay_bare() {
+    for (_label, tail, caller, expected) in [
+        (
+            "decorated-rhs",
+            "def deco(c):\n    return c\ndef f():\n    Alias = deco(Widget)\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("deco")],
+        ),
+        (
+            "import-shape",
+            "def f():\n    from m import Widget\n    Alias = Widget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "rebind-in-fn",
+            "def f():\n    Alias = Widget\n    Widget = Gadget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "same-fn-rebind",
+            "def f():\n    Alias = Widget\n    Alias = Gadget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "conditional-alias",
+            "def f(c):\n    if c:\n        Alias = Widget\n    else:\n        Alias = Gadget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "loop-closure-smuggle",
+            "def f(q):\n    Alias = Widget\n    for y in q:\n        Alias()\n        def h():\n            nonlocal Alias\n            Alias = Gadget\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "lambda-smuggle-expr",
+            "def smuggle(x):\n    return x\ndef f():\n    Alias = Widget\n    Alias() if smuggle(lambda: Alias) else None\n",
+            "f",
+            vec![plain("Alias"), plain("smuggle")],
+        ),
+        (
+            "annotated-alias",
+            "def f():\n    Alias: type = Widget\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "walrus-in-comprehension",
+            "def f():\n    Alias = Widget\n    [g(Alias := Gadget) for _ in xs]\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("g")],
+        ),
+        (
+            "walrus-in-call",
+            "def f():\n    Alias = Widget\n    g(Alias := Gadget)\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("g")],
+        ),
+        ("folded-guard", FOLDED_GUARD_FIX, "f", vec![plain("Alias")]),
+    ] {
+        expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), caller, &expected);
+    }
+    // The folded guard files no dispatch row either (see the guard-half pin
+    // for this shape).
+    let (_, dispatch, _) = sites_of_py(&format!("{ALIAS_FIXTURE}{FOLDED_GUARD_FIX}"));
+    assert!(dispatch.is_empty(), "{dispatch:?}");
+}
+
+/// Nested-reader silents: reads through the alias
+/// from a nested scope prove nothing. Same before and after
+/// call-site proving.
+#[test]
+fn nested_reader_aliases_stay_bare() {
+    // Single row: the fullwidth reader pins g while f may change under call-site proving.
+    expect_calls(
+        &format!(
+            "{ALIAS_FIXTURE}def f():\n    Alias = Widget\n    Alias()\n    def g():\n        \u{ff21}lias()\n"
+        ),
+        "g",
+        &[plain("\u{ff21}lias")],
+    );
+}
+
+/// Type-position reads: f also reads the alias in a
+/// type-parameter bound, a type statement, a generic class
+/// header or a parameter annotation, so the call files its
+/// exact as-written edge list. Same before and after call-site proving.
+#[test]
+fn type_position_aliases_stay_bare() {
+    for (_label, tail, caller, expected) in [
+        (
+            "type-param-bound",
+            "def f():\n    Alias = Widget\n    def g[T: Alias]():\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "type-statement",
+            "def f():\n    Alias = Widget\n    type X = Alias\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "generic-call-base",
+            "def f():\n    Alias = Widget\n    class K[T](Alias()):\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "annotation-reader",
+            "def f():\n    Alias = Widget\n    def g(x: Alias) -> Alias:\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+    ] {
+        expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), caller, &expected);
+    }
+}
+
+/// Factory-built annotation case: an annotated binding built by a factory call
+/// files the factory and the as-written name, never an
+/// initializer for the annotation.
+#[test]
+fn annotated_binding_stays_bare() {
+    let src = "class Widget:\n    def __init__(self):\n        pass\ndef make():\n    return Widget()\ndef f():\n    x: Widget = make()\n    x()\n";
+    expect_calls(src, "f", &[plain("make"), plain("x")]);
+    expect_calls(src, "make", &[plain("Widget"), init("test.Widget")]);
+}
+
+/// Suite-decorator half: an alias used as a method decorator
+/// files its as-written name; the direct decorator call files
+/// the initializer. (The decorated-body canary is call-site-proving scope.)
+#[test]
+fn suite_decorator_alias_stays_bare() {
+    let aliased = "def f():\n    Alias = Widget\n    class K:\n        @Alias()\n        def m(self):\n            pass\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{aliased}"), "f", &[plain("Alias")]);
+    let direct =
+        "def f():\n    class K:\n        @Widget()\n        def m(self):\n            pass\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{direct}"),
+        "f",
+        &[plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Malformed-error-file half: the function twin next to a
+/// file-wide syntax error stays bare, and the tree carries a
+/// literal ERROR node (not just a missing leaf).
+#[test]
+fn error_file_alias_stays_bare() {
+    let src = "class Widget(object):\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    Alias()\ndef bad():\n    @\n";
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(src, None).unwrap();
+    let mut stack = vec![tree.root_node()];
+    let mut saw_error = false;
+    while let Some(node) = stack.pop() {
+        if node.kind() == "ERROR" {
+            saw_error = true;
+            break;
+        }
+        let mut cursor = tree.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    assert!(saw_error, "fixture must carry a literal ERROR node");
+    expect_calls(src, "f", &[plain("Alias")]);
+}
