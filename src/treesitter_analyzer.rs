@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 8;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 9;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -9014,6 +9014,14 @@ impl TreeSitterAnalyzer {
                         })
                         .collect::<Vec<_>>()
                     {
+                        // A non-ASCII head proves no constructor: the
+                        // name could normalize onto any spelling, so
+                        // no `__init__` edge goes beside the bare one —
+                        // in function bodies and module default values
+                        // alike.
+                        if !call.is_ascii() {
+                            continue;
+                        }
                         let first = extraction
                             .calls
                             .partition_point(|(_, byte, _)| *byte < function_start_byte);
@@ -11797,6 +11805,7 @@ impl TreeSitterAnalyzer {
         source: &str,
         lookup: &dyn Fn(&str) -> Option<Option<String>>,
         classes: &dyn Fn(&str) -> Option<String>,
+        in_function: bool,
     ) -> Option<String> {
         match rhs.kind() {
             "call" => {
@@ -11805,12 +11814,23 @@ impl TreeSitterAnalyzer {
                     return None;
                 }
                 let name = source[head.byte_range()].trim();
-                if !is_plain_name(name) || lookup(name).is_some() {
+                // A non-ASCII head read where a function proves it
+                // proves nothing; module scope keeps the legacy rows.
+                if (in_function && !name.is_ascii())
+                    || !is_plain_name(name)
+                    || lookup(name).is_some()
+                {
                     return None;
                 }
                 classes(name)
             }
-            "identifier" => lookup(source[rhs.byte_range()].trim()).flatten(),
+            "identifier" => {
+                let name = source[rhs.byte_range()].trim();
+                if in_function && !name.is_ascii() {
+                    return None;
+                }
+                lookup(name).flatten()
+            }
             _ => None,
         }
     }
@@ -12024,12 +12044,17 @@ impl TreeSitterAnalyzer {
         built.flow.events = vec![Vec::new(); built.scopes.len()];
         built.flow.bindings = vec![Vec::new(); built.scopes.len()];
         let mut nonlocal = std::collections::HashSet::new();
+        let mut nonlocal_nonascii = false;
         let mut collect = |node: tree_sitter::Node| -> bool {
             if node.kind() == "nonlocal_statement" {
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
                     if child.kind() == "identifier" {
-                        nonlocal.insert(source[child.byte_range()].trim().to_string());
+                        let held = source[child.byte_range()].trim().to_string();
+                        if !held.is_ascii() {
+                            nonlocal_nonascii = true;
+                        }
+                        nonlocal.insert(held);
                     }
                 }
             }
@@ -12040,7 +12065,13 @@ impl TreeSitterAnalyzer {
         // no span says which reads run after it: a killing event in
         // every scope keeps every read uncertain. The events land
         // before the walks, so copies stamped while walking see them
-        // the way later sites do.
+        // the way later sites do. A non-ASCII declaration could name
+        // any of them, so it kills every name in every scope.
+        if nonlocal_nonascii {
+            for events in built.flow.events.iter_mut() {
+                events.push((0, None));
+            }
+        }
         if !nonlocal.is_empty() {
             for events in built.flow.events.iter_mut() {
                 for name in nonlocal.iter() {
@@ -13316,7 +13347,7 @@ impl TreeSitterAnalyzer {
             // A destructuring target proves nothing about any name it
             // binds: each element may hold anything.
             let mut bound = Vec::new();
-            Self::python_left_binds(left, source, &mut bound);
+            Self::python_left_binds(left, source, &mut bound, false);
             for name in bound {
                 Self::poison_declared(globals, name);
             }
@@ -13332,15 +13363,21 @@ impl TreeSitterAnalyzer {
         // so it only fills a name nothing else bound.
         let lookup = |proven_name: &str| globals.get(proven_name).cloned();
         let rhs_proven = right.and_then(|right| {
-            Self::python_value_type(right, source, &lookup, &|head| {
-                Self::python_class_lookup(
-                    class_scopes.scopes,
-                    class_scopes.scope_classes,
-                    class_scopes.body_classes,
-                    right.start_byte(),
-                    head,
-                )
-            })
+            Self::python_value_type(
+                right,
+                source,
+                &lookup,
+                &|head| {
+                    Self::python_class_lookup(
+                        class_scopes.scopes,
+                        class_scopes.scope_classes,
+                        class_scopes.body_classes,
+                        right.start_byte(),
+                        head,
+                    )
+                },
+                false,
+            )
         });
         if right.is_none() {
             if let Some(ann) = &annotation {
@@ -13634,7 +13671,7 @@ impl TreeSitterAnalyzer {
                         );
                     } else if left.kind() != "attribute" {
                         let mut bound = Vec::new();
-                        Self::python_left_binds(left, source, &mut bound);
+                        Self::python_left_binds(left, source, &mut bound, false);
                         for name in bound {
                             Self::poison_declared(globals, name);
                         }
@@ -13657,7 +13694,7 @@ impl TreeSitterAnalyzer {
                 "for_statement" => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let mut bound = Vec::new();
-                        Self::python_left_binds(left, source, &mut bound);
+                        Self::python_left_binds(left, source, &mut bound, false);
                         for name in bound {
                             Self::poison_declared(globals, name);
                         }
@@ -13809,7 +13846,9 @@ impl TreeSitterAnalyzer {
                                     "assignment" | "augmented_assignment" | "for_statement" => {
                                         let mut bound = Vec::new();
                                         if let Some(left) = write.child_by_field_name("left") {
-                                            Self::python_left_binds(left, source, &mut bound);
+                                            Self::python_left_binds(
+                                                left, source, &mut bound, false,
+                                            );
                                         }
                                         for name in bound {
                                             if body_globals.contains(&name) {
@@ -14500,6 +14539,43 @@ impl TreeSitterAnalyzer {
             }
         }
     }
+    /// Collect the names one `del` unbinds: plain names and the
+    /// leaves of tuple, list and grouping wrappers. A walrus inside
+    /// a deleted target still binds, so every child is scanned for
+    /// walruses too. Subscript and attribute parts are uses (`del
+    /// seq[i]` unbinds nothing), so the walk never descends into
+    /// them — unlike the overlay's delete stamp, which kills the
+    /// object reads beside the name.
+    fn python_delete_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        skip: &std::collections::HashSet<String>,
+        bound: &mut std::collections::HashSet<String>,
+    ) {
+        // The caller scans the whole target for walruses once;
+        // this walk owns the target leaves below.
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "identifier" => {
+                    let name = source[child.byte_range()].trim().to_string();
+                    if !skip.contains(&name) {
+                        bound.insert(name);
+                    }
+                }
+                "tuple"
+                | "list"
+                | "expression_list"
+                | "parenthesized_expression"
+                | "tuple_pattern"
+                | "list_pattern" => {
+                    Self::python_delete_binds(child, source, skip, bound);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Poison the instance attribute one target writes, where the scope
     /// map proves the object is a known instance: `for self.h in ...`
     /// unproves `h` on the spot. Anything else binds no attribute.
@@ -14543,9 +14619,18 @@ impl TreeSitterAnalyzer {
     /// The bare names one destructuring target rebinds: every identifier
     /// leaf, except inside an attribute (`a.b, c = v` rebinds `c`;
     /// `a` only loses a field).
-    fn python_left_binds(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+    fn python_left_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<String>,
+        exclude_subscript_reads: bool,
+    ) {
         match node.kind() {
             "attribute" => {}
+            // A subscript store rebinds neither name: the flag
+            // excludes the whole target, while every other
+            // caller keeps the legacy set below.
+            "subscript" if exclude_subscript_reads => {}
             "identifier" => {
                 let name = source[node.byte_range()].trim().to_string();
                 if !name.is_empty() {
@@ -14555,7 +14640,7 @@ impl TreeSitterAnalyzer {
             _ => {
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    Self::python_left_binds(child, source, out);
+                    Self::python_left_binds(child, source, out, exclude_subscript_reads);
                 }
             }
         }
@@ -14635,6 +14720,7 @@ impl TreeSitterAnalyzer {
         root: tree_sitter::Node,
         source: &str,
         skip: &std::collections::HashSet<String>,
+        exclude_subscript_reads: bool,
     ) -> (
         Option<std::collections::HashSet<String>>,
         std::collections::HashSet<String>,
@@ -14719,7 +14805,7 @@ impl TreeSitterAnalyzer {
                         }
                     } else if left.kind() != "attribute" {
                         let mut leaves = Vec::new();
-                        Self::python_left_binds(left, source, &mut leaves);
+                        Self::python_left_binds(left, source, &mut leaves, exclude_subscript_reads);
                         for name in leaves {
                             if !skip.contains(&name) {
                                 bound.insert(name);
@@ -14733,6 +14819,36 @@ impl TreeSitterAnalyzer {
                     let mut targets = Vec::new();
                     if let Some(right) = node.child_by_field_name("right") {
                         Self::python_walrus_targets(right, source, &mut targets);
+                        // A chained target stores through every link:
+                        // each inner left binds each trip too, and the
+                        // prune below never reaches them.
+                        let mut link = Some(right);
+                        while let Some(assign) = link {
+                            if assign.kind() != "assignment" {
+                                break;
+                            }
+                            let Some(inner) = assign.child_by_field_name("left") else {
+                                break;
+                            };
+                            if inner.kind() == "identifier" {
+                                let name = source[inner.byte_range()].trim().to_string();
+                                if !skip.contains(&name) {
+                                    bound.insert(name);
+                                }
+                            } else if inner.kind() != "attribute" {
+                                // A chained store through a subscript
+                                // never rebinds the index: only the
+                                // outer target keeps the flag.
+                                let mut leaves = Vec::new();
+                                Self::python_left_binds(inner, source, &mut leaves, true);
+                                for name in leaves {
+                                    if !skip.contains(&name) {
+                                        bound.insert(name);
+                                    }
+                                }
+                            }
+                            link = assign.child_by_field_name("right");
+                        }
                     }
                     if left.kind() != "identifier" {
                         Self::python_walrus_targets(left, source, &mut targets);
@@ -14747,7 +14863,7 @@ impl TreeSitterAnalyzer {
                 "for_statement" => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let mut leaves = Vec::new();
-                        Self::python_left_binds(left, source, &mut leaves);
+                        Self::python_left_binds(left, source, &mut leaves, exclude_subscript_reads);
                         for name in leaves {
                             if !skip.contains(&name) {
                                 bound.insert(name);
@@ -14757,12 +14873,58 @@ impl TreeSitterAnalyzer {
                     true
                 }
                 "as_pattern_target" => {
-                    let mut cursor = node.walk();
-                    for child in node.children(&mut cursor) {
-                        if child.kind() == "identifier" {
-                            let name = source[child.byte_range()].trim().to_string();
-                            if !skip.contains(&name) {
-                                bound.insert(name);
+                    // A parenthesized target binds its leaves: `with
+                    // a as (x, y)` binds both names each trip. A
+                    // walrus anywhere inside still binds, so the whole
+                    // target is scanned for walruses too; subscript
+                    // parts are uses (`as arr[i]` binds nothing).
+                    let mut walruses = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut walruses);
+                    for (_, name) in walruses {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    let mut stack = vec![node];
+                    while let Some(node) = stack.pop() {
+                        let mut cursor = node.walk();
+                        let mut kids: Vec<_> = node.children(&mut cursor).collect();
+                        while let Some(child) = kids.pop() {
+                            match child.kind() {
+                                "identifier" => {
+                                    let name = source[child.byte_range()].trim().to_string();
+                                    if !skip.contains(&name) {
+                                        bound.insert(name);
+                                    }
+                                }
+                                "tuple" | "list" | "parenthesized_expression" => {
+                                    stack.push(child);
+                                }
+                                // A starred leaf binds its name, and
+                                // a starred grouping binds its leaves.
+                                // Pushed leaves would never match, so
+                                // only wrappers go on. A starred
+                                // attribute or subscript stores through
+                                // its head without rebinding it: binds
+                                // nothing, the way every other form
+                                // treats those spellings as reads.
+                                "list_splat" => {
+                                    let mut cursor = child.walk();
+                                    for kid in child.named_children(&mut cursor) {
+                                        if kid.kind() == "identifier" {
+                                            let name = source[kid.byte_range()].trim().to_string();
+                                            if !skip.contains(&name) {
+                                                bound.insert(name);
+                                            }
+                                        } else if matches!(
+                                            kid.kind(),
+                                            "tuple" | "list" | "parenthesized_expression"
+                                        ) {
+                                            stack.push(kid);
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -14780,12 +14942,37 @@ impl TreeSitterAnalyzer {
                     true
                 }
                 "delete_statement" => {
-                    let mut cursor = node.walk();
-                    for child in node.children(&mut cursor) {
-                        if child.kind() == "identifier" {
-                            let name = source[child.byte_range()].trim().to_string();
-                            if !skip.contains(&name) {
-                                bound.insert(name);
+                    // A walrus anywhere inside the deleted target
+                    // still binds, whatever wrapper holds it.
+                    let mut walruses = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut walruses);
+                    for (_, name) in walruses {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    Self::python_delete_binds(node, source, skip, &mut bound);
+                    false
+                }
+                // A type alias binds its name each time it runs: the
+                // head owns it, so record the name and prune.
+                "type_alias_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        // The head precedes its parameters: `type
+                        // x[T]` binds `x`, never `T`.
+                        let mut stack = vec![left];
+                        while let Some(node) = stack.pop() {
+                            if node.kind() == "identifier" {
+                                let name = source[node.byte_range()].trim().to_string();
+                                if !skip.contains(&name) {
+                                    bound.insert(name);
+                                }
+                                break;
+                            }
+                            let mut cursor = node.walk();
+                            let mut kids: Vec<_> = node.children(&mut cursor).collect();
+                            while let Some(child) = kids.pop() {
+                                stack.push(child);
                             }
                         }
                     }
@@ -15312,8 +15499,12 @@ impl TreeSitterAnalyzer {
                             // value-type query, whose adapter keeps unbound
                             // names unbound.
                             if right.kind() == "identifier" {
-                                let (ty, origin) = lookup(source[right.byte_range()].trim())
-                                    .unwrap_or((None, None));
+                                let copied = source[right.byte_range()].trim();
+                                let (ty, origin) = if copied.is_ascii() {
+                                    lookup(copied).unwrap_or((None, None))
+                                } else {
+                                    (None, None)
+                                };
                                 let ident_origin = ty.clone().and(origin);
                                 (ty, ident_origin)
                             } else {
@@ -15330,6 +15521,7 @@ impl TreeSitterAnalyzer {
                                             head,
                                         )
                                     },
+                                    true,
                                 );
                                 (proven, None)
                             }
@@ -15358,7 +15550,7 @@ impl TreeSitterAnalyzer {
                     return false;
                 }
                 let mut bound = Vec::new();
-                Self::python_left_binds(left, source, &mut bound);
+                Self::python_left_binds(left, source, &mut bound, false);
                 // Walrus targets in the target bind at the statement
                 // end (below), so they skip the statement-start stamp:
                 // the right-hand side reads what the bind has not yet
@@ -15639,6 +15831,77 @@ impl TreeSitterAnalyzer {
             "global_statement" | "nonlocal_statement" => false,
             _ => true,
         }
+    }
+
+    /// The name one splat pattern binds, if it binds one: the
+    /// identifier child, skipping comments, which this grammar
+    /// marks named.
+    fn python_splat_name(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+        // Comments are named nodes, so the name is the
+        // identifier child, never child zero.
+        let count = node.named_child_count();
+        (0..count)
+            .filter_map(|index| node.named_child(index as u32))
+            .find(|held| held.kind() == "identifier")
+    }
+
+    /// Whether one function binds any name outside ASCII: its
+    /// parameters, its own `global` and `nonlocal` declarations, and
+    /// every rebound name or class the loop collector sees — plain and
+    /// augmented targets, walruses, `for` targets, imports, `del`
+    /// leaves, `with` and `except` aliases, match captures, nested
+    /// `def` and class names, and type aliases. Reads never trigger:
+    /// attribute and keyword names, subscript uses, and call heads
+    /// name nothing here.
+    fn python_scope_binds_nonascii(
+        function: tree_sitter::Node,
+        block: tree_sitter::Node,
+        source: &str,
+    ) -> bool {
+        if let Some(parameters) = function.child_by_field_name("parameters") {
+            let mut cursor = parameters.walk();
+            for child in parameters.named_children(&mut cursor) {
+                let name_node = match child.kind() {
+                    "identifier" => Some(child),
+                    "default_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("name")
+                    }
+                    "typed_parameter" => match child.named_child(0) {
+                        // A typed splat wraps its pattern: `*r: int`
+                        // names `r`, never the star or the comment.
+                        Some(held)
+                            if matches!(
+                                held.kind(),
+                                "list_splat_pattern" | "dictionary_splat_pattern"
+                            ) =>
+                        {
+                            Self::python_splat_name(held)
+                        }
+                        held => held,
+                    },
+                    // A splat binds its name only: comments are
+                    // named nodes, so the name is the identifier
+                    // child, never child zero.
+                    "list_splat_pattern" | "dictionary_splat_pattern" => {
+                        Self::python_splat_name(child)
+                    }
+                    _ => None,
+                };
+                if name_node.is_some_and(|held| !source[held.byte_range()].is_ascii()) {
+                    return true;
+                }
+            }
+        }
+        if Self::python_scope_exceptions(function, source)
+            .iter()
+            .any(|name| !name.is_ascii())
+        {
+            return true;
+        }
+        let (names, classes) =
+            Self::python_loop_rebinds(block, source, &std::collections::HashSet::new(), true);
+        names.is_some_and(|names| names.iter().any(|name| !name.is_ascii()))
+            || classes.iter().any(|name| !name.is_ascii())
     }
 
     /// The `global` and `nonlocal` names one function declares: writes
@@ -16669,7 +16932,7 @@ impl TreeSitterAnalyzer {
                     // stamp it so the class table never reads through a
                     // loop variable.
                     let mut bound = Vec::new();
-                    Self::python_left_binds(left, source, &mut bound);
+                    Self::python_left_binds(left, source, &mut bound, false);
                     for name in bound {
                         if read.skip.contains(&name) {
                             continue;
@@ -16835,6 +17098,12 @@ impl TreeSitterAnalyzer {
             return;
         };
         let skip = Self::python_scope_exceptions(function, source);
+        // A function binding a name outside ASCII proves nothing in
+        // its body: no spelling says which name the read means, so a
+        // timeless kill-all lands before the walks.
+        if Self::python_scope_binds_nonascii(function, block, source) {
+            built.flow.events[index].push((0, None));
+        }
         // Finished enclosing timelines: outer walks complete before
         // inner ones start, so a copy reads the value that actually
         // reaches it, not the declaration's stale type. A scope that
@@ -16977,7 +17246,8 @@ impl TreeSitterAnalyzer {
                     return node.id() == function.id();
                 }
                 "for_statement" | "while_statement" => {
-                    let (rebinds, class_names) = Self::python_loop_rebinds(node, source, &skip);
+                    let (rebinds, class_names) =
+                        Self::python_loop_rebinds(node, source, &skip, false);
                     match &rebinds {
                         None => built.flow.events[index].push((node.start_byte(), None)),
                         Some(names) => {
@@ -17003,7 +17273,7 @@ impl TreeSitterAnalyzer {
                             .iter()
                             .map(|(_, known, _, _)| known.clone())
                             .collect();
-                        let (names, _) = Self::python_loop_rebinds(block, source, &skip);
+                        let (names, _) = Self::python_loop_rebinds(block, source, &skip, false);
                         if let Some(names) = names {
                             bound.extend(names);
                         }
@@ -17864,15 +18134,21 @@ impl TreeSitterAnalyzer {
             }
             module(proven_name)
         };
-        let rhs_proven = Self::python_value_type(right, source, &lookup, &|head| {
-            Self::python_class_lookup(
-                class_scopes.scopes,
-                class_scopes.scope_classes,
-                class_scopes.body_classes,
-                right.start_byte(),
-                head,
-            )
-        });
+        let rhs_proven = Self::python_value_type(
+            right,
+            source,
+            &lookup,
+            &|head| {
+                Self::python_class_lookup(
+                    class_scopes.scopes,
+                    class_scopes.scope_classes,
+                    class_scopes.body_classes,
+                    right.start_byte(),
+                    head,
+                )
+            },
+            timeline_idx.is_some(),
+        );
         Some((
             source[left.byte_range()].trim().to_string(),
             rhs_proven.or(annotation),
@@ -18001,15 +18277,21 @@ impl TreeSitterAnalyzer {
                         .and_then(|globals| globals.get(proven_name).cloned())
                 }),
             };
-            Self::python_value_type(right, source, &lookup, &|head| {
-                Self::python_class_lookup(
-                    class_scopes.scopes,
-                    class_scopes.scope_classes,
-                    class_scopes.body_classes,
-                    right.start_byte(),
-                    head,
-                )
-            })
+            Self::python_value_type(
+                right,
+                source,
+                &lookup,
+                &|head| {
+                    Self::python_class_lookup(
+                        class_scopes.scopes,
+                        class_scopes.scope_classes,
+                        class_scopes.body_classes,
+                        right.start_byte(),
+                        head,
+                    )
+                },
+                true,
+            )
         });
         match rhs_proven.or(annotation) {
             Some(ty) => Self::insert_declared(attrs, attr, ty),
@@ -18371,7 +18653,17 @@ impl TreeSitterAnalyzer {
                 continue;
             };
             let stripped = Self::strip_python_parens(receiver);
+            // A non-ASCII name read where a function proves it proves
+            // nothing: normalization could mean any spelling. Module
+            // scope keeps the legacy file-scope rows.
+            let in_function = built
+                .scopes
+                .iter()
+                .any(|(start, end, _, _)| site.byte_start >= *start && site.byte_start < *end);
             if is_plain_name(stripped) {
+                if in_function && !stripped.is_ascii() {
+                    continue;
+                }
                 // A bound name reads as its binding; only an unbound
                 // spelling reaches the class scopes.
                 if !Self::python_name_bound(&built, site.byte_start, stripped) {
@@ -18412,6 +18704,9 @@ impl TreeSitterAnalyzer {
             let base = segments.next().unwrap_or("");
             let rest: Vec<&str> = segments.collect();
             if rest.len() != 1 || !is_plain_name(base) {
+                continue;
+            }
+            if in_function && !base.is_ascii() {
                 continue;
             }
             // A bound base reads as its binding; only an unbound

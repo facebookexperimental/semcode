@@ -6387,3 +6387,745 @@ fn walrus_chained_kept_reads_go_silent() {
         assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
     }
 }
+
+/// Non-ASCII fail-closed red-to-green: a function binding any non-ASCII name proves
+/// nothing in its body — every `m` below files `test.Foo` today and
+/// must go silent. Parameters, declarations, rebound names, class
+/// names, delete leaves and type aliases all trigger.
+#[test]
+fn nonascii_binding_kills_function_body() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, body, caller) in [
+        ("assign", "x = Foo()\n    \u{ff58} = make()\n    x.m()\n", "f"),
+        ("walrus", "x = Foo()\n    (\u{ff58} := make())\n    x.m()\n", "f"),
+        (
+            "for-head",
+            "x = Foo()\n    for \u{ff58} in q:\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "for-body",
+            "x = Foo()\n    for y in q:\n        \u{ff58} = make()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "import",
+            "x = Foo()\n    import \u{ff58}\n    x.m()\n",
+            "f",
+        ),
+        (
+            "del-plain",
+            "x = Foo()\n    del \u{ff58}\n    x.m()\n",
+            "f",
+        ),
+        (
+            "del-tuple",
+            "x = Foo()\n    del (\u{ff58},)\n    x.m()\n",
+            "f",
+        ),
+        (
+            "with-as",
+            "x = Foo()\n    with open() as \u{ff58}:\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "with-tuple",
+            "x = Foo()\n    with open() as (\u{ff58}, y):\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "except-as",
+            "x = Foo()\n    try:\n        pass\n    except E as \u{ff58}:\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "match",
+            "x = Foo()\n    match y:\n        case [\u{ff58}]:\n            pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "def-name",
+            "x = Foo()\n    def \u{ff47}():\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "class-name",
+            "x = Foo()\n    class \u{ff23}:\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "cond-write",
+            "x = Foo()\n    if q:\n        \u{ff58} = make()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "while-write",
+            "x = Foo()\n    while q:\n        \u{ff58} = make()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "type-alias",
+            "x = Foo()\n    type \u{ff58} = int\n    x.m()\n",
+            "f",
+        ),
+        (
+            "target-walrus",
+            "x = Foo()\n    d[(\u{ff58} := make())] = 1\n    x.m()\n",
+            "f",
+        ),
+        (
+            "comp-filter",
+            "x = Foo()\n    y = [1 for _ in q if (\u{ff58} := make())]\n    x.m()\n",
+            "f",
+        ),
+        (
+            "own-global",
+            "global \u{ff58}\n    x = Foo()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "nonlocal-declared",
+            "x = Foo()\n    def g():\n        nonlocal \u{ff58}\n        \u{ff58} = make()\n    g()\n    x.m()\n",
+            "f",
+        ),
+        // A non-ASCII declaration kills every name in every scope,
+        // not just the name it spells.
+        (
+            "nonlocal-other-name",
+            "x = Foo()\n    z = None\n    def g():\n        nonlocal \u{ff5a}\n        \u{ff5a} = make()\n    g()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "inner-unrelated-dies",
+            "x = Foo()\n    def g():\n        z = Bar()\n        nonlocal x\n        \u{ff58} = make()\n        z.m()\n    g()\n    x.m()\n",
+            "g",
+        ),
+        (
+            "closure-copy",
+            "def g():\n        x.m()\n    x = Foo()\n    \u{ff58} = make()\n    g()\n",
+            "g",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        let calls = calls_of(&functions, caller);
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+        let _ = label;
+    }
+    // A non-ASCII splat name kills first-statement reads too.
+    let functions = functions_of_py(&format!(
+        "{fx}def f(x: Foo, * # c\n    \u{ff58}):\n    x.m()\n"
+    ));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+    // Default and typed parameters bind too.
+    for body in [
+        "def f(x: Foo, \u{ff59}=1):\n    x.m()\n",
+        "def f(x: Foo, \u{ff59}: int):\n    x.m()\n",
+        "def f(x: Foo, \u{ff59}: int = 1):\n    x.m()\n",
+    ] {
+        let functions = functions_of_py(&format!("{fx}{body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{body}: {calls:?}");
+    }
+    // A non-ASCII parameter kills first-statement reads too.
+    let functions = functions_of_py(&format!("{fx}def f(x: Foo, \u{ff59}):\n    x.m()\n"));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Non-ASCII fail-closed red-to-green through the lookup gates: no function binds a
+/// non-ASCII name, but a non-ASCII read, copy, factory head,
+/// `__init__` head or dotted base proves nothing, so each shape
+/// below must go silent.
+#[test]
+fn nonascii_lookup_proves_nothing_in_functions() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n";
+    for (label, source, caller) in [
+        (
+            "bare-read",
+            "\u{ff38} = Foo()\ndef f():\n    \u{ff38}.m()\n",
+            "f",
+        ),
+        (
+            "copy",
+            "\u{ff38} = Foo()\ndef f():\n    y = \u{ff38}\n    y.m()\n",
+            "f",
+        ),
+        (
+            "factory-head",
+            "class \u{ff23}:\n    def m(self):\n        pass\ndef f():\n    y = \u{ff23}()\n    y.m()\n",
+            "f",
+        ),
+        (
+            "dotted-base",
+            "class \u{ff23}:\n    def m(self):\n        pass\ndef f():\n    \u{ff23}.m(1)\n",
+            "f",
+        ),
+        (
+            "dotted-field",
+            "class Foo:\n    def m(self):\n        pass\nclass Box:\n    field = Foo()\n\u{ff42} = Box()\ndef f():\n    \u{ff42}.field.m()\n",
+            "f",
+        ),
+        (
+            "dotted-shadow",
+            "class Foo:\n    def m(self):\n        pass\nclass \u{ff23}:\n    h = Foo()\ndef f():\n    C = make()\n    \u{ff23}.h.m()\n",
+            "f",
+        ),
+        (
+            "dotted-instance-shadow",
+            "class Foo:\n    def m(self):\n        pass\nclass H:\n    def __init__(self):\n        self.h = Foo()\n\u{ff38} = H()\ndef f():\n    X = make()\n    \u{ff38}.h.m()\n",
+            "f",
+        ),
+        (
+            "lambda-read",
+            "\u{ff38} = Foo()\ndef f():\n    g = lambda: \u{ff38}.m()\n    g()\n",
+            "f",
+        ),
+        (
+            "closure-read",
+            "\u{ff38} = Foo()\ndef f():\n    def g():\n        \u{ff38}.m()\n    g()\n",
+            "g",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}{source}"));
+        let calls = calls_of(&functions, caller);
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+        let _ = label;
+    }
+}
+
+/// Non-ASCII fail-closed red-to-green: a non-ASCII class head files no `__init__`
+/// edge where a function reads it.
+#[test]
+fn nonascii_init_head_files_no_edge() {
+    let functions = functions_of_py(
+        "class \u{ff23}:\n    def m(self):\n        pass\ndef f():\n    \u{ff23}()\n",
+    );
+    let calls = calls_of(&functions, "f");
+    assert!(tagged(calls, "__init__").is_empty(), "{calls:?}");
+}
+
+/// Non-ASCII fail-closed stay-green: reads never trigger, ASCII names stay precise,
+/// and scopes stay isolated — each `m` below files its owner today
+/// and must keep filing it.
+#[test]
+fn nonascii_function_scope_stay_green() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n";
+    for (label, body, caller) in [
+        (
+            "read-print",
+            "x = Foo()\n    print(\u{03c0})\n    x.m()\n",
+            "f",
+        ),
+        (
+            "read-assign",
+            "x = Foo()\n    y = \u{03c0}\n    x.m()\n",
+            "f",
+        ),
+        (
+            "attr-kw-names",
+            "x = Foo()\n    p.t\u{00ea}\u{0161}t(gl\u{00f6}bal=1)\n    x.m()\n",
+            "f",
+        ),
+        (
+            "del-subscript-use",
+            "x = Foo()\n    del seq[\u{ff58}]\n    x.m()\n",
+            "f",
+        ),
+        (
+            "inner-local",
+            "x = Foo()\n    def g():\n        \u{ff58} = make()\n    g()\n    x.m()\n",
+            "f",
+        ),
+        (
+            "sibling",
+            "\u{ff58} = make()\ndef g():\n    x = Foo()\n    x.m()\n",
+            "g",
+        ),
+        (
+            "nested-param",
+            "x = Foo()\n    def g(\u{ff59}):\n        pass\n    x.m()\n",
+            "f",
+        ),
+        (
+            "attr-store",
+            "x = Foo()\n    self.\u{ff48} = 1\n    x.m()\n",
+            "f",
+        ),
+        (
+            "ascii-type-alias",
+            "x = Foo()\n    type y = int\n    x.m()\n",
+            "f",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f():\n    {body}"));
+        // The sibling row defines `g` at module level instead.
+        let functions = if label == "sibling" {
+            functions_of_py(&format!("{fx}{body}"))
+        } else {
+            functions
+        };
+        let calls = calls_of(&functions, caller);
+        assert_eq!(
+            tagged(calls, "m"),
+            vec!["test.Foo".to_string()],
+            "{label}: {calls:?}"
+        );
+    }
+    // A module-level fullwidth write never reaches function bodies.
+    let functions = functions_of_py(&format!(
+        "{fx}\u{ff58} = make()\ndef f():\n    x = Foo()\n    x.m()\n"
+    ));
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    // A class-body fullwidth binding keeps the module proof: the
+    // `__init__` row still files `test.C` beside the unproven `m`.
+    let (_, dispatch, _) = sites_of_py(
+        "def make():\n    pass\nclass C:\n    \u{ff59} = make()\n    def m(self):\n        pass\nC().m()\n",
+    );
+    let init: Vec<_> = dispatch
+        .iter()
+        .filter(|site| site.member == "__init__")
+        .collect();
+    assert_eq!(init.len(), 1, "{dispatch:?}");
+    assert_eq!(
+        init[0].receiver_type.as_deref(),
+        Some("test.C"),
+        "{dispatch:?}"
+    );
+    // The module alias row keeps its legacy `module:m` receiver.
+    let (_, dispatch, _) = sites_of_py("import m as \u{ff46}\nalias = \u{ff46}\nalias.x()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "x", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("module:m"),
+        "{dispatch:?}"
+    );
+    // A generic alias with a non-ASCII parameter keeps the
+    // proof: only the head binds.
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\ndef f():\n    x = Foo()\n    type Y[\u{ff54}] = list[\u{ff54}]\n    x.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    // A module-level fullwidth read keeps its legacy proof: the
+    // receiver gates only fire inside functions.
+    let (_, dispatch, _) =
+        sites_of_py("class Foo:\n    def m(self):\n        pass\n\u{ff38} = Foo()\n\u{ff38}.m()\n");
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].member, "m", "{dispatch:?}");
+    assert_eq!(
+        dispatch[0].receiver_type.as_deref(),
+        Some("test.Foo"),
+        "{dispatch:?}"
+    );
+    // A module-level factory call and dotted read through a
+    // non-ASCII head keep their legacy proofs: the gates only
+    // fire inside functions.
+    for (source, member, receiver) in [
+        ("class \u{ff23}:\n    def m(self):\n        pass\nY = \u{ff23}()\nY.m()\n", "m", "test.\u{ff23}"),
+        ("class Foo:\n    def m(self):\n        pass\nclass \u{ff23}:\n    h = Foo()\n\u{ff23}.h.m()\n", "m", "test.Foo"),
+        ("class Foo:\n    def m(self):\n        pass\nclass H:\n    def __init__(self):\n        self.h = Foo()\n\u{ff38} = H()\n\u{ff38}.h.m()\n", "m", "test.Foo"),
+    ] {
+        let (_, dispatch, _) = sites_of_py(source);
+        let rows: Vec<_> = dispatch.iter().filter(|site| site.member == member).collect();
+        assert_eq!(rows.len(), 1, "{source:?}: {dispatch:?}");
+        assert_eq!(rows[0].receiver_type.as_deref(), Some(receiver), "{source:?}: {dispatch:?}");
+    }
+    // A module-level class attribute copied from a fullwidth name
+    // keeps its proof: the constructor gates only fire for classes
+    // nested in a function.
+    let functions = functions_of_py(
+        "class Foo:\n    def m(self):\n        pass\n\u{ff38} = Foo()\nclass H:\n    h = \u{ff38}\n    def n(self):\n        self.h.m()\n",
+    );
+    assert_eq!(
+        tagged(calls_of(&functions, "n"), "m"),
+        vec!["test.Foo".to_string()]
+    );
+    // A classmethod whose first parameter is a splat keeps its
+    // proof: the star binds the name, and the seeding reads it
+    // as written.
+    for source in [
+        "class C:\n    def m(self):\n        pass\n    @classmethod\n    def build(*args):\n        args.n()\n",
+        "class C:\n    def m(self):\n        pass\n    @classmethod\n    def build(**kw):\n        kw.n()\n",
+    ] {
+        let functions = functions_of_py(source);
+        assert!(tagged(calls_of(&functions, "build"), "n").is_empty());
+    }
+    // ASCII `global x` plus a fullwidth write stays silent: the
+    // global already poisoned the module name.
+    let functions = functions_of_py(
+        "x = None\ndef g():\n    global x\n    x = make()\ndef f():\n    global x\n    x = Foo()\n    \u{ff59} = 1\n    g()\n    x.m()\n",
+    );
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// Non-ASCII fail-closed same-on-base residuals, deferred to a follow-up non-ASCII round: the `self.m()`
+/// floor stays textual, the ASCII closure-class bypass and the
+/// unmodelled ASCII type alias keep today's behavior, and module
+/// namespace writes never reach function bodies.
+#[test]
+fn nonascii_deferred_residuals_match_base() {
+    for (label, source, caller, member, owners) in [
+        (
+            "self-floor",
+            "class Box:\n    def touch(self):\n        self.\u{ff4d}()\n",
+            "touch",
+            "\u{ff4d}",
+            vec!["test.Box"],
+        ),
+        (
+            "closure-class-bypass",
+            "class C:\n    def m(self):\n        pass\ndef f():\n    def g():\n        C.m(1)\n    C = make()\n    g()\n",
+            "g",
+            "m",
+            vec!["test.C"],
+        ),
+        (
+            "ascii-type-alias",
+            "class Foo:\n    def m(self):\n        pass\ndef f():\n    x = Foo()\n    type x = int\n    x.m()\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-star-ascii",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx):\n    x = Foo()\n    with ctx as (other, *x):\n        pass\n    x.m()\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-star-attr",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *obj.x):\n        pass\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-star-sub",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *seq[x]):\n        pass\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-star-attr-nonascii",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *obj.\u{ff58}):\n        pass\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-star-sub-nonascii",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *seq[\u{ff58}]):\n        pass\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "with-tuple-ascii",
+            "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx):\n    x = Foo()\n    with ctx as (other, x):\n        pass\n    x.m()\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+        (
+            "module-namespace",
+            "class Foo:\n    def m(self):\n        pass\nx = Foo()\ndef g():\n    global \u{ff58}\n    \u{ff58} = make()\ndef f():\n    x.m()\n",
+            "f",
+            "m",
+            vec!["test.Foo"],
+        ),
+    ] {
+        let functions = functions_of_py(source);
+        let calls = calls_of(&functions, caller);
+        let owners: Vec<String> = owners.into_iter().map(str::to_string).collect();
+        assert_eq!(tagged(calls, member), owners, "{label}: {calls:?}");
+    }
+}
+
+/// Non-ASCII fail-closed stay-green, round 2: subscript targets read their index,
+/// and comments bind nothing — each `m` files its owner today only
+/// by accident of the over-broad trigger, and must keep filing it.
+#[test]
+fn nonascii_subscript_and_comment_stay_green() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n";
+    for (label, source) in [
+        (
+            "sub-assign",
+            "def f(x: Foo, seq):\n    x.m()\n    seq[\u{ff58}] = 1\n",
+        ),
+        (
+            "sub-aug",
+            "def f(x: Foo, seq):\n    x.m()\n    seq[\u{ff58}] += 1\n",
+        ),
+        (
+            "sub-for",
+            "def f(x: Foo, seq):\n    x.m()\n    for seq[\u{ff58}] in q:\n        pass\n",
+        ),
+        (
+            "splat-comment",
+            "def f(x: Foo, * # \u{03b1}\n    rest):\n    x.m()\n",
+        ),
+        (
+            "dsplat-comment",
+            "def f(x: Foo, ** # \u{03b1}\n    kw):\n    x.m()\n",
+        ),
+        (
+            "typed-splat-comment",
+            "def f(x: Foo, * # \u{03b1}\n    rest: int):\n    x.m()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}{source}"));
+        let calls = calls_of(&functions, "f");
+        assert_eq!(
+            tagged(calls, "m"),
+            vec!["test.Foo".to_string()],
+            "{label}: {calls:?}"
+        );
+    }
+}
+
+/// Non-ASCII fail-closed red-to-green, round 2: delete wrappers, deleted walruses
+/// and generic aliases bind — each `m` files `test.Foo` today and
+/// must go silent.
+#[test]
+fn nonascii_delete_and_alias_kill_function_body() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n";
+    for (label, body) in [
+        ("del-paren", "x.m()\n    del (\u{ff58})\n"),
+        ("del-multi", "x.m()\n    del \u{ff58}, other\n"),
+        ("del-walrus", "x.m()\n    del seq[(\u{ff58} := 1)]\n"),
+        ("del-attr-walrus", "x.m()\n    del (\u{ff58} := obj).attr\n"),
+        (
+            "with-star",
+            "x.m()\n    with ctx as (other, *\u{ff58}):\n        pass\n",
+        ),
+        (
+            "with-sub-walrus",
+            "x.m()\n    with ctx as arr[(\u{ff58} := obj)]:\n        pass\n",
+        ),
+        (
+            "with-star-paren",
+            "x.m()\n    with ctx as (other, *(\u{ff58})):\n        pass\n",
+        ),
+        (
+            "with-star-list",
+            "x.m()\n    with ctx as (other, *[\u{ff58}]):\n        pass\n",
+        ),
+        ("chained-mid", "x.m()\n    other = \u{ff58} = obj\n"),
+        ("chained-inner", "x.m()\n    a = b = \u{ff58} = obj\n"),
+        ("chained-tuple", "x.m()\n    a = (\u{ff58}, y) = obj\n"),
+        ("generic-alias", "x.m()\n    type \u{ff58}[T] = list[T]\n"),
+    ] {
+        let source = format!("{fx}def f(x: Foo, seq):\n    x = Foo()\n    {body}");
+        let functions = functions_of_py(&source);
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Non-ASCII fail-closed red-to-green through identifier copies: a fullwidth name
+/// copied through the constructor or a nested class attribute proves
+/// nothing — each `m` files `test.Foo` today and must go silent.
+#[test]
+fn nonascii_copied_names_prove_nothing() {
+    for (label, source, caller) in [
+        (
+            "ctor-copy",
+            "class Foo:\n    def m(self):\n        pass\n\u{ff46} = Foo()\nclass Box:\n    def __init__(self):\n        self.field = \u{ff46}\n    def f(self):\n        self.field.m()\n",
+            "f",
+        ),
+        (
+            "nested-attr-copy",
+            "class Foo:\n    def m(self):\n        pass\n\u{ff46} = Foo()\ndef f():\n    class Box:\n        field = \u{ff46}\n    b = Box()\n    b.field.m()\n",
+            "f",
+        ),
+        (
+            "ctor-param-shadow",
+            "class Foo:\n    def m(self):\n        pass\n\u{ff38} = Foo()\nclass H:\n    def __init__(self, X):\n        self.h = \u{ff38}\n    def g(self):\n        self.h.m()\n",
+            "g",
+        ),
+        (
+            "ctor-factory-shadow",
+            "class \u{ff23}:\n    def m(self):\n        pass\nclass H:\n    def __init__(self, C):\n        self.h = \u{ff23}()\n    def g(self):\n        self.h.m()\n",
+            "g",
+        ),
+        (
+            "nested-attr-shadow",
+            "class Foo:\n    def m(self):\n        pass\n\u{ff38} = Foo()\ndef f():\n    X = make()\n    class H:\n        h = \u{ff38}\n    H.h.m()\n",
+            "f",
+        ),
+        (
+            "nested-factory",
+            "class \u{ff23}:\n    def m(self):\n        pass\ndef f():\n    class H:\n        h = \u{ff23}()\n    H.h.m()\n",
+            "f",
+        ),
+        (
+            "fn-copy-shadow",
+            "class Foo:\n    def m(self):\n        pass\n\u{ff38} = Foo()\ndef f(X):\n    y = \u{ff38}\n    y.m()\n",
+            "f",
+        ),
+    ] {
+        let functions = functions_of_py(source);
+        let calls = calls_of(&functions, caller);
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Non-ASCII fail-closed documents an ASCII side effect of the wider collectors: a
+/// loop body deleting or aliasing a name kills later reads of it,
+/// the correct direction — each `m` files `test.Foo` on the base
+/// commit and goes silent here.
+#[test]
+fn ascii_loop_collector_kills_later_reads() {
+    let fx =
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n";
+    for (label, body) in [
+        (
+            "del-paren",
+            "x = Foo()\n    for y in q:\n        del (x,)\n    x.m()\n",
+        ),
+        (
+            "del-list",
+            "x = Foo()\n    for y in q:\n        del [x]\n    x.m()\n",
+        ),
+        (
+            "type-alias",
+            "x = Foo()\n    for y in q:\n        type x = int\n    x.m()\n",
+        ),
+        (
+            "with-as-star",
+            "x = Foo()\n    for y in q:\n        with ctx as (a, *x):\n            pass\n    x.m()\n",
+        ),
+        (
+            "chain-rebind",
+            "x = Foo()\n    for y in q:\n        a = x = Bar()\n    x.m()\n",
+        ),
+        (
+            "chain-tuple",
+            "x = Foo()\n    for y in q:\n        a = (x, y) = p\n    x.m()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}def f(q):\n    {body}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Non-ASCII fail-closed: a non-ASCII `nonlocal` reaches every function scope, even
+/// a sibling defined before the holder — each `m` below is silent.
+#[test]
+fn nonascii_nonlocal_kills_all_scopes() {
+    let fx = "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\ndef make():\n    return Bar()\n";
+    for (label, source, caller) in [
+        (
+            "older-sibling",
+            "def h():\n    x = Foo()\n    x.m()\ndef f():\n    z = None\n    def g():\n        nonlocal \u{ff5a}\n        \u{ff5a} = make()\n    g()\n",
+            "h",
+        ),
+        (
+            "younger-sibling",
+            "def f():\n    z = None\n    def g():\n        nonlocal \u{ff5a}\n        \u{ff5a} = make()\n    g()\ndef h():\n    x = Foo()\n    x.m()\n",
+            "h",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}{source}"));
+        let calls = calls_of(&functions, caller);
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// Guards walrus right-hand-side semantics against the non-ASCII trigger: a read after a walrus in the same right-hand side sees
+/// the walrus value, so each `m` below stays silent — on base and
+/// on tip alike.
+#[test]
+fn walrus_rhs_reads_see_walrus_value() {
+    let fx =
+        "class Foo:\n    def m(self):\n        pass\nclass Bar:\n    def m(self):\n        pass\n";
+    for (label, source) in [
+        (
+            "tuple-read",
+            "def f(x: Foo):\n    result = ((x := unknown()), x.m())\n",
+        ),
+        (
+            "list-read",
+            "def f():\n    x = Foo()\n    y = [(x := Bar()), x.m()]\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}{source}"));
+        let calls = calls_of(&functions, "f");
+        assert!(tagged(calls, "m").is_empty(), "{label}: {calls:?}");
+    }
+}
+
+/// A default value evaluates in the enclosing scope, so a non-ASCII
+/// factory there proves nothing: `def f(a=Ｃ())` files
+/// `__init__ -> test.Ｃ` today and must go silent.
+#[test]
+fn nonascii_factory_in_default_value_proves_nothing() {
+    let source =
+        "class \u{ff23}:\n    def __init__(self):\n        pass\ndef f(a=\u{ff23}()):\n    pass\n";
+    let functions = functions_of_py(source);
+    let calls = calls_of(&functions, "f");
+    assert!(
+        calls
+            .iter()
+            .all(|e| !matches!(e, semcode::CallEdge::Tagged { .. })),
+        "{calls:?}"
+    );
+}
+
+/// A chained store through a subscript never rebinds its index,
+/// and a starred member or index spelling is a read, never a
+/// bind: each `m` below files `test.Foo` on base and on tip.
+#[test]
+fn chained_subscript_and_nested_heads_stay_green() {
+    let fx = "class Foo:\n    def m(self):\n        pass\n";
+    for (label, source) in [
+        (
+            "chain-sub-loop",
+            "def f(q, seq, obj):\n    x = Foo()\n    for y in q:\n        a = b = seq[x] = obj\n    x.m()\n",
+        ),
+        (
+            "chain-sub-straight",
+            "def f(x: Foo, seq, obj):\n    x.m()\n    a = b = seq[\u{ff58}] = obj\n",
+        ),
+        (
+            "star-nested-attr",
+            "def f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *obj.field.\u{ff58}):\n        pass\n",
+        ),
+        (
+            "star-nested-sub",
+            "def f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *seq[0][\u{ff58}]):\n        pass\n",
+        ),
+        (
+            "with-star-head-attr",
+            "def f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *\u{ff4f}\u{ff42}\u{ff4a}.x):\n        pass\n",
+        ),
+        (
+            "with-star-head-sub",
+            "def f(x: Foo, ctx, obj, seq):\n    x = Foo()\n    x.m()\n    with ctx as (other, *\u{ff53}\u{ff45}\u{ff51}[x]):\n        pass\n",
+        ),
+        (
+            "loop-with-star-attr",
+            "def f(q, ctx, x, h):\n    x = Foo()\n    for y in q:\n        with ctx as (a, *x.h):\n            pass\n    x.m()\n",
+        ),
+        (
+            "star-call-attr",
+            "def f(x: Foo, ctx):\n    x = Foo()\n    x.m()\n    with ctx as (other, *\u{ff48}().field):\n        pass\n",
+        ),
+        (
+            "star-call-sub",
+            "def f(x: Foo, ctx):\n    x = Foo()\n    x.m()\n    with ctx as (other, *\u{ff48}()[0]):\n        pass\n",
+        ),
+    ] {
+        let functions = functions_of_py(&format!("{fx}{source}"));
+        let calls = calls_of(&functions, "f");
+        assert_eq!(tagged(calls, "m"), vec!["test.Foo"], "{label}: {calls:?}");
+    }
+}
