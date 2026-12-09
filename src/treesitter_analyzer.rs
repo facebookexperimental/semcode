@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 11;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 12;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -16499,6 +16499,7 @@ impl TreeSitterAnalyzer {
             assign: tree_sitter::Node,
             use_byte: usize,
             exempt: &[(usize, usize)],
+            scope_body: tree_sitter::Node,
         ) -> bool {
             use unicode_normalization::UnicodeNormalization;
             let mut stack = Vec::new();
@@ -16520,9 +16521,10 @@ impl TreeSitterAnalyzer {
                         continue;
                     }
                     let text = source[current.byte_range()].trim();
-                    let in_exempt = exempt.iter().any(|(start, end)| {
-                        current.start_byte() >= *start && current.end_byte() <= *end
-                    });
+                    let in_exempt =
+                        exempt.iter().any(|(start, end)| {
+                            current.start_byte() >= *start && current.end_byte() <= *end
+                        }) && !TreeSitterAnalyzer::python_in_deferred_scope(current, scope_body);
                     if !in_exempt && text.nfkc().eq(name.nfkc()) && !is_write_position(current) {
                         return true;
                     }
@@ -16602,7 +16604,9 @@ impl TreeSitterAnalyzer {
         }
         // Body-use positions: decorators, default values and
         // non-generic bases of defs and classes directly in the
-        // capture body run there, so loads inside them never veto.
+        // capture body run there, so loads inside them never veto,
+        // except beneath a lambda or genexp, including its eager
+        // parts.
         let exempt = Self::python_body_use_ranges(scope_body);
         let mut stack = vec![scope_body];
         while let Some(node) = stack.pop() {
@@ -16634,7 +16638,7 @@ impl TreeSitterAnalyzer {
                 } else {
                     node
                 };
-                if loads(target, source, name, assign, use_byte, &exempt) {
+                if loads(target, source, name, assign, use_byte, &exempt, scope_body) {
                     return true;
                 }
                 // Descend: nested boundaries earn their own scan, so
@@ -16663,10 +16667,30 @@ impl TreeSitterAnalyzer {
         false
     }
 
+    /// Whether a load sits inside a lambda or genexp below the
+    /// capture scope. Their bodies run later and may close over
+    /// the cell; their eager parts (lambda defaults, the first
+    /// iterable) are refused too, so one rule covers the whole
+    /// boundary, as it already does in the body.
+    fn python_in_deferred_scope(node: tree_sitter::Node, stop: tree_sitter::Node) -> bool {
+        let mut up = node.parent();
+        while let Some(above) = up {
+            if above.id() == stop.id() {
+                break;
+            }
+            if matches!(above.kind(), "lambda" | "generator_expression") {
+                return true;
+            }
+            up = above.parent();
+        }
+        false
+    }
+
     /// Byte ranges of the capture body's definition-time positions:
     /// decorators and default values of directly nested defs, and
     /// the bases of directly nested non-generic classes. Loads
-    /// there run where the capture runs, so they never veto.
+    /// there run where the capture runs, so they never veto unless
+    /// a lambda or genexp wraps them.
     fn python_body_use_ranges(scope_body: tree_sitter::Node) -> Vec<(usize, usize)> {
         fn defaults(node: tree_sitter::Node, out: &mut Vec<(usize, usize)>) {
             let mut stack = vec![node];

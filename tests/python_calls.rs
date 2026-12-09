@@ -7472,6 +7472,87 @@ fn type_alias_call_stays_bare() {
     expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
 }
 
+/// Header-lambda shape: a lambda body inside a default takes no header
+/// exemption, so its read vetoes the outer call. Bypassing the carve-out
+/// files the pair into f. Skipping lambda subtrees reds
+/// it too, through the same veto path.
+#[test]
+fn lambda_in_default_stays_bare() {
+    let tail =
+        "def f():\n    Alias = Widget\n    def g(x=lambda: Alias):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-lambda shape: a lambda body inside a decorator takes no header
+/// exemption. The decorator's own name still files (it runs at def
+/// time); only the alias pair is refused. Bypassing the carve-out files the pair;
+/// skipping lambda subtrees reds it too.
+#[test]
+fn lambda_in_decorator_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    @deco(lambda: Alias)\n    def g():\n        pass\n    Alias()\n";
+    let src = format!("{ALIAS_FIXTURE}def deco(fn):\n    return fn\n{tail}");
+    expect_calls(&src, "f", &[plain("Alias"), plain("deco")]);
+}
+
+/// Header-lambda shape: a lambda body inside a base call takes no header
+/// exemption. The callee still files; only the alias pair is
+/// refused. Bypassing the carve-out files the pair; skipping lambda subtrees reds it too.
+#[test]
+fn lambda_in_base_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    class K(mk(lambda: Alias)):\n        pass\n    Alias()\n";
+    let src = format!("{ALIAS_FIXTURE}def mk(fn):\n    return fn\n{tail}");
+    expect_calls(&src, "f", &[plain("Alias"), plain("mk")]);
+}
+
+/// Header-lambda precision flip: even an eager lambda default sits
+/// inside the lambda boundary, so uniformity silences it (the
+/// true edge it loses is the accepted cost). Bypassing the carve-out files the pair;
+/// skipping lambda subtrees reds it too.
+#[test]
+fn lambda_default_twin_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=lambda y=Alias: y):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-lambda shape: a deferred genexp body inside a default takes no
+/// header exemption. Bypassing the carve-out files the pair.
+#[test]
+fn genexp_in_default_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=(Alias for _ in xs)):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-lambda precision flip: a shadowed genexp element reads the
+/// local target, yet uniformity silences it (accepted cost). Bypassing the carve-out
+/// files the pair.
+#[test]
+fn shadowed_genexp_element_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=(Alias for Alias in xs)):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-lambda precision flip: a genexp's first iterable runs at
+/// def time, yet uniformity silences it, unlike the listcomp
+/// control below (accepted cost). Bypassing the carve-out files the pair.
+#[test]
+fn genexp_first_iterable_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=(y for y in (Alias,))):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Eager-listcomp control: one in a default runs
+/// at def time, so it still proves (tuple wrap needs no iterable
+/// Widget). Green before and after; guards against over-blocking.
+#[test]
+fn eager_listcomp_default_proves() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=[y for y in (Alias,)]):\n        pass\n    Alias()\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
 /// Factory-built annotation case: an annotated binding built by a factory call
 /// files the factory and the as-written name, never an
 /// initializer for the annotation.
