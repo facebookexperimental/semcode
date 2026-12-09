@@ -5400,9 +5400,8 @@ fn file_scope_annotation_read_belongs_to_def() {
     assert_eq!(dispatch[0].member, "T", "{dispatch:?}");
 }
 
-/// Class aliases carry no construction
-/// proof today. The fixture reuses one real `__init__` and `m` so
-/// the negatives cannot pass vacuously.
+/// Class aliases prove their class: the fixture reuses one real
+/// `__init__` and `m` so the positives cannot pass vacuously.
 const ALIAS_FIXTURE: &str = "class Widget:\n\
  \x20   def __init__(self):\n\
  \x20       pass\n\
@@ -5418,17 +5417,23 @@ fn alias_src(tail: &str) -> String {
     [ALIAS_FIXTURE, tail].concat()
 }
 
-/// An unconditional alias still calls by its own name: the whole
-/// edge list is exactly the as-written call, with no initializer
-/// edge beside it.
+/// An unconditional alias files the written call beside the
+/// class spelling and its initializer, sorted plain-first.
 #[test]
-fn alias_call_keeps_bare_name_only() {
+fn alias_call_resolves_through_alias() {
     let functions = functions_of_py(&alias_src(
         "def f():\n\x20   Other = Widget\n\x20   Other()\n",
     ));
     assert_eq!(
         calls_of(&functions, "f"),
-        &[CallEdge::Plain("C2".to_string())]
+        &[
+            CallEdge::Plain("Other".to_string()),
+            CallEdge::Plain("Widget".to_string()),
+            CallEdge::Tagged {
+                call: "__init__".to_string(),
+                owner: "test.Widget".to_string(),
+            },
+        ]
     );
 }
 
@@ -7354,6 +7359,14 @@ fn nested_reader_aliases_stay_bare() {
         "g",
         &[plain("\u{ff21}lias")],
     );
+    // Outer-call row: the outer call stays bare.
+    expect_calls(
+        &format!(
+            "{ALIAS_FIXTURE}def f():\n    Alias = Widget\n    Alias()\n    def g():\n        \u{ff21}lias()\n"
+        ),
+        "f",
+        &[plain("Alias")],
+    );
 }
 
 /// Type-position reads: f also reads the alias in a
@@ -7384,6 +7397,12 @@ fn type_position_aliases_stay_bare() {
         (
             "annotation-reader",
             "def f():\n    Alias = Widget\n    def g(x: Alias) -> Alias:\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "N2-doubly-nested-reader",
+            "def f():\n    Alias = Widget\n    def g():\n        def h():\n            Alias()\n    Alias()\n",
             "f",
             vec![plain("Alias")],
         ),
@@ -7443,4 +7462,224 @@ fn error_file_alias_stays_bare() {
     }
     assert!(saw_error, "fixture must carry a literal ERROR node");
     expect_calls(src, "f", &[plain("Alias")]);
+}
+
+/// Proven-alias flips: each alias below proves its class, so
+/// the call files the written name beside the class spelling and
+/// its initializer.
+#[test]
+fn proven_alias_call_flips() {
+    for (_label, tail, caller, expected) in [
+        (
+            "P1-function-twin",
+            "class Widget(object):\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "P2-mock-chain",
+            "from unittest.mock import MagicMock\nclass K(MagicMock):\n    pass\ndef f():\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("K"), init("test.K")],
+        ),
+        (
+            "P3-imported-base",
+            "from pkg import Base\nclass K(Base):\n    pass\ndef f():\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("K"), init("test.K")],
+        ),
+        (
+            "P6-closure-route",
+            "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    x = Widget\n    def g():\n        x()\n    g()\n",
+            "g",
+            vec![plain("Widget"), plain("x"), init("test.Widget")],
+        ),
+        (
+            "function-local-route",
+            "def f():\n    class B:\n        pass\n    class K(B):\n        pass\n    Alias = K\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("K"), init("test.f.<locals>.K")],
+        ),
+        (
+            "F3a-method-local-alias",
+            "class Widget:\n    def __init__(self):\n        pass\nclass K:\n    def m(self):\n        Alias = Widget\n        Alias()\n",
+            "m",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "clean-guard",
+            "class Widget:\n    def __init__(self):\n        pass\ndef f(x):\n    Alias = Widget\n    match x:\n        case _ if y:\n            pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+    ] {
+        expect_calls(tail, caller, &expected);
+    }
+}
+
+/// Call-base and default flips: the alias proves beside live
+/// call shapes; the module decorator row stays exactly as filed.
+#[test]
+fn call_base_and_default_flips() {
+    let fx = "class Widget:\n    def __init__(self):\n        pass\nclass Gadget:\n    def __init__(self):\n        pass\n";
+    for (_label, tail, caller, expected) in [
+        (
+            "P4-call-base",
+            "def mk(v):\n    return v\ndef f():\n    Alias = Widget\n    class K(mk(Alias())):\n        pass\n    Alias()\n    mk(Alias())\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), plain("mk"), init("test.Widget")],
+        ),
+        (
+            "default-class",
+            "def f():\n    Alias = Widget\n    def g(x=Widget):\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "default-alias-exempt",
+            "def f():\n    Alias = Widget\n    def g(x=Alias):\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "type-bound-class",
+            "def f():\n    Alias = Widget\n    def g[T: Widget]():\n        pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), init("test.Widget")],
+        ),
+        (
+            "nested-decorator-class",
+            "def deco(d):\n    return d\ndef f():\n    Alias = Widget\n    class K:\n        @deco(Widget)\n        def m(self):\n            pass\n    Alias()\n",
+            "f",
+            vec![plain("Alias"), plain("Widget"), plain("deco"), init("test.Widget")],
+        ),
+    ] {
+        expect_calls(&format!("{fx}{tail}"), caller, &expected);
+    }
+    // Nested default in g proves through the closure route.
+    expect_calls(
+        &format!(
+            "{fx}def f():\n    Alias = Widget\n    def g(x=Widget):\n        Alias()\n    g(1)\n"
+        ),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    // Module decorator row unchanged: still exactly the deco site.
+    let (_, dispatch, _) = sites_of_py(&format!(
+        "{fx}def deco(d):\n    return d\n@deco(Widget)\nclass M:\n    pass\ndef f():\n    Alias = Widget\n    Alias()\n"
+    ));
+    let rows: Vec<_> = dispatch
+        .iter()
+        .filter(|site| site.caller_name.is_empty())
+        .collect();
+    assert_eq!(rows.len(), 1, "{dispatch:?}");
+    assert_eq!(rows[0].member, "deco");
+}
+
+/// Timing flips: definition order never matters; the depth
+/// boundary proves at 8 and refuses at 9.
+#[test]
+fn timing_flips() {
+    let eight = {
+        let mut s = String::from("class Level0:\n    pass\n");
+        for i in 1..8 {
+            s.push_str(&format!("class Level{i}(Level{}):\n    pass\n", i - 1));
+        }
+        s
+    };
+    // Base-first and derived-first orders file the same edges.
+    for (_label, src) in [
+        (
+            "base-first",
+            format!("{eight}def f():\n    Alias = Level7\n    Alias()\n"),
+        ),
+        (
+            "derived-first",
+            format!("def f():\n    Alias = Level7\n    Alias()\n{eight}"),
+        ),
+    ] {
+        expect_calls(
+            &src,
+            "f",
+            &[plain("Alias"), plain("Level7"), init("test.Level7")],
+        );
+    }
+    // Depth 9 exceeds the budget and stays silent.
+    let mut nine = String::from("class Level0:\n    pass\n");
+    for i in 1..9 {
+        nine.push_str(&format!("class Level{i}(Level{}):\n    pass\n", i - 1));
+    }
+    expect_calls(
+        &format!("{nine}def f():\n    Alias = C8\n    Alias()\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Diamond flip: the shared bases prove once through the
+/// diamond.
+#[test]
+fn diamond_flip() {
+    expect_calls(
+        "class Alias:\n    pass\nclass B(Alias):\n    pass\nclass C(Alias):\n    pass\nclass Gadget(B, C):\n    pass\ndef f():\n    X = Gadget\n    X()\n",
+        "f",
+        &[plain("Gadget"), plain("X"), init("test.Gadget")],
+    );
+}
+
+/// Factory-call module control flips; the call-RHS witness stays bare
+/// until only the factory-call weakening runs.
+#[test]
+fn module_alias_control_and_witness() {
+    let pre = "class Widget:\n    def __init__(self):\n        pass\n";
+    expect_calls(
+        &format!("{pre}x = Widget\ndef g():\n    x()\n"),
+        "g",
+        &[plain("Widget"), plain("x"), init("test.Widget")],
+    );
+    expect_calls(
+        &format!("{pre}x = Widget()\ndef g():\n    x()\n"),
+        "g",
+        &[plain("x")],
+    );
+}
+
+/// Suite-decorator canary: the outer call beside the suite decorator
+/// stays bare (the suite-decorator refusal row observes `@Alias()` bare with headers skipped).
+#[test]
+fn decorator_canary_stays_bare() {
+    expect_calls(
+        "class Widget:\n    def __init__(self):\n        pass\nclass Gadget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    Alias()\n    class K:\n        @Alias()\n        def m(self):\n            pass\n",
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Use-site pin: a lambda-local call reads the parameter,
+/// never the enclosing alias.
+#[test]
+fn use_site_lambda_stays_bare() {
+    expect_calls(
+        "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    y = lambda Alias: Alias()\n",
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Module function-twin control: a module alias call files the same
+/// ModuleBare row before and after (no ledger credit).
+#[test]
+fn module_alias_control_files_bare() {
+    for src in [
+        "class Widget(object):\n    def __init__(self):\n        pass\nAlias = Widget\nAlias()\n",
+        "class Widget(object):\n    def __init__(self):\n        pass\nWidget()\n",
+    ] {
+        let (_, dispatch, _) = sites_of_py(src);
+        let rows: Vec<_> = dispatch
+            .iter()
+            .filter(|site| site.caller_name.is_empty())
+            .collect();
+        assert_eq!(rows.len(), 1, "{dispatch:?}");
+        assert_eq!(rows[0].member, "__init__");
+    }
 }
