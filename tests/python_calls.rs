@@ -7411,6 +7411,67 @@ fn type_position_aliases_stay_bare() {
     }
 }
 
+/// Parameter-annotation call: an alias called in one never
+/// proves (annotations are not guaranteed to run). The outer call
+/// stays bare because the header read vetoes it (N2); N2 skips the
+/// header site itself, so only X2 guards it. Dropping the annotation-call veto
+/// files the header's pair into f. The `g` row pins
+/// where the header call is attributed; it reds under no weakening.
+#[test]
+fn annotation_arg_call_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "g", &[plain("Alias")]);
+}
+
+/// Return-annotation call: an alias called in one never
+/// proves. Dropping the annotation-call veto files the header's pair into f.
+#[test]
+fn annotation_return_call_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g() -> Alias():\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "g", &[plain("Alias")]);
+}
+
+/// Function-local annotation call: an alias called in one
+/// never proves on any version (locals never run). f claims the
+/// site itself, so no outer call is needed. Dropping the annotation-call veto files the pair.
+#[test]
+fn local_annotation_call_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    y: Alias() = 1\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-only annotation control: it stays bare
+/// because no function claims the name (recall residual, not a
+/// veto). It cannot rule out the header leak; the tests above can.
+#[test]
+fn header_only_annotation_call_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "g", &[plain("Alias")]);
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[]);
+}
+
+/// Type-parameter-bound call: one there never proves;
+/// `"type"` covers it now that its own arm is gone. Dropping the annotation-call veto
+/// or removing the type-parameter arms (X2 then covers only annotations) files the pair into f.
+#[test]
+fn type_bound_call_stays_bare() {
+    let tail =
+        "def f():\n    Alias = Widget\n    def g[T: Alias()]():\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Type-alias-value call: one there never proves;
+/// `"type"` covers it now that its own arm is gone. Dropping the annotation-call veto
+/// or removing the type-parameter arms files the pair. No outer call is needed: with no nested
+/// function to claim it first, f claims the raw `Alias()` itself.
+#[test]
+fn type_alias_call_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    type X = Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
 /// Factory-built annotation case: an annotated binding built by a factory call
 /// files the factory and the as-written name, never an
 /// initializer for the annotation.

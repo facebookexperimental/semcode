@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 10;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 11;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -15564,8 +15564,10 @@ impl TreeSitterAnalyzer {
         }
     }
 
-    /// Whether a call site sits in a type position (a generic class
-    /// base, a type parameter, a type alias): X2 never emits there.
+    /// Whether a call site sits in a type position (a class base,
+    /// an annotation, a type parameter, a type alias): X2 never
+    /// emits there. Annotations are not guaranteed to run, so even
+    /// eager-looking ones stay silent.
     fn python_site_in_type_position(root: tree_sitter::Node, byte: usize) -> bool {
         let mut node = root;
         loop {
@@ -15584,10 +15586,7 @@ impl TreeSitterAnalyzer {
         }
         let mut current = node.parent();
         while let Some(parent) = current {
-            if matches!(
-                parent.kind(),
-                "type_parameters" | "type_parameter" | "type_alias_statement"
-            ) {
+            if parent.kind() == "type" {
                 return true;
             }
             // Class bases carry no kind of their own: the field on
@@ -16617,7 +16616,6 @@ impl TreeSitterAnalyzer {
                         | "lambda"
                         | "class_definition"
                         | "generator_expression"
-                        | "type_parameters"
                         | "type_alias_statement"
                 )
             };

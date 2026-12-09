@@ -1261,7 +1261,7 @@ fn extractor_versions_record_whole_file_extraction() {
     let cases = [
         (Language::C, "c-0.24.2", 0),
         (Language::Cpp, "cpp-0.23.4", 2),
-        (Language::Python, "python-0.25.0", 10),
+        (Language::Python, "python-0.25.0", 11),
         (Language::Rust, "rust-0.24.2", 1),
         (Language::Zig, "zig-1.1.2", 1),
     ];
