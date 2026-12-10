@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 12;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 13;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -14017,6 +14017,20 @@ impl TreeSitterAnalyzer {
         }
     }
 
+    /// Walrus targets a nested def/class/lambda header binds in the
+    /// enclosing scope: headers are skipped with their bodies, but a
+    /// walrus in one still binds outside. Name-filtered with the
+    /// walrus end byte (it binds there). (F4)
+    fn python_header_walruses(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        Self::python_walrus_targets(node, source, &mut out);
+        out.into_iter().filter(|(_, held)| held == name).collect()
+    }
+
     /// Whether a target read runs after the statement's walruses bind:
     /// a lambda body (runs when called), a generator body outside its
     /// first iterable (runs per item at iteration), or a keyword
@@ -15648,6 +15662,9 @@ impl TreeSitterAnalyzer {
                     continue;
                 }
                 if nested || !Self::python_declares_nonlocal(current, source, name) {
+                    // Headers still bind: count their walrus targets
+                    // here; the fallthrough path counts them by descent.
+                    count += Self::python_header_walruses(current, source, name).len();
                     continue;
                 }
             }
@@ -15826,10 +15843,17 @@ impl TreeSitterAnalyzer {
         false
     }
 
-    /// Walrus targets of one name in one lambda body (parameters stay
-    /// nested).
+    /// Walrus targets of one name in one lambda. Its defaults run
+    /// where the lambda is created, so the shared helper counts
+    /// them, lambdas nested in them included. The body is the
+    /// lambda's own scope: the scan below still counts its walruses
+    /// (an over-veto) but skips the parameters the helper counted
+    /// and every lambda the body creates.
     fn python_lambda_walruses(node: tree_sitter::Node, source: &str, name: &str) -> usize {
         let mut count = 0;
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            count += Self::python_header_walruses(parameters, source, name).len();
+        }
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
             if current.kind() == "named_expression"
@@ -15842,7 +15866,11 @@ impl TreeSitterAnalyzer {
             if current.id() != node.id()
                 && matches!(
                     current.kind(),
-                    "function_definition" | "class_definition" | "lambda" | "parameters"
+                    "function_definition"
+                        | "class_definition"
+                        | "lambda"
+                        | "parameters"
+                        | "lambda_parameters"
                 )
             {
                 continue;
@@ -15989,6 +16017,8 @@ impl TreeSitterAnalyzer {
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
             if matches!(child.kind(), "function_definition" | "class_definition") {
+                // Headers still bind at module level.
+                count += Self::python_header_walruses(child, source, rhs).len();
                 continue;
             }
             // A top-level class still counts through the class walk
@@ -16095,7 +16125,14 @@ impl TreeSitterAnalyzer {
         while let Some(node) = stack.pop() {
             let kind = node.kind();
             if kind == "class_definition" {
-                // RHS's own class statements belong to R3.
+                // RHS's own class statements belong to R3; a walrus in
+                // the header still rebinds here.
+                if Self::python_header_walruses(node, source, rhs)
+                    .iter()
+                    .any(|(at, _)| !post_only || *at > cap_at)
+                {
+                    return true;
+                }
                 continue;
             }
             if matches!(kind, "function_definition" | "lambda") && node.id() != body.id() {
@@ -16104,6 +16141,13 @@ impl TreeSitterAnalyzer {
                     source[id.byte_range()].trim() == rhs
                         && (!post_only || node.start_byte() > cap_at)
                 }) {
+                    return true;
+                }
+                // Headers still bind here.
+                if Self::python_header_walruses(node, source, rhs)
+                    .iter()
+                    .any(|(at, _)| !post_only || *at > cap_at)
+                {
                     return true;
                 }
                 continue;
@@ -16394,6 +16438,10 @@ impl TreeSitterAnalyzer {
                         .child_by_field_name("name")
                         .is_some_and(|id| source[id.byte_range()].trim() == name)
                 {
+                    return true;
+                }
+                // Headers still bind here.
+                if !Self::python_header_walruses(node, source, name).is_empty() {
                     return true;
                 }
                 continue;
@@ -30296,6 +30344,31 @@ mod python_alias_memo_tests {
         let vetoes = vetoes_of(source, "Alias");
         assert_eq!(vetoes.len(), 1, "{vetoes:?}");
         assert!(matches!(vetoes[0], PythonAliasVeto::R3), "{vetoes:?}");
+    }
+
+    /// A pre-capture walrus in a nested def header on an
+    /// imported RHS logs exactly the dirty-capture veto (the
+    /// rebound check's post-only gate skips it; the single-binding
+    /// check counts exactly the import). The header must nest
+    /// inside the capture function: at module level the
+    /// single-binding check would count it too, and the rebound
+    /// check never walks module scope.
+    #[test]
+    fn precapture_def_header_walrus_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    def g(x=(B := Gadget)):\n        pass\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// The same shape through a nested class header logs exactly
+    /// the dirty-capture veto.
+    #[test]
+    fn precapture_class_header_walrus_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    class K((B := Gadget)):\n        pass\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
     }
 
     /// Visit bound: a passing diamond evaluates each link once.

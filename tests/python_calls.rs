@@ -7553,6 +7553,118 @@ fn eager_listcomp_default_proves() {
     );
 }
 
+/// Header-walrus shape: a walrus in a nested def default binds the capture
+/// scope, so the alias is written twice. Bypassing the shared helper
+/// files the pair into f.
+#[test]
+fn def_default_walrus_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=(Alias := Gadget)):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a typed default binds too. Bypassing the shared helper files
+/// the pair.
+#[test]
+fn typed_default_walrus_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x: int = (Alias := Gadget)):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a class base binds the capture scope.
+/// Bypassing the shared helper files the pair.
+#[test]
+fn class_base_walrus_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    class K((Alias := Gadget)):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a module-level def default rebinds a
+/// module alias before any use. Bypassing the shared helper files the pair into f.
+#[test]
+fn module_capture_walrus_stays_bare() {
+    let tail = "Alias = Widget\ndef g(x=(Alias := Gadget)):\n    pass\ndef f():\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a module-level def default counts as a
+/// module write of the RHS, so the single-binding check fires. Bypassing the shared helper files test.Widget.
+#[test]
+fn module_header_walrus_counts_for_r3() {
+    let tail =
+        "def g(x=(Widget := Gadget)):\n    pass\ndef f():\n    Alias = Widget\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a nested def default rebinds the RHS,
+/// so the rebound check fires (Alias is Gadget at runtime). Bypassing the shared helper files test.Widget.
+#[test]
+fn nested_default_walrus_rebinds_rhs() {
+    let tail = "def f():\n    def g(x=(Widget := Gadget)):\n        pass\n    Alias = Widget\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a nested lambda default rebinds the
+/// RHS through the shared helper. Bypassing it files test.Widget.
+#[test]
+fn lambda_default_walrus_rebinds_rhs() {
+    let tail =
+        "def f():\n    g = lambda x=(Widget := Gadget): x\n    Alias = Widget\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a base chain read through a walrus-rebound base is
+/// refused (the base is Gadget at runtime; K is the RHS here, Widget is
+/// K's base). Bypassing the shared helper files the local K.
+#[test]
+fn chained_base_reads_rebound_rhs() {
+    let tail = "def f():\n    def g(x=(Widget := Gadget)):\n        pass\n    class K(Widget):\n        pass\n    Alias = K\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Header-walrus shape: a walrus in a nested class header rebinds the RHS
+/// (a walrus is not a class statement, so the single-binding check does not own it).
+/// Bypassing the shared helper files test.Widget.
+#[test]
+fn class_header_walrus_rebinds_rhs() {
+    let tail = "class Widget:\n    pass\nclass Gadget:\n    pass\ndef f():\n    class K((Widget := Gadget)):\n        pass\n    Alias = Widget\n    Alias()\n";
+    expect_calls(tail, "f", &[plain("Alias")]);
+}
+
+/// Nested-lambda header walrus: one there
+/// binds the capture scope too. With blind lambda headers, the pair
+/// files into f.
+#[test]
+fn nested_lambda_walrus_stays_bare() {
+    let tail = "def f():\n    Alias = Widget\n    g = lambda x=(lambda y=(Alias := Gadget): y): x\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A walrus in a nested lambda body binds only if called,
+/// so the capture scope keeps its edge. Nothing flips it: no
+/// veto fires either leg.
+#[test]
+fn uncalled_lambda_body_walrus_proves() {
+    let tail = "def f():\n    Alias = Widget\n    g = lambda x=(lambda: (Alias := Gadget)): x\n    Alias()\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// A nested lambda sitting in the outer body evaluates
+/// only if the body runs, so its header walrus binds nothing
+/// at def time either. Nothing flips it.
+#[test]
+fn deferred_lambda_header_walrus_proves() {
+    let tail = "def f():\n    Alias = Widget\n    g = lambda: (lambda y=(Alias := Gadget): y)\n    Alias()\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
 /// Factory-built annotation case: an annotated binding built by a factory call
 /// files the factory and the as-written name, never an
 /// initializer for the annotation.
