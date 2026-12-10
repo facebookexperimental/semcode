@@ -30371,6 +30371,20 @@ mod python_alias_memo_tests {
         assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
     }
 
+    /// Type-statement bound read: one vetoes twice — the
+    /// write-count check (left-side search counts it as a write)
+    /// beside the nested-read veto. Skipping headers takes the
+    /// nested-read veto off while the write-count check keeps the
+    /// integration edges bare.
+    #[test]
+    fn logs_exactly_counter_n2() {
+        let source = "class Widget:\n    pass\nclass Gadget:\n    pass\ndef f():\n    Alias = Widget\n    type X[T: Alias] = int\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 2, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::Counter), "{vetoes:?}");
+        assert!(matches!(vetoes[1], PythonAliasVeto::N2), "{vetoes:?}");
+    }
+
     /// Visit bound: a passing diamond evaluates each link once.
     #[test]
     fn diamond_chain_visits_fit_eight_times_classes() {

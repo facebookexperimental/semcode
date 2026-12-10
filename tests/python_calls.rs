@@ -7937,3 +7937,203 @@ fn module_alias_control_files_bare() {
         assert_eq!(rows[0].member, "__init__");
     }
 }
+
+// Roster silents: type positions, method defaults and
+// class suites read but never prove the alias. One test per
+// pin; weakening notes in doc lines.
+
+/// A PEP 695 constraint tuple reads the alias in a
+/// nested def header. Skipping headers files the pair.
+#[test]
+fn type_param_constraints() {
+    let tail = "def f():\n    Alias = Widget\n    def g[T: (Alias, Gadget)]():\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A PEP 696 default reads the alias, but the grammar
+/// predates the syntax, so the file carries a literal ERROR
+/// node and stays silent on that alone. The error-file bypass stays masked: bypassing
+/// ErrorFile leaves [N2] (the ERROR subtree still holds the
+/// read of Alias). FRAGILE: a grammar bump changes this pin's
+/// veto (probably to N2) or its outcome — update then.
+#[test]
+fn pep696_default() {
+    let src = format!(
+        "{ALIAS_FIXTURE}def f():\n    Alias = Widget\n    def g[T = Alias]():\n        pass\n    Alias()\n"
+    );
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(&src, None).unwrap();
+    let mut stack = vec![tree.root_node()];
+    let mut saw_error = false;
+    while let Some(node) = stack.pop() {
+        if node.kind() == "ERROR" {
+            saw_error = true;
+            break;
+        }
+        let mut cursor = tree.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    assert!(saw_error, "fixture must carry a literal ERROR node");
+    expect_calls(&src, "f", &[plain("Alias")]);
+}
+
+/// A bound read in a type statement counts as a write
+/// (left-side search) and a nested load at once: [Counter,N2].
+/// Masked control: skipping headers takes N2 off but Counter stands, so the
+/// integration edges never move (stays green with headers skipped) while the lib veto
+/// list below goes [Counter] (lib-red). A planned counter narrowing will take the counter
+/// half to [N2] on purpose — deferred, recorded.
+#[test]
+fn type_left_masked() {
+    let tail = "def f():\n    Alias = Widget\n    type X[T: Alias] = int\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// An annotation in a typed default reads the alias
+/// (the value-only exemption does not cover it). Skipping headers
+/// and exempting the whole parameter each file it.
+#[test]
+fn typed_default_annot() {
+    let tail =
+        "def f():\n    Alias = Widget\n    def g(x: Alias = Gadget):\n        pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Outer-call positive: the default calls the
+/// alias, so f proves and g files the bare call. It stays proving under
+/// every new weakening, failing as a positive should.
+/// (`g(1)`-call and `x: Alias = Widget()` twins stay silent: the claim
+/// pass and the annotation re-veto them.)
+#[test]
+fn outer_call_positive() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x: Widget = Alias()):\n        pass\n    Alias()\n";
+    let src = format!("{ALIAS_FIXTURE}{tail}");
+    expect_calls(
+        &src,
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    expect_calls(&src, "g", &[plain("Alias")]);
+}
+
+/// An annotation in a class nested in f reads the
+/// alias from a nested scope. Skipping headers files it, staying green where
+/// an annotation is not a header position. (A module-level class
+/// proving there is correct.)
+#[test]
+fn class_nested_annot() {
+    let tail = "def f():\n    Alias = Widget\n    class K:\n        x: Alias\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A lambda body read inside a comprehension. Skipping lambda subtrees
+/// files it; the header-lambda exemption stays green where the twin is safe —
+/// no exempt range covers it. The header-skipping rerun files it as well (a bare-identifier
+/// lambda body has no children for the body-only scan to read).
+#[test]
+fn listcomp_lambda() {
+    let tail =
+        "def f(xs):\n    Alias = Widget\n    ys = [lambda: Alias for _ in xs]\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A default one level down (nested def header) reads
+/// the alias. Counting nested-def headers as f's own files
+/// it, and the header-skipping rerun files it too (it skips g's header as well).
+#[test]
+fn one_level_down() {
+    let tail =
+        "def f():\n    Alias = Widget\n    def h():\n        def g(x=Alias):\n            pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Attribution twin with no outer call — g claims the
+/// default call and files it bare; nothing else files anything.
+/// The default runs in f, but g claims the call, and g's pass
+/// skips sites whose scope is f's body, so g files it bare.
+/// (Two levels down, g proves only when it is h's only
+/// statement: h's body then spans exactly g's def, and g's pass
+/// takes it for its own. That span tie is a recorded defect,
+/// not a behavior to pin.) Nothing reds it (counting nested-def headers as f's own stays green).
+#[test]
+fn attribution_twin() {
+    let tail = "def f():\n    Alias = Widget\n    def g(x=Alias()):\n        pass\n";
+    let src = format!("{ALIAS_FIXTURE}{tail}");
+    let functions = functions_of_py(&src);
+    assert_eq!(calls_of(&functions, "g"), &[plain("Alias")]);
+    assert!(
+        functions
+            .iter()
+            .all(|(name, calls)| name == "g" || calls.is_empty()),
+        "{functions:?}"
+    );
+}
+
+/// A method default calls the alias (evaluated in the
+/// class suite) while f also calls it. Bypassing the suite rejection
+/// files the default site, skipping headers files the outer site's N2,
+/// and the nested class-suite exemption covers the suite site.
+#[test]
+fn method_default() {
+    let tail = "def f():\n    Alias = Widget\n    class K:\n        def drive(self, x=Alias()):\n            pass\n    Alias()\n";
+    let src = format!("{ALIAS_FIXTURE}{tail}");
+    expect_calls(&src, "f", &[plain("Alias")]);
+    expect_calls(&src, "drive", &[plain("Alias")]);
+}
+
+/// Method-default canary: the call-free twin — same shape with a bare
+/// default read. Skipping headers and exempting nested class suites file it;
+/// bypassing the suite rejection stays green (no suite call to free).
+#[test]
+fn canary() {
+    let tail = "def f():\n    Alias = Widget\n    class K:\n        def m(self, x=Alias):\n            pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A call in a nested class base. The outer site reads
+/// through K (not a direct child, so not exempt): [N2]. The
+/// base call itself is refused by X2, which returns before the
+/// veto helper runs — so bypassing the suite rejection stays masked. Skipping
+/// headers or exempting nested class suites files it.
+#[test]
+fn nested_class_base() {
+    let tail =
+        "def f():\n    Alias = Widget\n    class O:\n        class K(Alias()):\n            pass\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A comprehension in a class suite, no outer
+/// call — f claims the suite call and files it bare.
+/// [SuiteReject]. Bypassing the suite rejection files it; skipping headers stays green.
+#[test]
+fn comp_suite_pin() {
+    let tail = "def f():\n    Alias = Widget\n    class K:\n        ys = [y for y in (Alias(),)]\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Suite-comprehension canary: the pin with an outer call beside the suite
+/// call. Bypassing the suite rejection files the suite site; skipping headers files
+/// the outer site's N2 (with bodies-only on, the class drops out of the boundary
+/// set and the suite read goes invisible).
+#[test]
+fn class_suite_comp_canary() {
+    let tail = "def f():\n    Alias = Widget\n    class K:\n        ys = [y for y in (Alias(),)]\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Suite-comprehension positive: the same comprehension at function level
+/// proves, failing as a positive should.
+#[test]
+fn positive() {
+    let tail = "def f():\n    Alias = Widget\n    ys = [y for y in (Alias(),)]\n    Alias()\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
