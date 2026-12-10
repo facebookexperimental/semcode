@@ -30385,6 +30385,77 @@ mod python_alias_memo_tests {
         assert!(matches!(vetoes[1], PythonAliasVeto::N2), "{vetoes:?}");
     }
 
+    /// Per-byte helper: the veto list, the production proof
+    /// target and the production gate judged at one exact byte.
+    /// The shared fixture is silent at two bytes for different
+    /// reasons, and only per-byte judging tells them apart.
+    type PythonByteVerdict = (
+        Vec<PythonAliasVeto>,
+        Option<(String, String)>,
+        Option<(String, String)>,
+    );
+    fn judged_at(source: &str, byte: usize, name: &str) -> PythonByteVerdict {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let built = TreeSitterAnalyzer::python_call_scopes(root, source, Some("test.py"));
+        let (vetoes, target) =
+            TreeSitterAnalyzer::python_alias_vetoes(&built, root, source, byte, name);
+        let gate = TreeSitterAnalyzer::python_proven_alias(&built, root, source, byte, name);
+        (vetoes, target, gate)
+    }
+
+    /// Header byte: it carries no veto, yet the chain
+    /// still resolves — the judge finds Widget with no vetoes, but
+    /// the gate is shut: X2 drops the header edge before it
+    /// files. Opening either gate files it: the X2 gate or the annotation-call veto.
+    #[test]
+    fn header_byte_guarded_by_x2() {
+        let source = "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n    Alias()\n";
+        let header = source.find("Alias()").unwrap();
+        let outer = source.rfind("Alias()").unwrap();
+        assert_ne!(header, outer);
+        let (vetoes, target, gate) = judged_at(source, header, "Alias");
+        assert!(vetoes.is_empty(), "{vetoes:?}");
+        assert_eq!(
+            target,
+            Some(("Widget".to_string(), "test.Widget".to_string()))
+        );
+        assert_eq!(gate, None);
+    }
+
+    /// Outer byte: it logs exactly the nested-read veto while the
+    /// chain still resolves — vetoes gate edges, not the proof.
+    /// Skipping headers files it.
+    #[test]
+    fn outer_byte_logs_exactly_n2() {
+        let source = "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n    Alias()\n";
+        let outer = source.rfind("Alias()").unwrap();
+        let (vetoes, target, _) = judged_at(source, outer, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::N2), "{vetoes:?}");
+        assert_eq!(
+            target,
+            Some(("Widget".to_string(), "test.Widget".to_string()))
+        );
+    }
+
+    /// Import re-import: a module import plus a pre-capture local
+    /// re-import vetoes exactly the dirty-capture veto (the
+    /// single-binding check counts exactly the module import; the
+    /// rebound check skips pre-capture writes). It also passes with
+    /// the shared-helper bypass (a plain import, not a header walrus).
+    #[test]
+    fn import_reimport_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    from m import B\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
     /// Visit bound: a passing diamond evaluates each link once.
     #[test]
     fn diamond_chain_visits_fit_eight_times_classes() {

@@ -8137,3 +8137,102 @@ fn positive() {
         &[plain("Alias"), plain("Widget"), init("test.Widget")],
     );
 }
+
+// Closing pins: dirty-capture, single-binding and straight-line
+// positions, the import re-import, a wrong owner, a non-generic
+// base call, the module-suite shadow and the comprehension target.
+// One test per check.
+
+/// A walrus in the lambda's own default binds the
+/// capture scope. The counter skipping a lambda's own
+/// defaults) and bypassing the shared helper each file it. It stays green with
+/// lambda headers blinded.
+#[test]
+fn lambda_own_default() {
+    let tail = "def f():\n    Alias = Widget\n    g = lambda x=(Alias := Gadget): x\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// Class-then-import double binding — at runtime Widget
+/// is m.Widget, so this guards a wrong target, not just
+/// precision. Without the single-binding check this files a row.
+#[test]
+fn class_then_import() {
+    let tail = "from m import Widget\ndef f():\n    Alias = Widget\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A nonlocal k beside h — h files the bare pair while
+/// k rebinds the shared name first. Without the straight-line check
+/// this files the full (wrong) list.
+#[test]
+fn nonlocal_k_beside_h() {
+    let tail = "def f():\n    Alias = Gadget\n    def h():\n        nonlocal Alias\n        Alias = Widget\n        k()\n        Alias()\n    def k():\n        nonlocal Alias\n        Alias = Gadget\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "h",
+        &[plain("Alias"), plain("k")],
+    );
+}
+
+/// A module-level `global Alias` does nothing at runtime,
+/// yet the straight-line check vetoes any global or nonlocal
+/// declaration in the capture scope, so the alias files bare.
+/// Precision control: without it, the true Widget pair files.
+#[test]
+fn module_global() {
+    let tail = "global Alias\nAlias = Widget\ndef f():\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// f cannot see h's local K, so the dirty-capture check fires (the
+/// scope-chain class lookup fails) and the alias files bare.
+/// Without it the file-wide class search proves h's K and files
+/// the wrong edge `test.h.<locals>.K`. The f2 control records the bare K
+/// call in the same test (ordered first so it stays green beside f's red
+/// under weakened code). It stays green with pre-capture rebinds counted.
+#[test]
+fn wrong_owner() {
+    let tail2 = "def h():\n    class K:\n        pass\ndef f2():\n    K()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail2}"), "f2", &[plain("K")]);
+    let tail = "def h():\n    class K:\n        pass\ndef f():\n    Alias = K\n    Alias()\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A non-generic base call — the only test of X2's
+/// non-generic base case (the generic-call-base row is generic, the call-base twin is masked).
+/// Only opening the X2 gate files it; it stays green with the suite rejection
+/// bypassed, headers skipped, nested class suites exempted, the annotation-call
+/// veto dropped, or the type-parameter arms removed.
+/// Precision control: the base call does run. (No outer call:
+/// f's bare edge comes from the base site itself.)
+#[test]
+fn non_generic_base_call() {
+    let tail = "def f():\n    Alias = Widget\n    class K(Alias()):\n        pass\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
+
+/// A module-level class shadow — the default reads
+/// K.Alias (which is Gadget) while the module alias is Widget. Bypassing the suite rejection,
+/// which files the false triple, is the only test of the module-suite
+/// case (existing suite-rejection bypasses nest in f).
+#[test]
+fn module_class_shadow() {
+    let tail = "Alias = Widget\nclass K:\n    Alias = Gadget\n    def drive(self, x=Alias()):\n        pass\n";
+    expect_calls(
+        &format!("{ALIAS_FIXTURE}{tail}"),
+        "drive",
+        &[plain("Alias")],
+    );
+}
+
+/// S1b F3g: a comprehension target over-counted by the write
+/// counter. M40 (the counter ignores comprehension targets)
+/// files the false C1 triple. Green under M37, M1, M2.
+/// M40 leaves the F3d trio and
+/// `s1a3b_shadowed_genexp_element_stays_bare` green.
+#[test]
+fn comp_target() {
+    let tail = "def f(xs):\n    Alias = Widget\n    ys = [Alias() for Alias in xs]\n";
+    expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
+}
