@@ -17,6 +17,9 @@ use crate::database::lore_date::LoreDateFilter;
 use crate::database::schema::SchemaManager;
 use crate::database::search::{SearchManager, VectorSearchManager};
 use crate::database::symbol_filename::SymbolFilenameStore;
+use crate::database::type_references::{
+    ReferrerKind, TypeReferenceStore, TABLE as TYPE_REFERENCES_TABLE,
+};
 use crate::database::types::{TypeStore, TypedefStore};
 // CallStore removed - call relationships are now embedded in function JSON columns
 use crate::database::content::{ContentInfo, ContentStore};
@@ -275,6 +278,7 @@ pub struct DatabaseManager {
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
     call_edge_store: crate::database::call_edges::CallEdgeStore,
+    type_reference_store: TypeReferenceStore,
     global_store: crate::database::globals::GlobalStore,
     file_include_store: crate::database::file_includes::FileIncludeStore,
     object_macro_store: crate::database::object_macros::ObjectMacroStore,
@@ -385,6 +389,7 @@ impl DatabaseManager {
                 connection.clone(),
             ),
             call_edge_store: crate::database::call_edges::CallEdgeStore::new(connection.clone()),
+            type_reference_store: TypeReferenceStore::new(connection.clone()),
             global_store: crate::database::globals::GlobalStore::new(connection.clone()),
             file_include_store: crate::database::file_includes::FileIncludeStore::new(
                 connection.clone(),
@@ -669,6 +674,10 @@ impl DatabaseManager {
         self.schema_manager.ensure_call_edges_index().await
     }
 
+    pub(crate) async fn ensure_type_reference_indices(&self) -> Result<()> {
+        self.type_reference_store.ensure_indices().await
+    }
+
     /// Set the working directory index for overlaying uncommitted changes on queries.
     /// When set, all `_git_aware` methods will automatically merge results from the
     /// working directory overlay with database results.
@@ -722,6 +731,7 @@ impl DatabaseManager {
             "functions",
             "types",
             "call_edges",
+            TYPE_REFERENCES_TABLE,
             "vectors",
             "commit_vectors",
             "lore_vectors",
@@ -1277,14 +1287,14 @@ impl DatabaseManager {
             },
             async {
                 if !functions.is_empty() {
-                    self.insert_functions_metadata_only(functions).await
+                    self.store_functions(functions, true).await
                 } else {
                     Ok(())
                 }
             },
             async {
                 if !types.is_empty() {
-                    self.insert_types_metadata_only(types).await
+                    self.store_types(types, true).await
                 } else {
                     Ok(())
                 }
@@ -3059,16 +3069,7 @@ impl DatabaseManager {
             .collect();
         let object_macros = Self::object_macros_among(&functions);
 
-        // Normalized call edges for indexed reverse lookup, derived from
-        // the same parsed calls the functions rows serialize.
-        let edge_versions = crate::database::call_edges::CallEdgeStore::versions_of(&functions);
-        let edges = crate::database::call_edges::CallEdgeStore::edges_for(&functions);
-
-        // Insert functions
-        self.function_store.insert_batch(functions).await?;
-        self.call_edge_store
-            .sync_for_versions(&edge_versions, edges)
-            .await?;
+        self.store_functions(functions, false).await?;
         self.object_macro_store.insert_batch(object_macros).await?;
 
         // Insert into symbol_filename table
@@ -4439,7 +4440,7 @@ impl DatabaseManager {
             .collect();
 
         // Insert types as usual (keeping existing definition column for now)
-        self.type_store.insert_batch(types).await?;
+        self.store_types(types, false).await?;
 
         // Insert into symbol_filename table
         self.symbol_filename_store
@@ -4882,20 +4883,40 @@ impl DatabaseManager {
             .await
     }
 
-    // Metadata-only insertion methods (skip content storage for performance)
-    async fn insert_functions_metadata_only(&self, functions: Vec<FunctionInfo>) -> Result<()> {
-        // Insert functions metadata
+    async fn store_functions(
+        &self,
+        functions: Vec<FunctionInfo>,
+        metadata_only: bool,
+    ) -> Result<()> {
         let edge_versions = crate::database::call_edges::CallEdgeStore::versions_of(&functions);
         let edges = crate::database::call_edges::CallEdgeStore::edges_for(&functions);
-        self.function_store.insert_metadata_only(functions).await?;
+        let versions = edge_versions.iter().cloned().collect();
+        if metadata_only {
+            self.function_store.insert_metadata_only(functions).await?;
+        } else {
+            self.function_store.insert_batch(functions).await?;
+        }
+        self.type_reference_store
+            .sync_for_versions(ReferrerKind::Function, versions)
+            .await?;
         self.call_edge_store
             .sync_for_versions(&edge_versions, edges)
-            .await?;
-        Ok(())
+            .await
     }
 
-    async fn insert_types_metadata_only(&self, types: Vec<TypeInfo>) -> Result<()> {
-        self.type_store.insert_metadata_only(types).await
+    async fn store_types(&self, types: Vec<TypeInfo>, metadata_only: bool) -> Result<()> {
+        let versions = types
+            .iter()
+            .map(|ty| (ty.file_path.clone(), ty.git_file_hash.clone()))
+            .collect();
+        if metadata_only {
+            self.type_store.insert_metadata_only(types).await?;
+        } else {
+            self.type_store.insert_batch(types).await?;
+        }
+        self.type_reference_store
+            .sync_for_versions(ReferrerKind::Type, versions)
+            .await
     }
 
     /// Search functions using regex patterns on the name column without git awareness (non-git-aware)
@@ -4955,7 +4976,7 @@ impl DatabaseManager {
         let function_targets: HashSet<String> = function_names.iter().cloned().collect();
         let type_targets: HashSet<String> = type_names.iter().cloned().collect();
         let mut function_referrers = HashMap::<String, HashSet<_>>::new();
-        let mut type_referrers: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut type_referrers = HashMap::<String, HashSet<_>>::new();
         // Check overlay eligibility once before scanning. Capture modified and
         // deleted paths together with the working-copy counts so every lookup
         // uses the same overlay without holding the read lock. An overlay that
@@ -4968,6 +4989,7 @@ impl DatabaseManager {
                 )
             });
         let git_manifest = self.git_manifest_cached(git_sha).await?;
+        let mut visible_hashes = HashMap::new();
 
         if !git_manifest.is_empty() && !function_targets.is_empty() {
             // A file can define a name more than once (`#ifdef` arms, impl
@@ -4987,7 +5009,6 @@ impl DatabaseManager {
                 .execute()
                 .await?;
 
-            let mut visible_hashes = HashMap::new();
             while let Some(batch) = batches.try_next().await? {
                 let callees: &StringArray = super::get_column(&batch, "callee")?;
                 let names: &StringArray = super::get_column(&batch, "caller_name")?;
@@ -5020,100 +5041,40 @@ impl DatabaseManager {
         }
 
         if !git_manifest.is_empty() && !type_targets.is_empty() {
-            let functions_table = self.connection.open_table("functions").execute().await?;
-            let mut batches = functions_table
-                .query()
-                .only_if("types IS NOT NULL")
-                .select(lancedb::query::Select::Columns(vec![
-                    "name".to_string(),
-                    "file_path".to_string(),
-                    "git_file_hash".to_string(),
-                    "line_start".to_string(),
-                    "types".to_string(),
-                ]))
+            let mut batches = self
+                .type_reference_store
+                .query(&type_targets)
+                .await?
                 .execute()
                 .await?;
-
             while let Some(batch) = batches.try_next().await? {
-                let names: &StringArray = super::get_column(&batch, "name")?;
+                let types: &StringArray = super::get_column(&batch, "referenced_type")?;
+                let kinds: &StringArray = super::get_column(&batch, "referrer_kind")?;
+                let names: &StringArray = super::get_column(&batch, "referrer_name")?;
                 let paths: &StringArray = super::get_column(&batch, "file_path")?;
-                let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
-                let lines: &arrow::array::Int64Array = super::get_column(&batch, "line_start")?;
-                let types: &StringArray = super::get_column(&batch, "types")?;
-
-                for row in 0..batch.num_rows() {
-                    let path = paths.value(row);
-                    if overlaid_paths.contains(path) {
-                        continue;
-                    }
-                    if git_manifest.hash_of(path).as_deref() != Some(hashes.value(row)) {
-                        continue;
-                    }
-                    let identity = format!(
-                        "function:{}:{}:{}",
-                        path,
-                        lines.value(row),
-                        names.value(row)
-                    );
-                    if !types.is_null(row) {
-                        if let Ok(values) = serde_json::from_str::<Vec<String>>(types.value(row)) {
-                            for target in values {
-                                if type_targets.contains(&target) {
-                                    type_referrers
-                                        .entry(target)
-                                        .or_default()
-                                        .insert(identity.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let types_table = self.connection.open_table("types").execute().await?;
-            let mut batches = types_table
-                .query()
-                .only_if("types IS NOT NULL")
-                .select(lancedb::query::Select::Columns(vec![
-                    "name".to_string(),
-                    "file_path".to_string(),
-                    "git_file_hash".to_string(),
-                    "line".to_string(),
-                    "types".to_string(),
-                ]))
-                .execute()
-                .await?;
-
-            while let Some(batch) = batches.try_next().await? {
-                let names: &StringArray = super::get_column(&batch, "name")?;
-                let paths: &StringArray = super::get_column(&batch, "file_path")?;
-                let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
                 let lines: &arrow::array::Int64Array = super::get_column(&batch, "line")?;
-                let types: &StringArray = super::get_column(&batch, "types")?;
+                let hashes: &StringArray = super::get_column(&batch, "git_file_hash")?;
 
                 for row in 0..batch.num_rows() {
                     let path = paths.value(row);
                     if overlaid_paths.contains(path) {
                         continue;
                     }
-                    if git_manifest.hash_of(path).as_deref() != Some(hashes.value(row)) {
+                    if !visible_hashes.contains_key(path) {
+                        visible_hashes.insert(path.to_string(), git_manifest.hash_of(path));
+                    }
+                    if visible_hashes[path].as_deref() != Some(hashes.value(row)) {
                         continue;
                     }
-                    if types.is_null(row) {
-                        continue;
-                    }
-                    let identity =
-                        format!("type:{}:{}:{}", path, lines.value(row), names.value(row));
-                    if let Ok(values) = serde_json::from_str::<Vec<String>>(types.value(row)) {
-                        for target in values {
-                            if type_targets.contains(&target) {
-                                type_referrers
-                                    .entry(target)
-                                    .or_default()
-                                    .insert(identity.clone());
-                            }
-                        }
-                    }
+                    type_referrers
+                        .entry(types.value(row).to_string())
+                        .or_default()
+                        .insert((
+                            kinds.value(row).to_string(),
+                            path.to_string(),
+                            lines.value(row),
+                            names.value(row).to_string(),
+                        ));
                 }
             }
         }
@@ -11080,11 +11041,10 @@ mod tests {
         let other_definition = FunctionInfo {
             line_start: 4,
             line_end: 4,
-            types: None,
             ..caller_one.clone()
         };
         db.insert_functions(vec![
-            caller_one,
+            caller_one.clone(),
             other_definition,
             FunctionInfo {
                 name: "caller_two".to_string(),
@@ -11123,7 +11083,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(function_counts["target"], 3);
+        assert_eq!(type_counts["duplicate"], 4);
+
+        // Replacing one source row in a metadata-only batch must keep the
+        // other referrer for this blob.
+        db.insert_batch_combined(
+            vec![FunctionInfo {
+                types: Some(vec!["replacement".to_string()]),
+                ..caller_one.clone()
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let (_, type_counts) = db
+            .get_distinct_reference_counts_git_aware(
+                &[],
+                &["duplicate".to_string(), "replacement".to_string()],
+                &git_sha,
+            )
+            .await
+            .unwrap();
         assert_eq!(type_counts["duplicate"], 3);
+        assert_eq!(type_counts["replacement"], 1);
+        db.insert_functions(vec![caller_one]).await.unwrap();
 
         std::fs::write(
             repo_path.join("a.h"),

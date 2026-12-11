@@ -1244,7 +1244,7 @@ fn full_overlap(
     }
     let rest: Vec<&String> = u_terms
         .iter()
-        .filter(|term| !(shared_terms.contains(*term) && !reread.contains(*term)))
+        .filter(|term| !shared_terms.contains(*term) || reread.contains(*term))
         .collect();
     if !rest.iter().all(|term| d_terms.contains(term)) {
         return false;

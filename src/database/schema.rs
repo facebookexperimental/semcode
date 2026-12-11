@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use arrow::array::{Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use futures::{stream, StreamExt, TryStreamExt};
 use lancedb::connection::Connection;
 use lancedb::index::{scalar::BTreeIndexBuilder, scalar::FtsIndexBuilder, Index as LanceIndex};
@@ -11,6 +11,8 @@ use lancedb::table::{CompactionOptions, OptimizeAction, OptimizeOptions};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use super::type_references::{TypeReferenceStore, TABLE as TYPE_REFERENCES_TABLE};
 
 /// Outcome of a single table optimization operation.
 pub enum OptimizeOutcome {
@@ -87,7 +89,9 @@ pub enum OptimizeOutcome {
 ///    and keep the static answer, and the base table starts empty. New
 ///    rows fill every column as the extractor bump (13) re-reads the
 ///    files, so an old index needs re-extraction for dispatch answers.
-pub const SCHEMA_VERSION: u32 = 19;
+/// 20: a backfilled `type_references` table indexes names referenced by
+///     functions and type definitions for file surveys.
+pub const SCHEMA_VERSION: u32 = 20;
 
 pub struct SchemaManager {
     connection: Connection,
@@ -106,8 +110,9 @@ impl SchemaManager {
         // (or a missing one) with rows in it proves the index predates
         // per-language versions, and after the migration that evidence is
         // an empty table, which proves nothing.
-        let stale_before = match self.stored_schema_version().await? {
-            Some(written) if written >= SCHEMA_VERSION => false,
+        let written_version = self.stored_schema_version().await?;
+        let stale_before = match written_version {
+            Some(written) if written >= 19 => false,
             _ => self.has_stale_processed_rows().await?,
         };
 
@@ -242,39 +247,40 @@ impl SchemaManager {
         }
 
         if !table_names.iter().any(|n| n == "schema_meta") {
-            // An index that already holds functions was written before this
-            // table existed, so it was written by something older. Stamping
-            // it with the current version here would claim it holds what this
-            // build writes, and nothing would ever re-read it.
-            let preexisting = table_names.iter().any(|n| n == "functions");
-            self.create_schema_meta_table_for(preexisting).await?;
+            // Write the version only after schema upgrades succeed.
+            self.create_schema_meta_table().await?;
         }
 
-        // A version bump changed what a row means: the functions merge key
-        // and the types columns no longer match what an older build wrote,
-        // so rows that predate them cannot be merged correctly and start
-        // again. A current or newer mark means nothing changed under this
-        // build, so opening an index never drops rows on its own. Nor does
-        // an unknown mark on its own: the mark may have been lost while the
-        // rows and their processed records are current, and dropping those
-        // rows while their files count as read would leave holes no reindex
-        // fills. The drop happens only when a processed record still names
-        // an older extractor, which proves old rows are in the tables; those
-        // files are re-read on their own account, so nothing is lost.
-        match self.stored_schema_version().await? {
-            Some(written) if written >= SCHEMA_VERSION => {}
-            older => {
-                if stale_before || self.has_stale_processed_rows().await? {
-                    tracing::info!(
-                        "index written by version {older:?} predates {SCHEMA_VERSION}: starting functions and types again"
-                    );
-                    self.recreate_table("functions").await?;
-                    self.recreate_table("types").await?;
-                }
-                self.set_schema_version().await?;
+        // Through v19, older source rows could require recreation because
+        // their merge keys had changed. A stale processed record proves
+        // those rows need replacing and the file will be read again.
+        if written_version.unwrap_or(0) < 19
+            && (stale_before || self.has_stale_processed_rows().await?)
+        {
+            tracing::info!(
+                "index written by version {written_version:?} predates 19: starting functions and types again"
+            );
+            self.recreate_table("functions").await?;
+            self.recreate_table("types").await?;
+        }
+
+        let upgrade = written_version.unwrap_or(0) < SCHEMA_VERSION;
+        let has_type_references = table_names.iter().any(|n| n == TYPE_REFERENCES_TABLE);
+        if upgrade || !has_type_references {
+            // A table left by interrupted setup may be incomplete.
+            if has_type_references {
+                self.connection
+                    .drop_table(TYPE_REFERENCES_TABLE, &[])
+                    .await?;
+            }
+            let store = TypeReferenceStore::new(self.connection.clone());
+            let table = store.create().await?;
+            if table_names.iter().any(|n| n == "functions" || n == "types") {
+                tracing::info!("Backfilling type references from functions and types");
+                store.backfill(&table).await?;
+                store.ensure_indices().await?;
             }
         }
-
         if !table_names.iter().any(|n| n == "git_commits") {
             self.create_git_commits_table().await?;
         }
@@ -303,6 +309,10 @@ impl SchemaManager {
 
         // Check and create content shard tables (content_0 through content_15)
         self.create_content_shard_tables().await?;
+
+        if upgrade {
+            self.set_schema_version().await?;
+        }
 
         Ok(())
     }
@@ -897,16 +907,12 @@ impl SchemaManager {
     /// `schema_meta`, not a new column, so no migration.
     pub async fn set_schema_version(&self) -> Result<()> {
         let table = self.connection.open_table("schema_meta").execute().await?;
-        table
-            .delete("key = 'schema_version'")
-            .await
-            .context("clearing schema_version")?;
         let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("key", arrow::datatypes::DataType::Utf8, false),
             arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Utf8, false),
         ]));
         let batch = arrow::record_batch::RecordBatch::try_new(
-            schema,
+            schema.clone(),
             vec![
                 std::sync::Arc::new(arrow::array::StringArray::from(vec!["schema_version"]))
                     as arrow::array::ArrayRef,
@@ -915,7 +921,13 @@ impl SchemaManager {
                 ])) as arrow::array::ArrayRef,
             ],
         )?;
-        table.add(vec![batch]).execute().await?;
+        let mut merge = table.merge_insert(&["key"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+            .await?;
         Ok(())
     }
 
@@ -1035,7 +1047,7 @@ impl SchemaManager {
         Ok(None)
     }
 
-    pub async fn create_schema_meta_table_for(&self, preexisting: bool) -> Result<()> {
+    async fn create_schema_meta_table(&self) -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Utf8, false),
             Field::new("value", DataType::Utf8, false),
@@ -1052,9 +1064,8 @@ impl SchemaManager {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .to_string();
-        let keys = vec!["schema_version", "created"];
-        let written_by = if preexisting { 0 } else { SCHEMA_VERSION };
-        let values = vec![written_by.to_string(), now];
+        let keys = vec!["created"];
+        let values = vec![now];
 
         let batch = RecordBatch::try_new(
             schema,
@@ -2334,6 +2345,11 @@ impl SchemaManager {
         if table_names.iter().any(|n| n == "call_edges") {
             self.ensure_call_edges_index().await?;
         }
+        if table_names.iter().any(|n| n == TYPE_REFERENCES_TABLE) {
+            TypeReferenceStore::new(self.connection.clone())
+                .ensure_indices()
+                .await?;
+        }
         if table_names.iter().any(|n| n == "file_includes") {
             self.ensure_file_includes_index().await?;
         }
@@ -2355,6 +2371,7 @@ impl SchemaManager {
         let mut tables_to_compact: Vec<String> = vec![
             "functions".to_string(),
             "types".to_string(),
+            TYPE_REFERENCES_TABLE.to_string(),
             "vectors".to_string(),
             "commit_vectors".to_string(),
             "lore_vectors".to_string(),
@@ -2850,6 +2867,7 @@ impl SchemaManager {
         let mut tables_to_recreate = vec![
             "functions",
             "types",
+            TYPE_REFERENCES_TABLE,
             "vectors",
             "commit_vectors",
             "lore_vectors",
@@ -2971,6 +2989,11 @@ impl SchemaManager {
         // Recreate indices after all tables are reconstructed
         tracing::info!("Recreating indices after drop/recreate...");
         self.create_scalar_indices().await?;
+        if table_names.iter().any(|n| n == TYPE_REFERENCES_TABLE) {
+            TypeReferenceStore::new(self.connection.clone())
+                .ensure_indices()
+                .await?;
+        }
 
         // Recreate FTS indices for lore table if it has data
         if table_names.iter().any(|n| n == "lore") {
@@ -3015,6 +3038,10 @@ impl SchemaManager {
         match table_name {
             "functions" => self.create_functions_table().await,
             "types" => self.create_types_table().await,
+            TYPE_REFERENCES_TABLE => TypeReferenceStore::new(self.connection.clone())
+                .create()
+                .await
+                .map(|_| ()),
             "vectors" => self.create_vectors_table().await,
             "commit_vectors" => self.create_commit_vectors_table().await,
             "lore_vectors" => self.create_lore_vectors_table().await,
@@ -3102,6 +3129,11 @@ impl SchemaManager {
 
         // Step 5: Recreate indices for this table
         self.create_scalar_indices().await?;
+        if table_name == TYPE_REFERENCES_TABLE {
+            TypeReferenceStore::new(self.connection.clone())
+                .ensure_indices()
+                .await?;
+        }
 
         // Step 6: Recreate FTS indices for lore table if applicable
         if table_name == "lore" {

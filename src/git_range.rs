@@ -1577,6 +1577,7 @@ pub async fn process_git_tree(
     if let Err(e) = db_manager.ensure_call_edges_index().await {
         error!("Failed to ensure call_edges index: {}", e);
     }
+    db_manager.ensure_type_reference_indices().await?;
 
     // A file that was not read or not stored is missing from the index, so
     // the coverage records below would claim a tree this run did not finish.
@@ -1942,6 +1943,7 @@ pub async fn process_git_range(
     if let Err(e) = db_manager.ensure_call_edges_index().await {
         error!("Failed to ensure call_edges index: {}", e);
     }
+    db_manager.ensure_type_reference_indices().await?;
 
     // Do not write a database version. Part of the database was updated here,
     // but other parts could have been written by an older version of semcode.
