@@ -338,6 +338,11 @@ on stderr.
 - **Cancellation:** a cancelled call stops at its next wait for I/O, such as
   a database query, and its slot is then freed. Computation between those
   points runs to the end first.
+- **Timeout:** use `--request-timeout SECONDS` to limit each tool call
+  over stdio or HTTP. The value must be a positive integer. By default
+  there is no timeout. At the deadline the server returns an `isError`
+  result and cancels the call. Synchronous work keeps its slot until it
+  stops, just as with client cancellation.
 - **End of input:** when stdin closes, responses to calls already running
   are written for up to 5 seconds; then the server exits without waiting
   for the rest.
