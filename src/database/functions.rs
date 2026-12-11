@@ -7,6 +7,7 @@ use arrow::array::{
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
 use lancedb::query::{ExecutableQuery, QueryBase};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::database::connection::OPTIMAL_BATCH_SIZE;
@@ -528,6 +529,86 @@ impl FunctionStore {
         let mut arms = self.extract_functions_from_batches(&results).await?;
         arms.sort_by_key(|f| f.line_start);
         Ok(arms)
+    }
+
+    /// Return one group per candidate file version, in candidate order.
+    /// Each candidate path appears once, as resolved by the revision manifest.
+    pub(crate) async fn find_all_by_name_and_file_versions(
+        &self,
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> Result<Vec<Vec<FunctionInfo>>> {
+        match files {
+            [] => return Ok(Vec::new()),
+            [(path, hash)] => {
+                return Ok(vec![
+                    self.find_all_by_name_file_and_hash(name, path, hash)
+                        .await?,
+                ]);
+            }
+            _ => {}
+        }
+
+        const FILES_PER_QUERY: usize = 800;
+        let table = self.connection.open_table("functions").execute().await?;
+        let escaped_name = name.replace('\'', "''");
+        let mut matches = Vec::with_capacity(files.len());
+        for chunk in files.chunks(FILES_PER_QUERY) {
+            let hashes: Vec<_> = chunk
+                .iter()
+                .map(|(_, hash)| format!("'{}'", hash.replace('\'', "''")))
+                .collect();
+            let file_versions: Vec<_> = chunk
+                .iter()
+                .map(|(path, hash)| {
+                    format!(
+                        "'{}:{}'",
+                        hash.replace('\'', "''"),
+                        path.replace('\'', "''")
+                    )
+                })
+                .collect();
+
+            // Use the name and blob indexes, then refine to exact path/blob
+            // pairs before hydrating bodies. Git blob IDs contain no colon.
+            let results = table
+                .query()
+                .only_if(format!(
+                    "name = '{escaped_name}' AND git_file_hash IN ({}) \
+                     AND (git_file_hash || ':' || file_path) IN ({})",
+                    hashes.join(", "),
+                    file_versions.join(", ")
+                ))
+                .execute()
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+
+            let slots: HashMap<_, _> = chunk
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, candidate)| (candidate, index))
+                .collect();
+            let mut groups = vec![Vec::new(); chunk.len()];
+            for function in self.extract_functions_from_batches(&results).await? {
+                let key = (function.file_path.as_str(), function.git_file_hash.as_str());
+                let &index = slots.get(&key).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unexpected file version in function lookup: {:?} at {}",
+                        key.0,
+                        key.1
+                    )
+                })?;
+                groups[index].push(function);
+            }
+            for group in &mut groups {
+                group.sort_by_key(|f| f.line_start);
+            }
+            matches.extend(groups);
+        }
+
+        Ok(matches)
     }
 
     pub async fn get_all(&self) -> Result<Vec<FunctionInfo>> {

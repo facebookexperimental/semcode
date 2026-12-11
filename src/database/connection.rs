@@ -3719,24 +3719,9 @@ impl DatabaseManager {
                 }));
         }
 
-        // Step 3: stat (and, on a mismatch, hash) each candidate against the
-        // blob it has at this revision. A match answers the indexed row with
-        // no further git call; a difference is an edit, answered by parsing
-        // that one file; a deletion answers nothing for that candidate.
-        let mut matches = Vec::new();
-        for (file_path, git_hash) in &resolved_hashes {
-            match self.candidate_state(file_path, git_hash, revision) {
-                CandidateFile::Indexed => matches.extend(
-                    self.function_store
-                        .find_all_by_name_file_and_hash(bare_name, file_path, git_hash)
-                        .await?,
-                ),
-                CandidateFile::Edited => {
-                    matches.extend(self.reparse_functions(file_path, bare_name))
-                }
-                CandidateFile::Deleted => {}
-            }
-        }
+        let matches = self
+            .functions_in_candidate_files(bare_name, revision, &resolved_hashes)
+            .await?;
         let matches = Self::only_addressed_owner(matches, owner_path);
 
         // Step 4: Pick the best result (prefer implementation over declaration)
@@ -3750,6 +3735,36 @@ impl DatabaseManager {
         }
 
         Ok(self.choose_definition_in(matches, context))
+    }
+
+    async fn functions_in_candidate_files(
+        &self,
+        bare_name: &str,
+        revision: &str,
+        resolved_hashes: &[(String, String)],
+    ) -> Result<Vec<FunctionInfo>> {
+        let mut matches = vec![Vec::new(); resolved_hashes.len()];
+        let mut indexed = Vec::new();
+        let mut indexed_slots = Vec::new();
+        for ((file_path, git_hash), slot) in resolved_hashes.iter().zip(&mut matches) {
+            match self.candidate_state(file_path, git_hash, revision) {
+                CandidateFile::Indexed => {
+                    indexed.push((file_path.as_str(), git_hash.as_str()));
+                    indexed_slots.push(slot);
+                }
+                CandidateFile::Edited => *slot = self.reparse_functions(file_path, bare_name),
+                CandidateFile::Deleted => {}
+            }
+        }
+
+        let stored = self
+            .function_store
+            .find_all_by_name_and_file_versions(bare_name, &indexed)
+            .await?;
+        for (slot, functions) in indexed_slots.into_iter().zip(stored) {
+            *slot = functions;
+        }
+        Ok(matches.into_iter().flatten().collect())
     }
 
     /// Get just the types field for a function using pre-generated manifest (very fast - no body fetching)
@@ -3911,25 +3926,9 @@ impl DatabaseManager {
                 .await;
         }
 
-        // Step 3: stat (and, on a mismatch, hash) each candidate against the
-        // blob it has at this revision — a handful of files, not the working
-        // tree. A match answers the indexed row with no further git call; a
-        // difference is an edit, answered by parsing that one file; a
-        // deletion answers nothing for that candidate.
-        let mut matches = Vec::new();
-        for (file_path, git_hash) in &resolved_hashes {
-            match self.candidate_state(file_path, git_hash, git_sha) {
-                CandidateFile::Indexed => matches.extend(
-                    self.function_store
-                        .find_all_by_name_file_and_hash(bare_name, file_path, git_hash)
-                        .await?,
-                ),
-                CandidateFile::Edited => {
-                    matches.extend(self.reparse_functions(file_path, bare_name))
-                }
-                CandidateFile::Deleted => {}
-            }
-        }
+        let matches = self
+            .functions_in_candidate_files(bare_name, git_sha, &resolved_hashes)
+            .await?;
         let matches = Self::only_addressed_owner(matches, owner_path);
 
         // Step 4: Filter out declarations but keep all implementations
@@ -10831,6 +10830,96 @@ mod tests {
             .chosen()
             .expect("a definition is chosen");
         assert_eq!(chosen.others.len(), 1, "the other arm was not reported");
+    }
+
+    #[tokio::test]
+    async fn batched_function_lookup_keeps_only_the_requested_file_versions() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        let arms_path = "a's:arms.c";
+        let copy_path = "c.c";
+        let swapped_path = "b.c";
+        git(repo, &["init", "-q"]);
+        for (path, content) in [
+            (arms_path, "/* first */"),
+            (swapped_path, "/* second */"),
+            (copy_path, "/* first */"),
+        ] {
+            std::fs::write(repo.join(path), content).unwrap();
+        }
+        git(repo, &["add", "--", arms_path, swapped_path, copy_path]);
+        git(repo, &["commit", "-q", "-m", "initial"]);
+        let initial = git(repo, &["rev-parse", "HEAD"]);
+        let blob_at = |path| {
+            crate::git::get_git_file_hash_at_commit(repo, &initial, path)
+                .unwrap()
+                .unwrap()
+        };
+        let first = blob_at(arms_path);
+        let second = blob_at(swapped_path);
+
+        // At the next revision both blob hashes still occur in the tree, but
+        // the previous row for either swapped path must not match. The copy
+        // shares the same blob as one of the swapped paths.
+        std::fs::write(repo.join(arms_path), "/* second */").unwrap();
+        std::fs::write(repo.join(swapped_path), "/* first */").unwrap();
+        git(repo, &["commit", "-qam", "swap contents"]);
+        let revision = git(repo, &["rev-parse", "HEAD"]);
+
+        let db = test_db(repo).await;
+        db.set_git_only(true);
+        let arm = |line, guard: &str| {
+            let mut function = test_function("pick", arms_path, &second);
+            function.line_start = line;
+            function.line_end = line;
+            function.guard = Some(guard.to_string());
+            function
+        };
+        db.insert_functions(vec![
+            test_function("pick", arms_path, &first),
+            test_function("pick", swapped_path, &second),
+            arm(4, "!defined(CONFIG_A)"),
+            arm(2, "defined(CONFIG_A)"),
+            test_function("pick", swapped_path, &first),
+            test_function("pick", copy_path, &first),
+        ])
+        .await
+        .unwrap();
+
+        let functions = db
+            .find_all_functions_git_aware("pick", &revision)
+            .await
+            .unwrap();
+        let sites: Vec<_> = functions
+            .iter()
+            .map(|function| {
+                (
+                    function.file_path.as_str(),
+                    function.git_file_hash.as_str(),
+                    function.line_start,
+                    function.guard.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (arms_path, second.as_str(), 2, Some("defined(CONFIG_A)")),
+                (arms_path, second.as_str(), 4, Some("!defined(CONFIG_A)")),
+                (swapped_path, first.as_str(), 1, None),
+                (copy_path, first.as_str(), 1, None),
+            ]
+        );
+
+        let chosen = db
+            .find_function_git_aware_reporting("pick", &revision, crate::domain::Context::Any)
+            .await
+            .unwrap()
+            .chosen()
+            .expect("a definition is chosen");
+        assert_eq!(chosen.function.file_path, arms_path);
+        assert_eq!(chosen.function.guard.as_deref(), Some("defined(CONFIG_A)"));
+        assert_eq!(chosen.others.len(), 3);
     }
 
     #[tokio::test]
