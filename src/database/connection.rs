@@ -616,6 +616,15 @@ impl DatabaseManager {
         Ok(self.connection.table_names().execute().await?)
     }
 
+    /// Whether `table` exists and holds at least one row.
+    pub async fn table_has_rows(&self, table: &str) -> Result<bool> {
+        let names = self.connection.table_names().execute().await?;
+        match super::open_table_if_present(&self.connection, &names, table).await? {
+            Some(table) => Ok(table.count_rows(None).await? > 0),
+            None => Ok(false),
+        }
+    }
+
     /// The schema version the index was written by. `None` means it predates
     /// versioning, which for these purposes is older than anything.
     pub async fn stored_schema_version(&self) -> Result<Option<u32>> {

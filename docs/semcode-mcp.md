@@ -6,6 +6,23 @@ commit.  You can also pass a specific commit you're interested in, or a branch n
 **Regex**: all patterns are case-insensitive; no `(?i)` needed.  Applies to
 function names, commit messages, symbols, and lore email searches.
 
+## Optional MCP tools
+
+Mailing-list and semantic search need data that is indexed separately. At
+startup, Semcode checks which of it the index holds and offers a tool only when
+its table has rows:
+
+| Tool | Needs | Add it with |
+| --- | --- | --- |
+| `lore_search`, `dig` | lore archives (`lore`) | `semcode-index --lore <list>` |
+| `vgrep_functions` | function embeddings (`vectors`) | `semcode-index --vectors` |
+| `vcommit_similar_commits` | commit embeddings (`commit_vectors`) | `semcode-index --vectors` |
+| `vlore_similar_emails` | lore email embeddings (`lore_vectors`) | `semcode-index --vectors` after lore |
+
+Tools whose data is missing are omitted, including in `--lazy` mode. The
+instructions tell the model which features are missing, and the server logs the
+command that adds each one at startup. Restart `semcode-mcp` after adding data.
+
 ## Common parameters
 
 - **git_sha**: commit to search (default: current)

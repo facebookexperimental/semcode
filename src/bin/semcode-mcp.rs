@@ -2839,7 +2839,6 @@ struct VCommitParams<'a> {
 struct ToolCategory {
     name: &'static str,
     description: &'static str,
-    tool_names: &'static [&'static str],
 }
 
 /// Tool categories for lazy loading - groups tools into logical categories
@@ -2847,47 +2846,128 @@ const TOOL_CATEGORIES: &[ToolCategory] = &[
     ToolCategory {
         name: "code_lookup",
         description: "Functions and type definition lookup - find specific functions, types, and their call relationships",
-        tool_names: &[
-            "find_function",
-            "find_type",
-            "find_callers",
-            "find_calls",
-            "find_callchain",
-            "find_implementors",
-            "find_registrations",
-            "find_data_accesses",
-        ],
     },
     ToolCategory {
         name: "code_search",
-        description: "Pattern and semantic search in code - regex search, semantic similarity, diff analysis",
-        tool_names: &[
-            "file_survey",
-            "grep_functions",
-            "vgrep_functions",
-            "diff_functions",
-        ],
+        description: "Code search and analysis - file surveys, regex search, and diff analysis",
     },
     ToolCategory {
         name: "git_history",
         description: "Git commit analysis - search commits, compare branches, history analysis",
-        tool_names: &[
-            "find_commit",
-            "vcommit_similar_commits",
-            "list_branches",
-            "compare_branches",
-        ],
     },
     ToolCategory {
         name: "lore_email",
         description: "Kernel mailing list search - find patch discussions and email threads from lore.kernel.org",
-        tool_names: &["lore_search", "vlore_similar_emails", "dig"],
     },
     ToolCategory {
         name: "status",
         description: "System status - check background indexing progress",
-        tool_names: &["indexing_status"],
     },
+];
+
+/// Optional data a tool needs in the index. Lore archives and embeddings
+/// are indexed separately, so many indexes lack them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexData {
+    Lore,
+    FunctionVectors,
+    CommitVectors,
+    LoreVectors,
+}
+
+impl IndexData {
+    const ALL: [IndexData; 4] = [
+        IndexData::Lore,
+        IndexData::FunctionVectors,
+        IndexData::CommitVectors,
+        IndexData::LoreVectors,
+    ];
+
+    /// The table that holds this data.
+    fn table(self) -> &'static str {
+        match self {
+            IndexData::Lore => "lore",
+            IndexData::FunctionVectors => "vectors",
+            IndexData::CommitVectors => "commit_vectors",
+            IndexData::LoreVectors => "lore_vectors",
+        }
+    }
+
+    /// What the tools needing this data do.
+    fn capability(self) -> &'static str {
+        match self {
+            IndexData::Lore => "mailing-list search",
+            IndexData::FunctionVectors => "semantic function search",
+            IndexData::CommitVectors => "semantic commit search",
+            IndexData::LoreVectors => "semantic email search",
+        }
+    }
+}
+
+/// The optional data present in `db`. Data that cannot be checked counts as
+/// present, so its tools stay offered and report the failure when called.
+async fn detect_index_data(db: &DatabaseManager) -> Vec<IndexData> {
+    let mut present = Vec::new();
+    for data in IndexData::ALL {
+        match db.table_has_rows(data.table()).await {
+            Ok(false) => {}
+            Ok(true) => present.push(data),
+            Err(e) => {
+                eprintln!(
+                    "Warning: could not check the {} table, offering its tools: {e}",
+                    data.table()
+                );
+                present.push(data);
+            }
+        }
+    }
+    present
+}
+
+struct ToolRegistration {
+    name: &'static str,
+    category: &'static str,
+    requires: Option<IndexData>,
+}
+
+impl ToolRegistration {
+    const fn new(name: &'static str, category: &'static str) -> Self {
+        Self {
+            name,
+            category,
+            requires: None,
+        }
+    }
+
+    const fn requiring(mut self, data: IndexData) -> Self {
+        self.requires = Some(data);
+        self
+    }
+}
+
+// The registration order is the default tools/list order.
+const TOOLS: &[ToolRegistration] = &[
+    ToolRegistration::new("file_survey", "code_search"),
+    ToolRegistration::new("find_function", "code_lookup"),
+    ToolRegistration::new("find_type", "code_lookup"),
+    ToolRegistration::new("find_callers", "code_lookup"),
+    ToolRegistration::new("find_calls", "code_lookup"),
+    ToolRegistration::new("find_callchain", "code_lookup"),
+    ToolRegistration::new("find_implementors", "code_lookup"),
+    ToolRegistration::new("find_registrations", "code_lookup"),
+    ToolRegistration::new("find_data_accesses", "code_lookup"),
+    ToolRegistration::new("diff_functions", "code_search"),
+    ToolRegistration::new("grep_functions", "code_search"),
+    ToolRegistration::new("vgrep_functions", "code_search").requiring(IndexData::FunctionVectors),
+    ToolRegistration::new("find_commit", "git_history"),
+    ToolRegistration::new("vcommit_similar_commits", "git_history")
+        .requiring(IndexData::CommitVectors),
+    ToolRegistration::new("lore_search", "lore_email").requiring(IndexData::Lore),
+    ToolRegistration::new("dig", "lore_email").requiring(IndexData::Lore),
+    ToolRegistration::new("vlore_similar_emails", "lore_email").requiring(IndexData::LoreVectors),
+    ToolRegistration::new("indexing_status", "status"),
+    ToolRegistration::new("list_branches", "git_history"),
+    ToolRegistration::new("compare_branches", "git_history"),
 ];
 
 /// Get the JSON schema for a specific tool by name
@@ -3203,7 +3283,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
         })),
         "vgrep_functions" => Some(json!({
             "name": "vgrep_functions",
-            "description": "Search for functions similar to the provided text using semantic vector embeddings. Requires vectors to be generated first with 'semcode-index --vectors'",
+            "description": "Search for functions similar to the provided text using semantic vector embeddings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3292,7 +3372,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
         })),
         "vcommit_similar_commits" => Some(json!({
             "name": "vcommit_similar_commits",
-            "description": "Search for commits similar to the provided text using semantic vector embeddings. Requires commit vectors to be generated first with 'semcode-index --vectors'. Supports filtering by author name/email (OR logic), subject (OR logic), message/diff (AND logic), symbols (AND logic), and paths (OR logic). Results can be paginated with 50 lines per page.",
+            "description": "Search for commits similar to the provided text using semantic vector embeddings. Supports filtering by author name/email (OR logic), subject (OR logic), message/diff (AND logic), symbols (AND logic), and paths (OR logic). Results can be paginated with 50 lines per page.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3475,7 +3555,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
         })),
         "vlore_similar_emails" => Some(json!({
             "name": "vlore_similar_emails",
-            "description": "Search lore.kernel.org emails similar to the provided text using semantic vector embeddings. Requires lore vectors to be generated first. Supports filtering by from address, subject, body, symbols, and recipients patterns. Results can be paginated with 50 lines per page.",
+            "description": "Search lore.kernel.org emails similar to the provided text using semantic vector embeddings. Supports filtering by from address, subject, body, symbols, and recipients patterns. Results can be paginated with 50 lines per page.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3596,34 +3676,10 @@ fn get_tool_schema(name: &str) -> Option<Value> {
     }
 }
 
-/// Get all tool schemas as a vector
-fn get_all_tool_schemas() -> Vec<Value> {
-    let tool_names = [
-        "file_survey",
-        "find_function",
-        "find_type",
-        "find_callers",
-        "find_calls",
-        "find_callchain",
-        "find_implementors",
-        "find_registrations",
-        "find_data_accesses",
-        "diff_functions",
-        "grep_functions",
-        "vgrep_functions",
-        "find_commit",
-        "vcommit_similar_commits",
-        "lore_search",
-        "dig",
-        "vlore_similar_emails",
-        "indexing_status",
-        "list_branches",
-        "compare_branches",
-    ];
-    tool_names
+fn available_tools(index_data: &[IndexData]) -> impl Iterator<Item = &ToolRegistration> {
+    TOOLS
         .iter()
-        .filter_map(|name| get_tool_schema(name))
-        .collect()
+        .filter(|tool| tool.requires.is_none_or(|data| index_data.contains(&data)))
 }
 
 struct McpServer {
@@ -3635,6 +3691,9 @@ struct McpServer {
     page_cache: PageCache,
     indexing_state: Arc<tokio::sync::Mutex<IndexingState>>,
     lazy_mode: bool,
+    /// The optional data the index held at startup, which decides the tools
+    /// offered. Instructions are sent once, so this is not refreshed.
+    index_data: Vec<IndexData>,
 }
 
 impl McpServer {
@@ -3645,6 +3704,21 @@ impl McpServer {
         lazy_mode: bool,
     ) -> Result<Self> {
         let db = Arc::new(DatabaseManager::new(database_path, git_repo_path.to_string()).await?);
+        let index_data = detect_index_data(&db).await;
+        for data in IndexData::ALL
+            .iter()
+            .filter(|data| !index_data.contains(data))
+        {
+            // A --lore run ignores --vectors; lore vectors come from --vectors.
+            let command = match data {
+                IndexData::Lore => "semcode-index --lore <list>",
+                _ => "semcode-index --vectors",
+            };
+            eprintln!(
+                "No data for {}: add it with `{command}` and restart semcode-mcp",
+                data.capability()
+            );
+        }
 
         // Get the default git SHA (current HEAD)
         let default_git_sha = match git::get_git_sha(git_repo_path) {
@@ -3673,6 +3747,7 @@ impl McpServer {
             page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
             lazy_mode,
+            index_data,
         })
     }
 
@@ -3768,14 +3843,14 @@ impl McpServer {
     /// Concise `initialize.instructions` returned to MCP clients: lead with a
     /// short summary of capabilities, keep cross-tool guidance brief, and
     /// leave per-tool details in tool schemas and `docs/semcode-mcp.md`.
-    fn instructions(&self) -> &'static str {
+    fn instructions(&self) -> String {
         const LAZY_INSTRUCTIONS: &str = "\
 Use Semcode for git-aware exploration of an indexed codebase: code lookup and search, \
-call graphs, git history, and lore.kernel.org mailing-list search.\n\n\
+call graphs, and git history.\n\n\
 Server is running in lazy mode. Use `list_categories` to discover tool categories, \
 `get_tools` to inspect schemas for a category, and `call_tool` to execute them.";
 
-        if self.lazy_mode {
+        let mut instructions = if self.lazy_mode {
             LAZY_INSTRUCTIONS
         } else {
             include_str!(concat!(
@@ -3784,6 +3859,22 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
             ))
             .trim_end()
         }
+        .to_owned();
+
+        // Tool schemas describe the optional tools that are offered; say
+        // which are not, so the model does not look for them.
+        let missing: Vec<&str> = IndexData::ALL
+            .into_iter()
+            .filter(|data| !self.index_data.contains(data))
+            .map(IndexData::capability)
+            .collect();
+        if !missing.is_empty() {
+            instructions.push_str(&format!(
+                "\n\nThis index has no data for {}, so those tools are not offered.",
+                missing.join(", ")
+            ));
+        }
+        instructions
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -3807,7 +3898,7 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
                         "properties": {
                             "category": {
                                 "type": "string",
-                                "description": "Category name from list_categories (e.g., 'code_lookup', 'code_search', 'git_history', 'lore_email', 'status')"
+                                "description": "Category name returned by list_categories"
                             }
                         },
                         "required": ["category"]
@@ -3833,8 +3924,23 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
                 }),
             ]
         } else {
-            get_all_tool_schemas()
+            available_tools(&self.index_data)
+                .filter_map(|tool| get_tool_schema(tool.name))
+                .collect()
         }
+    }
+
+    fn category_tools<'a>(
+        &'a self,
+        category: &'a str,
+    ) -> impl Iterator<Item = &'a ToolRegistration> {
+        available_tools(&self.index_data).filter(move |tool| tool.category == category)
+    }
+
+    fn available_categories(&self) -> impl Iterator<Item = &ToolCategory> {
+        TOOL_CATEGORIES
+            .iter()
+            .filter(|category| self.category_tools(category.name).next().is_some())
     }
 
     /// Answer a `tools/call` for `name`, including the lazy-mode meta-tools.
@@ -3856,6 +3962,13 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
 
     /// Run one of semcode's tools, or return `None` when `name` is not one.
     async fn run_tool(&self, name: &str, args: &Value) -> Option<Value> {
+        let tool = TOOLS.iter().find(|tool| tool.name == name)?;
+        if let Some(data) = tool.requires.filter(|data| !self.index_data.contains(data)) {
+            return Some(tool_error(format!(
+                "Tool '{name}' is not available: this index has no data for {}.",
+                data.capability()
+            )));
+        }
         if let Some(refusal) = refuse_unscopable_tool(name, args) {
             return Some(refusal);
         }
@@ -3889,13 +4002,17 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
     async fn handle_list_categories(&self) -> Value {
         let mut output = String::from("Available semcode tool categories:\n\n");
 
-        for (i, cat) in TOOL_CATEGORIES.iter().enumerate() {
+        for (i, cat) in self.available_categories().enumerate() {
+            let tools: Vec<_> = self
+                .category_tools(cat.name)
+                .map(|tool| tool.name)
+                .collect();
             output.push_str(&format!(
                 "{}. {} - {}\n   Tools: {}\n\n",
                 i + 1,
                 cat.name,
                 cat.description,
-                cat.tool_names.join(", ")
+                tools.join(", ")
             ));
         }
 
@@ -3910,15 +4027,14 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
         let category = args["category"].as_str().unwrap_or("");
 
         // Find the category
-        let cat = TOOL_CATEGORIES.iter().find(|c| c.name == category);
+        let cat = self.available_categories().find(|c| c.name == category);
 
         match cat {
             Some(category) => {
                 // Collect full schemas for all tools in this category
-                let tools: Vec<Value> = category
-                    .tool_names
-                    .iter()
-                    .filter_map(|name| get_tool_schema(name))
+                let tools: Vec<Value> = self
+                    .category_tools(category.name)
+                    .filter_map(|tool| get_tool_schema(tool.name))
                     .collect();
 
                 // Return as JSON formatted text
@@ -3930,7 +4046,7 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
                 })
             }
             None => {
-                let available: Vec<&str> = TOOL_CATEGORIES.iter().map(|c| c.name).collect();
+                let available: Vec<&str> = self.available_categories().map(|c| c.name).collect();
                 json!({
                     "content": [{
                         "type": "text",
@@ -6934,6 +7050,30 @@ mod tests {
     use semcode::FunctionInfo;
     use std::env;
 
+    /// Every tool semcode offers when the index holds all optional data.
+    const ALL_TOOLS: [&str; 20] = [
+        "file_survey",
+        "find_function",
+        "find_type",
+        "find_callers",
+        "find_calls",
+        "find_callchain",
+        "find_implementors",
+        "find_registrations",
+        "find_data_accesses",
+        "diff_functions",
+        "grep_functions",
+        "vgrep_functions",
+        "find_commit",
+        "vcommit_similar_commits",
+        "lore_search",
+        "dig",
+        "vlore_similar_emails",
+        "indexing_status",
+        "list_branches",
+        "compare_branches",
+    ];
+
     /// A server over `db` with no git checkout, for handler tests.
     fn test_server(db: Arc<DatabaseManager>) -> McpServer {
         McpServer {
@@ -6945,6 +7085,7 @@ mod tests {
             page_cache: PageCache::new(),
             indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
             lazy_mode: false,
+            index_data: IndexData::ALL.to_vec(),
         }
     }
 
@@ -7454,7 +7595,7 @@ mod tests {
     fn the_tools_that_take_a_scope_are_the_ones_whose_schema_offers_one() {
         // Two lists that disagree is how a tool starts refusing a parameter
         // its schema advertises, or accepting one it drops.
-        for tool in get_all_tool_schemas() {
+        for tool in ALL_TOOLS.iter().filter_map(|tool| get_tool_schema(tool)) {
             let name = tool["name"].as_str().unwrap();
             let offers = tool["inputSchema"]["properties"]["scope"].is_object();
             assert_eq!(
@@ -7803,30 +7944,7 @@ mod tests {
     #[test]
     fn test_get_tool_schema_returns_valid_schemas() {
         // Test that all known tools return valid schemas
-        let known_tools = [
-            "file_survey",
-            "find_function",
-            "find_type",
-            "find_callers",
-            "find_calls",
-            "find_callchain",
-            "find_implementors",
-            "find_registrations",
-            "find_data_accesses",
-            "diff_functions",
-            "grep_functions",
-            "vgrep_functions",
-            "find_commit",
-            "vcommit_similar_commits",
-            "lore_search",
-            "dig",
-            "vlore_similar_emails",
-            "indexing_status",
-            "list_branches",
-            "compare_branches",
-        ];
-
-        for tool_name in known_tools {
+        for tool_name in ALL_TOOLS {
             let schema = get_tool_schema(tool_name);
             assert!(schema.is_some(), "Schema for {} should exist", tool_name);
             let schema = schema.unwrap();
@@ -7856,29 +7974,6 @@ mod tests {
         assert!(description.contains("distinct_caller_count"));
         assert!(description.contains("distinct_referencer_count"));
         assert!(description.contains("not a source-occurrence count or symbol resolution"));
-    }
-
-    #[test]
-    fn test_tool_categories_cover_all_tools() {
-        // Collect all tool names from categories
-        let mut tools_in_categories: Vec<&str> = TOOL_CATEGORIES
-            .iter()
-            .flat_map(|cat| cat.tool_names.iter().copied())
-            .collect();
-        tools_in_categories.sort();
-
-        // Get all known tools from get_all_tool_schemas
-        let all_schemas = get_all_tool_schemas();
-        let mut all_tools: Vec<&str> = all_schemas
-            .iter()
-            .filter_map(|s| s["name"].as_str())
-            .collect();
-        all_tools.sort();
-
-        assert_eq!(
-            tools_in_categories, all_tools,
-            "Categories should cover all tools"
-        );
     }
 
     /// A failed tool call must carry its message where MCP clients read it.
@@ -8159,6 +8254,141 @@ mod tests {
             20,
             "Non-lazy mode should return all 20 tools"
         );
+    }
+
+    #[tokio::test]
+    async fn index_data_is_detected_from_table_rows() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = DatabaseManager::new(temp_dir.path().to_str().unwrap(), ".".to_string())
+            .await
+            .unwrap();
+        assert_eq!(detect_index_data(&db).await, [], "before the tables exist");
+        db.create_tables().await.unwrap();
+        assert_eq!(detect_index_data(&db).await, [], "with empty tables");
+
+        let known_ids = std::sync::Mutex::new(std::collections::HashMap::new());
+        db.insert_lore_emails(&[lore_test_email("ERA", 1_700_000_000, 0)], &known_ids)
+            .await
+            .unwrap();
+        assert_eq!(detect_index_data(&db).await, [IndexData::Lore]);
+    }
+
+    #[tokio::test]
+    async fn missing_index_data_hides_its_tools_everywhere() {
+        // Which data each tool needs, as documented in docs/semcode-mcp.md.
+        fn requires(tool: &str) -> Option<IndexData> {
+            match tool {
+                "lore_search" | "dig" => Some(IndexData::Lore),
+                "vgrep_functions" => Some(IndexData::FunctionVectors),
+                "vcommit_similar_commits" => Some(IndexData::CommitVectors),
+                "vlore_similar_emails" => Some(IndexData::LoreVectors),
+                _ => None,
+            }
+        }
+        fn names(tools: &[Value]) -> Vec<String> {
+            tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        }
+        fn text(result: &Value) -> &str {
+            result["content"][0]["text"].as_str().unwrap()
+        }
+        fn words(text: &str) -> Vec<&str> {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .collect()
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DatabaseManager::new(temp_dir.path().to_str().unwrap(), ".".to_string())
+                .await
+                .unwrap(),
+        );
+        let mut server = test_server(db);
+
+        // No data, all data, and each kind alone.
+        let cases = [vec![], IndexData::ALL.to_vec()]
+            .into_iter()
+            .chain(IndexData::ALL.map(|data| vec![data]));
+        for present in cases {
+            server.index_data = present.clone();
+            let (mut offered, hidden): (Vec<&str>, Vec<&str>) = ALL_TOOLS
+                .iter()
+                .partition(|tool| requires(tool).is_none_or(|data| present.contains(&data)));
+            offered.sort_unstable();
+
+            // Eager discovery offers exactly the enabled tools.
+            server.lazy_mode = false;
+            let mut eager = names(&server.tools());
+            eager.sort_unstable();
+            assert_eq!(eager, offered, "eager discovery with {present:?}");
+
+            // Lazy discovery offers the same tools, each in exactly one
+            // category, and lists exactly the categories that have tools.
+            server.lazy_mode = true;
+            let listing = server.handle_list_categories().await;
+            let listed = words(text(&listing));
+            let mut lazy = Vec::new();
+            for category in TOOL_CATEGORIES {
+                let reply = server
+                    .handle_get_tools(&json!({"category": category.name}))
+                    .await;
+                // An unavailable category gets a plain-text refusal.
+                let tools = serde_json::from_str::<Value>(text(&reply))
+                    .map(|schemas| names(schemas["tools"].as_array().unwrap()))
+                    .unwrap_or_default();
+                assert_eq!(
+                    listed.contains(&category.name),
+                    !tools.is_empty(),
+                    "{} listing with {present:?}",
+                    category.name
+                );
+                lazy.extend(tools);
+            }
+            lazy.sort_unstable();
+            assert_eq!(lazy, offered, "lazy discovery with {present:?}");
+            for tool in &hidden {
+                assert!(!listed.contains(tool), "categories list hidden {tool}");
+            }
+
+            // The instructions never point a client at a hidden tool, name
+            // each missing capability, and leave indexing to the operator.
+            for lazy_mode in [false, true] {
+                server.lazy_mode = lazy_mode;
+                let instructions = server.instructions();
+                for tool in &hidden {
+                    assert!(
+                        !words(&instructions).contains(tool),
+                        "instructions name hidden {tool} (lazy: {lazy_mode})"
+                    );
+                }
+                for data in IndexData::ALL.iter().filter(|d| !present.contains(d)) {
+                    assert!(
+                        instructions.contains(data.capability()),
+                        "instructions omit missing {data:?} (lazy: {lazy_mode})"
+                    );
+                }
+                assert!(
+                    !instructions.contains("semcode-index"),
+                    "instructions give indexing advice (lazy: {lazy_mode})"
+                );
+            }
+
+            // Hidden tools cannot be called, directly or through call_tool,
+            // and the error says what data is missing.
+            for tool in &hidden {
+                let direct = server.handle_tool_call(tool, &json!({})).await;
+                assert_tool_error(&direct, tool);
+                assert_tool_error(&direct, requires(tool).unwrap().capability());
+                assert_tool_error(
+                    &server
+                        .handle_tool_call("call_tool", &json!({"tool_name": tool}))
+                        .await,
+                    tool,
+                );
+            }
+        }
     }
 
     fn git_run(repo: &std::path::Path, args: &[&str]) {
