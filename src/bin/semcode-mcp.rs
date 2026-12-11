@@ -2,8 +2,9 @@
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, Implementation,
-    ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+    Implementation, ListToolsResult, PaginatedRequestParams, ResultType, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::{
@@ -2643,8 +2644,8 @@ struct Args {
     #[arg(long, requires = "listen", value_name = "ORIGIN")]
     http_allowed_origin: Vec<String>,
 
-    /// Stop a tool call and answer it with a tool error after this many
-    /// seconds (default: no limit)
+    /// Return a tool error and request cancellation after this many seconds
+    /// (default: no limit)
     #[arg(long, value_name = "SECONDS", value_parser = parse_request_timeout)]
     request_timeout: Option<Duration>,
 }
@@ -6588,7 +6589,7 @@ struct McpHandler {
 }
 
 impl McpHandler {
-    fn new(server: Arc<McpServer>, limit: usize, timeout: Option<Duration>) -> Result<Self> {
+    fn new(server: Arc<McpServer>, limit: usize) -> Result<Self> {
         let info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "semcode-mcp",
@@ -6604,7 +6605,7 @@ impl McpHandler {
             let server = server.clone();
             Box::pin(async move { server.handle_tool_call(&name, &arguments).await })
         });
-        Ok(Self::with_runner(info, tools, limit, run_tool).with_timeout(timeout))
+        Ok(Self::with_runner(info, tools, limit, run_tool))
     }
 
     fn with_runner(
@@ -6626,21 +6627,6 @@ impl McpHandler {
         self.timeout = timeout;
         self
     }
-}
-
-/// The answer to a tool call still running at the timeout: a tool execution
-/// error, so the caller can narrow its query and retry.
-fn timed_out_result(timeout: Duration) -> Value {
-    json!({
-        "content": [{
-            "type": "text",
-            "text": format!(
-                "Tool call timed out after {} seconds; narrow the query and retry.",
-                timeout.as_secs_f64()
-            ),
-        }],
-        "isError": true,
-    })
 }
 
 impl ServerHandler for McpHandler {
@@ -6704,7 +6690,11 @@ impl ServerHandler for McpHandler {
                     // Answer now, even if the call is in synchronous work. Its
                     // worker keeps the slot until the call is dropped.
                     stop.cancel();
-                    Ok(Some(timed_out_result(timeout)))
+                    let message = format!(
+                        "Tool call timed out after {} seconds; narrow the query and retry.",
+                        timeout.as_secs_f64()
+                    );
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into());
                 }
             },
         };
@@ -6896,7 +6886,8 @@ async fn run() -> Result<()> {
         .await;
     });
 
-    let handler = McpHandler::new(server, args.max_concurrent_requests, args.request_timeout)?;
+    let handler =
+        McpHandler::new(server, args.max_concurrent_requests)?.with_timeout(args.request_timeout);
     if let Some(listener) = listener {
         return serve_http(
             handler,
@@ -6930,6 +6921,23 @@ mod tests {
             indexing_state: Arc::new(tokio::sync::Mutex::new(IndexingState::new())),
             lazy_mode: false,
         }
+    }
+
+    #[test]
+    fn request_timeout_is_optional_and_requires_positive_seconds() {
+        assert_eq!(
+            Args::try_parse_from(["semcode-mcp"])
+                .unwrap()
+                .request_timeout,
+            None
+        );
+        assert_eq!(
+            Args::try_parse_from(["semcode-mcp", "--request-timeout", "3"])
+                .unwrap()
+                .request_timeout,
+            Some(Duration::from_secs(3))
+        );
+        assert!(Args::try_parse_from(["semcode-mcp", "--request-timeout", "0"]).is_err());
     }
 
     #[test]
@@ -7230,12 +7238,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_call_keeps_its_slot_until_its_work_stops() {
         let (handler, held) = held_handler(1, text_result);
-        let handler = handler.with_timeout(Some(Duration::from_millis(200)));
+        let handler = handler.with_timeout(Some(Duration::from_secs(2)));
         let mut client = TestClient::start(handler).await;
 
         // `busy` is in synchronous work: it is answered on time, but its
         // slot stays taken until the work ends.
         client.call(1, "busy").await;
+        tokio::time::timeout(Duration::from_secs(5), held.started.notified())
+            .await
+            .unwrap();
         assert_timed_out(&client.receive().await, 1);
         client.call(2, "quick").await;
         let reply = client.receive().await;
@@ -8092,7 +8103,7 @@ mod tests {
         };
 
         // Through the handler, so the schemas also convert to rmcp tools.
-        let handler = McpHandler::new(Arc::new(server), 1, None).unwrap();
+        let handler = McpHandler::new(Arc::new(server), 1).unwrap();
 
         // Should return exactly 3 meta-tools
         assert_eq!(
@@ -8115,7 +8126,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let handler = McpHandler::new(Arc::new(test_server(db)), 1, None).unwrap();
+        let handler = McpHandler::new(Arc::new(test_server(db)), 1).unwrap();
 
         // Should return all 20 tools
         assert_eq!(
