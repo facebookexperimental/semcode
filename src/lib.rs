@@ -43,7 +43,7 @@ pub use database::include_graph::{
 pub use database::macro_via::{
     call_actuals, call_arities, forward_closure, is_macro_row, macro_rows_for, reverse_closure,
     snapshot_for, CallerEdge, ResolvedActual, ReverseClosure, ViaBudget, ViaHop, ViaNode,
-    ViaSnapshot, TRUNCATED_WORK_MARKER,
+    ViaSnapshot, TRUNCATED_WORK_MARKER, WORK_LIMIT_CLASSIFIED,
 };
 pub use database::processed_files::ProcessedFileRecord;
 pub use database::resolution::{Evidence, IndirectCaller};
