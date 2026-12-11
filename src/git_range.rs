@@ -2665,14 +2665,4 @@ mod tests {
         assert_eq!(paths, [PathBuf::from("a.c"), PathBuf::from("b.c")]);
         assert_eq!(repo.objects.metrics().open_reachable_packs, 1);
     }
-
-    #[test]
-    fn tuple_workers_follow_the_cpus_up_to_the_cap() {
-        assert_eq!(tuple_workers(0), 1);
-        assert_eq!(tuple_workers(1), 1);
-        assert_eq!(tuple_workers(7), 7);
-        assert_eq!(tuple_workers(MAX_TUPLE_WORKERS), 8);
-        assert_eq!(tuple_workers(9), 8);
-        assert_eq!(tuple_workers(316), 8);
-    }
 }

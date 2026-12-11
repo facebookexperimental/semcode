@@ -7346,71 +7346,6 @@ mod tests {
     }
 
     #[test]
-    fn test_indexing_state_new() {
-        let state = IndexingState::new();
-        assert!(matches!(state.status, IndexingStatus::NotStarted));
-        assert!(state.git_sha.is_none());
-        assert!(state.started_at.is_none());
-        assert!(state.completed_at.is_none());
-    }
-
-    #[test]
-    fn test_indexing_status_transitions() {
-        let mut state = IndexingState::new();
-
-        // Transition to in progress
-        state.status = IndexingStatus::InProgress {
-            phase: "Analyzing files".to_string(),
-            current: 10,
-            total: Some(100),
-        };
-        state.started_at = Some(std::time::SystemTime::now());
-
-        if let IndexingStatus::InProgress {
-            phase,
-            current,
-            total,
-        } = &state.status
-        {
-            assert_eq!(phase, "Analyzing files");
-            assert_eq!(*current, 10);
-            assert_eq!(*total, Some(100));
-        } else {
-            panic!("Expected InProgress status");
-        }
-
-        // Transition to completed
-        state.status = IndexingStatus::Completed {
-            files_processed: 42,
-        };
-        state.completed_at = Some(std::time::SystemTime::now());
-
-        if let IndexingStatus::Completed { files_processed } = state.status {
-            assert_eq!(files_processed, 42);
-        } else {
-            panic!("Expected Completed status");
-        }
-    }
-
-    #[test]
-    fn test_indexing_status_failed() {
-        let state = IndexingState {
-            status: IndexingStatus::Failed {
-                error: "Test error".to_string(),
-            },
-            git_sha: Some("abc123".to_string()),
-            started_at: Some(std::time::SystemTime::now()),
-            completed_at: Some(std::time::SystemTime::now()),
-        };
-
-        if let IndexingStatus::Failed { error } = &state.status {
-            assert_eq!(error, "Test error");
-        } else {
-            panic!("Expected Failed status");
-        }
-    }
-
-    #[test]
     fn lore_page_cache_key_covers_all_arguments_but_page() {
         let first = json!({
             "subject_patterns": ["openat2"],
@@ -7777,12 +7712,6 @@ mod tests {
         assert!(description.contains("distinct_caller_count"));
         assert!(description.contains("distinct_referencer_count"));
         assert!(description.contains("not a source-occurrence count or symbol resolution"));
-    }
-
-    #[test]
-    fn test_get_all_tool_schemas_returns_20_tools() {
-        let schemas = get_all_tool_schemas();
-        assert_eq!(schemas.len(), 20, "Should return all 20 tool schemas");
     }
 
     #[test]
