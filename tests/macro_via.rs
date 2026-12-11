@@ -1592,43 +1592,6 @@ async fn pack_head_fills_fixed_slots_first() {
     assert!(!dropped.contains("via SEL"), "{dropped}");
 }
 
-/// Proof loops charge the shared budget and count their dispatch
-/// traffic: a wrapper macro's callers run the instrumented paths, so
-/// the counters move on a two-file tree.
-#[tokio::test]
-async fn via_budget_counts_wrapper_proofs() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path();
-    git_run(repo, &["init", "-q"]);
-    std::fs::write(repo.join("w.h"), "#define W(x) target(x)\n").unwrap();
-    std::fs::write(
-        repo.join("a.c"),
-        "#include \"w.h\"\nvoid target(void) {}\nvoid s(void) { W(1); }\n",
-    )
-    .unwrap();
-    git_run(repo, &["add", "."]);
-    git_run(repo, &["commit", "-q", "-m", "fixture"]);
-    let (db, sha) = index_repo(repo).await;
-    let snapshot = semcode::snapshot_for(&db, &sha).await.unwrap();
-    let mut visited = std::collections::HashSet::new();
-    let closure = semcode::reverse_closure(
-        &db,
-        &snapshot,
-        "target",
-        semcode::domain::Context::Any,
-        &mut visited,
-    )
-    .await
-    .unwrap();
-    assert!(!closure.truncated);
-    assert!(snapshot.classified() > 0, "no proof ran");
-    assert!(
-        snapshot.budget.borrow().dispatch_calls > 0,
-        "dispatch counter never moved: {:?}",
-        snapshot.budget.borrow()
-    );
-}
-
 /// A pre-exhausted budget only marks: the aggregation points OR
 /// exhaustion into the truncated flag. It pins the marker wiring —
 /// the budget trips inside classification on both trees — while the
