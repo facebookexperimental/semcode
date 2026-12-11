@@ -8236,3 +8236,176 @@ fn comp_target() {
     let tail = "def f(xs):\n    Alias = Widget\n    ys = [Alias() for Alias in xs]\n";
     expect_calls(&format!("{ALIAS_FIXTURE}{tail}"), "f", &[plain("Alias")]);
 }
+
+/// With-target rows: every with-target shape counts as a write, so the
+/// alias files bare without with-target counting. It stays bare with match-capture,
+/// del, or except-suite counting weakened too.
+#[test]
+fn with_rows_rebind() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("plain", "def f(cm):\n    Alias = Widget\n    with cm as Alias:\n        pass\n    Alias()\n", "f"),
+        ("tuple", "def f(cm):\n    Alias = Widget\n    with cm as (Alias, b):\n        pass\n    Alias()\n", "f"),
+        ("list", "def f(cm):\n    Alias = Widget\n    with cm as [Alias, b]:\n        pass\n    Alias()\n", "f"),
+        ("second", "def f(cm):\n    Alias = Widget\n    with cm as (b, Alias):\n        pass\n    Alias()\n", "f"),
+        ("paren", "def f(cm):\n    Alias = Widget\n    with (cm as Alias):\n        pass\n    Alias()\n", "f"),
+        ("paren-target", "def f(cm):\n    Alias = Widget\n    with cm as (Alias):\n        pass\n    Alias()\n", "f"),
+        ("tuple-item", "def f(cm):\n    Alias = Widget\n    with (cm as Alias,):\n        pass\n    Alias()\n", "f"),
+        ("cond-context", "def f(cm, flag, other):\n    Alias = Widget\n    with cm if flag else other as Alias:\n        pass\n    Alias()\n", "f"),
+        ("second-manager", "def f(a, b):\n    Alias = Widget\n    with a as x, b as Alias:\n        pass\n    Alias()\n", "f"),
+        ("async", "async def f(cm):\n    Alias = Widget\n    async with cm as Alias:\n        pass\n    Alias()\n", "f"),
+        ("nested", "def f(cm):\n    Alias = Widget\n    with cm as Alias:\n        pass\n    def g():\n        Alias()\n    return g\n", "g"),
+        ("module-binds", "Alias = Widget\nwith cm as Alias:\n    pass\ndef f():\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Match-capture rows: every capture form counts, so the alias files bare without
+/// match-capture counting. It stays bare with with-target, del, or except-suite counting
+/// weakened too.
+#[test]
+fn match_rows_rebind() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("capture", "def f(x):\n    Alias = Widget\n    match x:\n        case Alias:\n            pass\n    Alias()\n", "f"),
+        ("as", "def f(x):\n    Alias = Widget\n    match x:\n        case [] as Alias:\n            pass\n    Alias()\n", "f"),
+        ("star", "def f(x):\n    Alias = Widget\n    match x:\n        case [*Alias]:\n            pass\n    Alias()\n", "f"),
+        ("map", "def f(x):\n    Alias = Widget\n    match x:\n        case {'k': Alias}:\n            pass\n    Alias()\n", "f"),
+        ("starstar", "def f(x):\n    Alias = Widget\n    match x:\n        case {'k': 1, **Alias}:\n            pass\n    Alias()\n", "f"),
+        ("class-kw", "def f(x):\n    Alias = Widget\n    match x:\n        case Gadget(v=Alias):\n            pass\n    Alias()\n", "f"),
+        ("or", "def f(x):\n    Alias = Widget\n    match x:\n        case [Alias] | (Alias, 1):\n            pass\n    Alias()\n", "f"),
+        ("seq", "def f(x):\n    Alias = Widget\n    match x:\n        case 1, Alias:\n            pass\n    Alias()\n", "f"),
+        ("nested", "def f(x):\n    Alias = Widget\n    match x:\n        case Alias:\n            pass\n    def g():\n        Alias()\n    return g\n", "g"),
+        ("module-binds", "Alias = Widget\nmatch v:\n    case Alias:\n        pass\ndef f():\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Del rows: a `del` unbinds the alias, so it files bare without del counting. It stays
+/// bare with with-target, match-capture, or except-suite counting weakened too.
+#[test]
+fn del_rows_unbind() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        (
+            "same-scope",
+            "def f():\n    Alias = Widget\n    del Alias\n    Alias()\n",
+            "f",
+        ),
+        (
+            "module-scope",
+            "Alias = Widget\ndel Alias\ndef f():\n    Alias()\n",
+            "f",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Except-header reader: the header `as` target counts even with a
+/// shadowing body or a wrapped value. Without the except-suite walk the body-shadow row
+/// files bare (the walk finds the wrong name there); the cond-value row stays green
+/// without it. It stays bare with with-target, match-capture, or del counting
+/// weakened too.
+#[test]
+fn except_header_counts() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("body-shadow", "def f(v, cm):\n    Alias = Widget\n    try:\n        pass\n    except E as Alias:\n        with cm as x:\n            pass\n    Alias()\n"),
+        ("cond-value", "def f(v, flag, other):\n    Alias = Widget\n    try:\n        pass\n    except E1 if flag else E2 as Alias:\n        pass\n    Alias()\n"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Single-binding cost rows: a module with/match rebinding the class after
+/// the alias files bare through the single-binding check. Without with-target counting the with row files
+/// bare, and without match-capture counting the match row files bare.
+#[test]
+fn r3_with_match_cost() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        (
+            "with",
+            "Alias = Widget\nwith cm as Widget:\n    pass\ndef f():\n    Alias()\n",
+        ),
+        (
+            "match",
+            "Alias = Widget\nmatch v:\n    case Widget:\n        pass\ndef f():\n    Alias()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Over-reach controls: context expressions, attribute and
+/// subscript targets, match heads and keyword labels never bind the
+/// alias. Each stays TRIPLE; without with-attribute counting four control rows turn
+/// red, and without match-head counting the three match-head rows turn red.
+#[test]
+fn with_match_controls() {
+    let triple = [plain("Alias"), plain("Widget"), init("test.Widget")];
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("with-as-x", "def f(cm):\n    Alias = Widget\n    with cm as x:\n        pass\n    Alias()\n", "f"),
+        ("with-ctx-is-alias", "def f(cm):\n    Alias = Widget\n    with Alias as x:\n        pass\n    Alias()\n", "f"),
+        ("with-ctx-read", "def f(cm):\n    Alias = Widget\n    with Alias:\n        pass\n    Alias()\n", "f"),
+        ("with-attr", "def f(cm, v):\n    Alias = Widget\n    with cm as v.Alias:\n        pass\n    Alias()\n", "f"),
+        ("with-sub", "def f(cm, xs):\n    Alias = Widget\n    with cm as xs[Alias]:\n        pass\n    Alias()\n", "f"),
+        ("case-call", "def f(x):\n    Alias = Widget\n    match x:\n        case Alias():\n            pass\n    Alias()\n", "f"),
+        ("case-attr", "def f(x, v):\n    Alias = Widget\n    match x:\n        case v.Alias:\n            pass\n    Alias()\n", "f"),
+        ("case-kw", "def f(x):\n    Alias = Widget\n    match x:\n        case Gadget(Alias=1):\n            pass\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != triple {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Del-idiom controls: deleting a different name leaves the
+/// alias alone. Both stay TRIPLE; without del right-hand-side counting they turn red.
+#[test]
+fn del_idiom_controls() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, want) in [
+        ("rename", "class _K:\n    def __init__(self):\n        pass\nK = _K\ndel _K\ndef f():\n    K()\n", "f", vec![plain("K"), plain("_K"), init("test._K")]),
+        ("import", "from m import B\nclass K(B):\n    def __init__(self):\n        pass\nAlias = K\ndel B\ndef f():\n    Alias()\n", "f", vec![plain("Alias"), plain("K"), init("test.K")]),
+    ] {
+        let functions = functions_of_py(tail);
+        let got = calls_of(&functions, caller);
+        if got != want {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}

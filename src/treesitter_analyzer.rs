@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 13;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 14;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -696,6 +696,15 @@ pub(crate) struct PythonFlow {
 enum PythonValueOrigin {
     Class,
     Instance,
+}
+
+/// Which reader a write count serves: the alias proof (which a
+/// `del` ends) or a right-hand-side reader (where a `del` takes
+/// nothing away).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PythonCountMode {
+    Alias,
+    Rhs,
 }
 
 /// Where one rebinding sits: straight-line code runs once in order,
@@ -15630,16 +15639,19 @@ impl TreeSitterAnalyzer {
         is_module: bool,
         name: &str,
     ) -> usize {
-        Self::python_count_writes(scope_body, source, name, is_module)
+        Self::python_count_writes(scope_body, source, name, is_module, PythonCountMode::Alias)
     }
 
     /// Recursive write counter behind `python_alias_writes`. `nested`
     /// marks module scope, where every nested definition is opaque.
+    /// `mode` separates the alias proof (which a `del` ends) from
+    /// right-hand-side readers (where a `del` takes nothing away).
     fn python_count_writes(
         node: tree_sitter::Node,
         source: &str,
         name: &str,
         nested: bool,
+        mode: PythonCountMode,
     ) -> usize {
         let mut count = 0;
         let mut stack = vec![node];
@@ -15700,14 +15712,38 @@ impl TreeSitterAnalyzer {
                 {
                     count += 1;
                 }
-                "with_statement" | "with_clause"
-                    if current.child_by_field_name("alias").is_some_and(|alias| {
-                        alias.kind() == "identifier" && source[alias.byte_range()].trim() == name
+                "with_item"
+                    if current.child_by_field_name("value").is_some_and(|value| {
+                        let mut bound = Vec::new();
+                        Self::python_header_as_targets(value, source, &mut bound);
+                        bound.iter().any(|held| held == name)
                     }) =>
                 {
                     count += 1;
                 }
-                "except_clause" if Self::python_has_as_target(current, source, name) => {
+                "except_clause" if Self::python_except_binds(current, source, name) => {
+                    count += 1;
+                }
+                "case_pattern" => {
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(current, source, &mut bound);
+                    if bound.iter().any(|held| held == name) {
+                        count += 1;
+                    }
+                    continue;
+                }
+                "delete_statement"
+                    if mode == PythonCountMode::Alias && {
+                        let mut bound = std::collections::HashSet::new();
+                        Self::python_delete_binds(
+                            current,
+                            source,
+                            &std::collections::HashSet::new(),
+                            &mut bound,
+                        );
+                        bound.contains(name)
+                    } =>
+                {
                     count += 1;
                 }
                 "type_alias_statement"
@@ -15756,21 +15792,36 @@ impl TreeSitterAnalyzer {
         false
     }
 
-    /// Whether a with-item or except clause binds the name through `as`.
-    fn python_has_as_target(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+    /// Whether an except clause binds the name through its header
+    /// `as` target. A nested `as` in the suite binds in its own
+    /// statement, never here. The grammar folds `except E as A` into
+    /// the value's `as_pattern`, so the value holds the target.
+    fn python_except_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut bound = Vec::new();
+        if let Some(value) = node.child_by_field_name("value") {
+            Self::python_header_as_targets(value, source, &mut bound);
+        }
+        bound.iter().any(|held| held == name)
+    }
+
+    /// Names bound by explicit `as` targets under one header node:
+    /// every `as_pattern_target` in the subtree, with tuple and list
+    /// leaves. Parenthesized, conditional and multi-item headers nest
+    /// them; the walk finds them all. Anything else in the header —
+    /// the context expression, the exception type — is a read, never
+    /// a bind, and contributes nothing.
+    fn python_header_as_targets(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
             if current.kind() == "as_pattern_target" {
-                return current
-                    .named_child(0)
-                    .is_some_and(|id| source[id.byte_range()].trim() == name);
+                Self::python_left_binds(current, source, out, true);
+                continue;
             }
             let mut cursor = current.walk();
             for child in current.children(&mut cursor) {
                 stack.push(child);
             }
         }
-        false
     }
 
     /// How many bindings of the name one import statement carries: a
@@ -16023,7 +16074,7 @@ impl TreeSitterAnalyzer {
             }
             // A top-level class still counts through the class walk
             // above; here only non-class writes matter.
-            count += Self::python_count_writes(child, source, rhs, true);
+            count += Self::python_count_writes(child, source, rhs, true, PythonCountMode::Rhs);
         }
         count
     }
@@ -16495,7 +16546,7 @@ impl TreeSitterAnalyzer {
             if matches!(child.kind(), "function_definition" | "class_definition") {
                 continue;
             }
-            if Self::python_count_writes(child, source, name, true) > 0 {
+            if Self::python_count_writes(child, source, name, true, PythonCountMode::Rhs) > 0 {
                 return true;
             }
         }
@@ -16519,7 +16570,7 @@ impl TreeSitterAnalyzer {
             if child.kind() == "wildcard_import" {
                 return false;
             }
-            if Self::python_count_writes(child, source, name, true) > 0 {
+            if Self::python_count_writes(child, source, name, true, PythonCountMode::Rhs) > 0 {
                 return false;
             }
         }
