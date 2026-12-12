@@ -33,6 +33,21 @@ pub use connection::{DatabaseManager, LoreIdState, LoreInsertOutcome};
 use anyhow::Result;
 use arrow::array::{Array, BooleanArray, RecordBatch, StringArray};
 
+fn file_versions_filter<T: AsRef<str>>(files: &[(T, T)]) -> String {
+    let mut hashes = Vec::new();
+    let mut versions = Vec::new();
+    for (path, hash) in files {
+        let hash = hash.as_ref().replace("'", "''");
+        hashes.push(format!("'{hash}'"));
+        versions.push(format!("'{hash}:{}'", path.as_ref().replace("'", "''")));
+    }
+    format!(
+        "git_file_hash IN ({}) AND (git_file_hash || ':' || file_path) IN ({})",
+        hashes.join(", "),
+        versions.join(", ")
+    )
+}
+
 /// Open a table while tolerating absence. A listed table with a missing
 /// manifest is corrupt, and a stray file at the table path can fail to open
 /// even though LanceDB omits it from the listing.
