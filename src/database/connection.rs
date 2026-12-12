@@ -10575,6 +10575,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regex_search_preserves_all_matches_and_shared_bodies() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        db.set_git_only(true);
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let expected = [
+            ("read_first", "shared body"),
+            ("read_second", "distinct body"),
+            ("read_third", "shared body"),
+        ];
+        let functions = expected.map(|(name, body)| {
+            let mut function = test_function(name, "a.c", &hash);
+            function.body = body.into();
+            function
+        });
+        db.insert_functions(functions.into()).await.unwrap();
+        let results = db
+            .search_functions_regex_git_aware("^read_", &revision)
+            .await
+            .unwrap();
+        let mut matches: Vec<_> = results
+            .iter()
+            .map(|function| (function.name.as_str(), function.body.as_str()))
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, expected);
+    }
+
+    #[tokio::test]
+    async fn function_search_preserves_method_metadata_without_relationships() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        db.set_git_only(true);
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let mut method = test_function("read_value", "a.c", &hash);
+        method.qualifier = Some("Widget".into());
+        method.method_qualifiers = Some("const &".into());
+        method.is_virtual = true;
+        method.types = Some(vec!["Widget".into()]);
+        db.insert_functions(vec![method.clone()]).await.unwrap();
+
+        for results in [
+            db.search_functions_fuzzy("read_val").await,
+            db.search_functions_fuzzy_git_aware("read_val", &revision)
+                .await,
+            db.search_functions_regex("^read_value$").await,
+            db.search_functions_regex_git_aware("^read_value$", &revision)
+                .await,
+        ] {
+            let results = results.unwrap();
+            assert_eq!(results.len(), 1);
+            let found = &results[0];
+            assert_eq!(found.body, method.body);
+            assert_eq!(found.qualifier, method.qualifier);
+            assert_eq!(found.method_qualifiers, method.method_qualifiers);
+            assert!(found.is_virtual);
+            assert!(found.calls.is_none() && found.types.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn function_listing_and_suggestions_use_revision_metadata_without_loading_bodies() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -11019,6 +11078,26 @@ mod tests {
         assert_eq!(chosen.function.file_path, arms_path);
         assert_eq!(chosen.function.guard.as_deref(), Some("defined(CONFIG_A)"));
         assert_eq!(chosen.others.len(), 3);
+        for search in [
+            db.search_functions_fuzzy_git_aware("pick", &revision).await,
+            db.search_functions_regex_git_aware("^pick$", &revision)
+                .await,
+        ] {
+            let mut found = search.unwrap();
+            found.sort_by_key(|row| (row.file_path.clone(), row.line_start));
+            let found_sites: Vec<_> = found
+                .iter()
+                .map(|row| {
+                    (
+                        row.file_path.as_str(),
+                        row.git_file_hash.as_str(),
+                        row.line_start,
+                        row.guard.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(found_sites, sites);
+        }
     }
 
     #[tokio::test]
