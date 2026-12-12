@@ -3319,6 +3319,23 @@ impl DatabaseManager {
         })
     }
 
+    fn merge_search_results<T>(
+        mut local: Vec<T>,
+        overlaid: &HashSet<String>,
+        indexed: Vec<T>,
+        path: impl Fn(&T) -> &str,
+    ) -> Vec<T> {
+        if overlaid.is_empty() {
+            return indexed;
+        }
+        local.extend(
+            indexed
+                .into_iter()
+                .filter(|row| !overlaid.contains(path(row))),
+        );
+        local
+    }
+
     fn workdir_dirty_count(&self, git_sha: &str) -> usize {
         self.with_workdir(git_sha, |w| w.dirty_file_count())
     }
@@ -4780,20 +4797,18 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
-        let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
-
-        let mut db_results = self
+        let (mut local, overlaid) = self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
+        local.retain(|ty| ty.kind != "typedef");
+        let indexed = self
             .search_manager
             .search_types_regex_git_aware(pattern, git_sha)
             .await?;
-
-        // Filter out DB results from dirty/deleted files, then prepend workdir matches
-        db_results.retain(|t| !overlaid.contains(&t.file_path));
-
-        let mut merged = workdir_matches;
-        merged.extend(db_results);
-        Ok(merged)
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |ty| &ty.file_path,
+        ))
     }
 
     /// Search typedefs using regex patterns on the name column without git awareness (non-git-aware)
@@ -4819,9 +4834,21 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
-        self.search_manager
+        let (types, overlaid) = self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
+        let local = types
+            .into_iter()
+            .filter_map(TypeInfo::into_typedef)
+            .collect();
+        let indexed = self
+            .search_manager
             .search_typedefs_regex_git_aware(pattern, git_sha)
-            .await
+            .await?;
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |alias| &alias.file_path,
+        ))
     }
 
     async fn store_functions(
@@ -4883,19 +4910,17 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
-        let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_functions_regex(pattern));
-
-        let mut db_results = self
+        let (local, overlaid) = self.search_workdir(git_sha, |w| w.find_functions_regex(pattern));
+        let indexed = self
             .search_manager
             .search_functions_regex_git_aware(pattern, git_sha)
             .await?;
-
-        db_results.retain(|f| !overlaid.contains(&f.file_path));
-
-        let mut merged = workdir_matches;
-        merged.extend(db_results);
-        Ok(merged)
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |function| &function.file_path,
+        ))
     }
 
     // Call relationship operations
@@ -10523,7 +10548,7 @@ mod tests {
         });
         db.insert_functions(functions.into()).await.unwrap();
         let results = db
-            .search_functions_regex_git_aware("^read_", &revision)
+            .search_functions_regex_git_aware("^READ_", &revision)
             .await
             .unwrap();
         let mut matches: Vec<_> = results
@@ -11283,6 +11308,45 @@ mod tests {
             .collect();
         db.insert_typedefs(aliases).await.unwrap();
         (dir, db, head, old)
+    }
+
+    #[tokio::test]
+    async fn regex_replaces_only_the_changed_headers_matches() {
+        let (dir, db, head, old) = typedef_checkout(&["a.h", "b.h", "c.h"]).await;
+        std::fs::write(
+            dir.path().join("a.h"),
+            "typedef long Size;\nstruct Count { int n; };\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("c.h")).unwrap();
+        let pattern = "^(count|SIZE)$";
+        let aliases = db
+            .search_typedefs_regex_git_aware(pattern, &head)
+            .await
+            .unwrap();
+        let rows: Vec<_> = aliases
+            .iter()
+            .map(|alias| {
+                (
+                    alias.name.as_str(),
+                    alias.file_path.as_str(),
+                    alias.underlying_type.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("Size", "a.h", "long"), ("Count", "b.h", "int")]);
+        let types = db
+            .search_types_regex_git_aware(pattern, &head)
+            .await
+            .unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].kind, "struct");
+        let original = db
+            .search_typedefs_regex_git_aware(pattern, &old)
+            .await
+            .unwrap();
+        assert_eq!(original.len(), 3);
+        assert!(original.iter().all(|alias| alias.name == "Count"));
     }
 
     #[tokio::test]
