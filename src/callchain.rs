@@ -1809,6 +1809,10 @@ pub async fn show_callers_to_writer_in(
                 } else {
                     let info_msg = format!("{} No functions call '{}'", "Info:".yellow(), name);
                     writeln!(writer, "{info_msg}")?;
+                    let note = crate::coverage::absence_note(db, git_sha).await;
+                    if !note.is_empty() {
+                        writeln!(writer, "{}", note.bright_black())?;
+                    }
                 }
                 if !boot_levels.is_empty() {
                     writeln!(
@@ -1905,6 +1909,10 @@ pub async fn show_callers_to_writer_in(
                 name
             );
             writeln!(writer, "{error_msg}")?;
+            let note = crate::coverage::absence_note(db, git_sha).await;
+            if !note.is_empty() {
+                writeln!(writer, "{}", note.bright_black())?;
+            }
         }
     }
 
@@ -2219,6 +2227,10 @@ pub async fn show_registrations_to_writer(
             "Info:".yellow(),
             name
         )?;
+        let note = crate::coverage::absence_note(db, git_sha).await;
+        if !note.is_empty() {
+            writeln!(writer, "{}", note.bright_black())?;
+        }
         return Ok(());
     }
 
@@ -2886,6 +2898,10 @@ pub async fn show_callees_to_writer_in(
                 name
             );
             writeln!(writer, "{error_msg}")?;
+            let note = crate::coverage::absence_note(db, git_sha).await;
+            if !note.is_empty() {
+                writeln!(writer, "{}", note.bright_black())?;
+            }
         }
     }
 

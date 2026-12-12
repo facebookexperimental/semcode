@@ -24,6 +24,7 @@ pub mod worktree;
 
 // Query functionality modules
 pub mod callchain;
+pub mod coverage;
 pub mod diffdump;
 pub mod display;
 pub mod lore_repack;
