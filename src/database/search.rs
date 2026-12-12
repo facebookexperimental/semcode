@@ -9,10 +9,10 @@ use lancedb::query::{ExecutableQuery, Query, QueryBase, Select};
 use lancedb::{DistanceType, Table};
 
 use crate::database::content::ContentStore;
-use crate::database::functions::FunctionStore;
+use crate::database::functions::{FunctionMetadata, FunctionStore};
 use crate::database::get_column;
 use crate::database::lore_date::LoreDateFilter;
-use crate::types::{FieldInfo, FunctionInfo, ParameterInfo, TypeInfo, TypedefInfo};
+use crate::types::{FieldInfo, FunctionInfo, TypeInfo, TypedefInfo};
 use crate::vectorizer::CodeVectorizer;
 use std::collections::HashMap;
 
@@ -44,12 +44,14 @@ pub struct SearchManager {
     connection: Connection,
     git_repo_path: String,
     content_store: ContentStore,
+    function_store: FunctionStore,
 }
 
 impl SearchManager {
     pub fn new(connection: Connection, git_repo_path: String) -> Self {
         let content_store = ContentStore::new(connection.clone());
         Self {
+            function_store: FunctionStore::new(connection.clone()),
             connection,
             git_repo_path,
             content_store,
@@ -137,165 +139,90 @@ impl SearchManager {
                 .await?
         };
 
-        let mut functions = Vec::new();
-        for batch in &results {
-            let name_array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let git_hash_array = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-            let line_start_array = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let line_end_array = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let return_type_array = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let parameters_array = batch
-                .column(6)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let body_hash_array = batch
-                .column(7)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-
-            // The arm a definition sits under and the entity owning it; read
-            // by name, since they are the last columns and older batches may
-            // not have them.
-            let guard_array = batch
-                .column_by_name("guard")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            let qualifier_array = batch
-                .column_by_name("qualifier")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            for i in 0..batch.num_rows() {
-                let parameters: Vec<ParameterInfo> =
-                    serde_json::from_str(parameters_array.value(i))?;
-
-                // Get function body from content table using hash (if not null)
-                let body = if body_hash_array.is_null(i) {
-                    String::new()
-                } else {
-                    let body_hash = body_hash_array.value(i);
-                    match self.content_store.get_content(body_hash).await? {
-                        Some(content) => content,
-                        None => {
-                            tracing::warn!("Body content not found for hash: {}", body_hash);
-                            String::new() // Fallback to empty body if content not found
-                        }
-                    }
-                };
-
-                functions.push(FunctionInfo {
-                    name: name_array.value(i).to_string(),
-                    file_path: file_path_array.value(i).to_string(),
-                    git_file_hash: git_hash_array.value(i).to_string(),
-                    line_start: line_start_array.value(i) as u32,
-                    line_end: line_end_array.value(i) as u32,
-                    return_type: return_type_array.value(i).to_string(),
-                    parameters,
-                    body,
-                    calls: None, // Not populated in search results
-                    types: None, // Not populated in search results
-                    guard: guard_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|guard| !guard.is_empty()),
-                    qualifier: qualifier_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|qualifier| !qualifier.is_empty()),
-                    is_static: crate::database::bool_column(batch, i, "is_static"),
-                    is_virtual: false,
-                    method_qualifiers: None,
-                });
-            }
-        }
-
-        Ok(functions)
+        let mut metadata = Vec::new();
+        self.collect_functions(&results, None, &mut metadata)?;
+        self.function_store.load_function_bodies(metadata).await
     }
 
-    /// Find candidate paths with exact match priority and resolve them at the revision.
-    async fn fuzzy_function_file_hashes(
+    fn collect_functions(
+        &self,
+        batches: &[arrow::array::RecordBatch],
+        regex: Option<&regex::Regex>,
+        metadata: &mut Vec<FunctionMetadata>,
+    ) -> Result<()> {
+        for batch in batches {
+            let names = get_column::<StringArray>(batch, "name")?;
+            for row in 0..batch.num_rows() {
+                if regex.is_some_and(|pattern| !pattern.is_match(names.value(row))) {
+                    continue;
+                }
+                metadata.push(self.function_store.search_metadata(batch, row)?);
+            }
+        }
+        Ok(())
+    }
+
+    async fn candidate_files(
+        &self,
+        query: Query,
+        fallback: Option<Query>,
+        git_sha: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut paths = std::collections::HashSet::new();
+        for query in std::iter::once(query).chain(fallback) {
+            let mut batches = query
+                .select(Select::columns(&["file_path"]))
+                .execute()
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                let column = get_column::<StringArray>(&batch, "file_path")?;
+                for path in column.iter().flatten() {
+                    paths.insert(path.to_owned());
+                }
+            }
+            if !paths.is_empty() {
+                break;
+            }
+        }
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        Ok(self
+            .resolve_git_file_hashes(&paths, git_sha)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
+    async fn fuzzy_files(
         &self,
         table: &Table,
         escaped_pattern: &str,
+        kind_filter: &str,
         git_sha: &str,
-    ) -> Result<Vec<String>> {
-        let paths = table
-            .query()
-            .select(Select::columns(&["file_path"]))
-            .limit(1000); // Allow more candidates before revision filtering.
-
-        // First try exact match
-        let exact_results = paths
+    ) -> Result<Vec<(String, String)>> {
+        let paths = table.query().limit(1000);
+        let exact = paths
             .clone()
-            .only_if(format!("name = '{escaped_pattern}'"))
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            paths
-                .only_if(format!("name LIKE '%{escaped_pattern}%'"))
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = get_column::<StringArray>(batch, "file_path")?;
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-        Ok(resolved_hashes.into_values().collect())
+            .only_if(format!("name = '{escaped_pattern}'{kind_filter}"));
+        let fuzzy = paths.only_if(format!("name LIKE '%{escaped_pattern}%'{kind_filter}"));
+        self.candidate_files(exact, Some(fuzzy), git_sha).await
     }
 
-    fn fuzzy_functions_at_hashes(table: &Table, hashes: &[String], escaped_pattern: &str) -> Query {
-        let hash_conditions: Vec<_> = hashes
-            .iter()
-            .map(|hash| format!("git_file_hash = '{hash}'"))
-            .collect();
-        let filter = format!(
-            "({}) AND name LIKE '%{escaped_pattern}%'",
-            hash_conditions.join(" OR ")
-        );
-        table.query().only_if(filter).limit(100)
+    fn fuzzy_at_revision(
+        table: &Table,
+        files: &[(String, String)],
+        escaped_pattern: &str,
+        kind_filter: &str,
+    ) -> Query {
+        let filter = super::file_versions_filter(files);
+        table
+            .query()
+            .only_if(format!(
+                "{filter} AND name LIKE '%{escaped_pattern}%'{kind_filter}"
+            ))
+            .limit(100)
     }
 
     pub(crate) async fn list_function_locations(
@@ -305,13 +232,13 @@ impl SearchManager {
     ) -> Result<Vec<FunctionLocation>> {
         let table = self.connection.open_table("functions").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-        let git_hashes = self
-            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
             .await?;
         let mut locations = Vec::new();
 
-        for chunk in git_hashes.chunks(100) {
-            let mut batches = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
+        for chunk in files.chunks(100) {
+            let mut batches = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
                 .select(Select::columns(&["name", "file_path", "line_start"]))
                 .execute()
                 .await?;
@@ -341,114 +268,22 @@ impl SearchManager {
     ) -> Result<Vec<FunctionInfo>> {
         let table = self.connection.open_table("functions").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-        let git_hashes = self
-            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
             .await?;
-        let mut functions = Vec::new();
+        let mut metadata = Vec::new();
 
         // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let results = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?;
 
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_start_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let line_end_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let return_type_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let parameters_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let body_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-
-                // The arm a definition sits under and the entity owning it; read
-                // by name, since they are the last columns and older batches may
-                // not have them.
-                let guard_array = batch
-                    .column_by_name("guard")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                let qualifier_array = batch
-                    .column_by_name("qualifier")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                for i in 0..batch.num_rows() {
-                    let parameters: Vec<ParameterInfo> =
-                        serde_json::from_str(parameters_array.value(i))?;
-
-                    // Get function body from content table using hash (if not null)
-                    let body = if body_hash_array.is_null(i) {
-                        String::new()
-                    } else {
-                        let body_hash = body_hash_array.value(i);
-                        match self.content_store.get_content(body_hash).await? {
-                            Some(content) => content,
-                            None => {
-                                tracing::warn!("Body content not found for hash: {}", body_hash);
-                                String::new() // Fallback to empty body if content not found
-                            }
-                        }
-                    };
-
-                    functions.push(FunctionInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_start_array.value(i) as u32,
-                        line_end: line_end_array.value(i) as u32,
-                        return_type: return_type_array.value(i).to_string(),
-                        parameters,
-                        body,
-                        calls: None, // Not populated in search results
-                        types: None, // Not populated in search results
-                        guard: guard_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|guard| !guard.is_empty()),
-                        qualifier: qualifier_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|qualifier| !qualifier.is_empty()),
-                        is_static: crate::database::bool_column(batch, i, "is_static"),
-                        is_virtual: false,
-                        method_qualifiers: None,
-                    });
-                }
-            }
+            self.collect_functions(&results, None, &mut metadata)?;
         }
-
-        Ok(functions)
+        self.function_store.load_function_bodies(metadata).await
     }
 
     pub async fn search_types_fuzzy(&self, pattern: &str) -> Result<Vec<TypeInfo>> {
@@ -557,97 +392,15 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
-        // Phase 1: Search by name to get file paths
         let table = self.connection.open_table("types").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-
-        // First try exact match
-        let exact_results = table
-            .query()
-            .only_if(format!("name = '{escaped_pattern}'"))
-            .limit(1000)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let kind_filter = "";
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
             .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            table
-                .query()
-                .only_if(format!("name LIKE '%{escaped_pattern}%'"))
-                .limit(1000)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2: Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 3: Query with specific git_file_hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        self.search_types_by_git_hashes(&hash_values, Some(&escaped_pattern), None)
-            .await
-    }
-
-    /// Helper function to search types by git_file_hashes with optional filters
-    async fn search_types_by_git_hashes(
-        &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-        kind_filter: Option<&str>,
-    ) -> Result<Vec<TypeInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
         let mut types = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = hash_conditions.join(" OR ");
-
-            if let Some(pattern) = name_filter {
-                filter = format!("({filter}) AND name LIKE '%{pattern}%'");
-            }
-
-            if let Some(kind) = kind_filter {
-                filter = format!("({}) AND kind = '{}'", filter, kind.replace("'", "''"));
-            }
-
-            let results = table
-                .query()
-                .only_if(filter)
-                .limit(100)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -919,95 +672,15 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
-        // Phase 1: Search by name to get file paths
         let table = self.connection.open_table("types").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-
-        // First try exact match
-        let exact_results = table
-            .query()
-            .only_if(format!("name = '{escaped_pattern}' AND kind = 'typedef'"))
-            .limit(1000)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let kind_filter = " AND kind = 'typedef'";
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
             .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            table
-                .query()
-                .only_if(format!(
-                    "name LIKE '%{escaped_pattern}%' AND kind = 'typedef'"
-                ))
-                .limit(1000)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2: Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 3: Query with specific git_file_hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        self.search_typedefs_by_git_hashes(&hash_values, Some(&escaped_pattern))
-            .await
-    }
-
-    /// Git-aware macro search: two-phase resolution with exact match priority
-    /// Helper function to search typedefs by git_file_hashes with optional name filter
-    async fn search_typedefs_by_git_hashes(
-        &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-    ) -> Result<Vec<TypedefInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
         let mut typedefs = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = format!("({}) AND kind = 'typedef'", hash_conditions.join(" OR "));
-
-            if let Some(pattern) = name_filter {
-                filter = format!("{filter} AND name LIKE '%{pattern}%'");
-            }
-
-            let results = table
-                .query()
-                .only_if(filter)
-                .limit(100)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1180,60 +853,15 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regexp_like
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         let mut types = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let hash_filter = hash_conditions.join(" OR ");
-            let filter = hash_filter; // Just use git hash filter
-
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1429,60 +1057,15 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regexp_like for typedefs
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         let mut typedefs = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let hash_filter = hash_conditions.join(" OR ");
-            let filter = hash_filter; // Just use git hash filter
-
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1586,110 +1169,9 @@ impl SearchManager {
             Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
         };
 
-        let mut functions = Vec::new();
-        for batch in &results {
-            let name_array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let git_hash_array = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-            let line_start_array = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let line_end_array = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let return_type_array = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let parameters_array = batch
-                .column(6)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let body_hash_array = batch
-                .column(7)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-
-            // The arm a definition sits under and the entity owning it; read
-            // by name, since they are the last columns and older batches may
-            // not have them.
-            let guard_array = batch
-                .column_by_name("guard")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            let qualifier_array = batch
-                .column_by_name("qualifier")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            for i in 0..batch.num_rows() {
-                let name = name_array.value(i);
-
-                if !regex.is_match(name) {
-                    continue;
-                }
-
-                let parameters: Vec<ParameterInfo> =
-                    serde_json::from_str(parameters_array.value(i))?;
-
-                // Get function body from content table using hash (if not null)
-                let body = if body_hash_array.is_null(i) {
-                    String::new()
-                } else {
-                    let body_hash = body_hash_array.value(i);
-                    match self.content_store.get_content(body_hash).await? {
-                        Some(content) => content,
-                        None => {
-                            tracing::warn!(
-                                "Body content not found for hash: {}",
-                                body_hash.to_string()
-                            );
-                            String::new() // Fallback to empty body if content not found
-                        }
-                    }
-                };
-
-                functions.push(FunctionInfo {
-                    name: name.to_string(),
-                    file_path: file_path_array.value(i).to_string(),
-                    git_file_hash: git_hash_array.value(i).to_string(),
-                    line_start: line_start_array.value(i) as u32,
-                    line_end: line_end_array.value(i) as u32,
-                    return_type: return_type_array.value(i).to_string(),
-                    parameters,
-                    body,
-                    calls: None, // Not populated in search results
-                    types: None, // Not populated in search results
-                    guard: guard_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|guard| !guard.is_empty()),
-                    qualifier: qualifier_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|qualifier| !qualifier.is_empty()),
-                    is_static: crate::database::bool_column(batch, i, "is_static"),
-                    is_virtual: false,
-                    method_qualifiers: None,
-                });
-            }
-        }
-
-        Ok(functions)
+        let mut metadata = Vec::new();
+        self.collect_functions(&results, Some(&regex), &mut metadata)?;
+        self.function_store.load_function_bodies(metadata).await
     }
 
     /// Search functions using regex patterns on the name column (git-aware)
@@ -1702,47 +1184,9 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regex filtering in code
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         // Apply regex matching in code
         let regex = match regex::RegexBuilder::new(pattern)
@@ -1753,126 +1197,19 @@ impl SearchManager {
             Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
         };
 
-        let mut functions = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let filter = hash_conditions.join(" OR ");
-
+        let mut metadata = Vec::new();
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
                 .await?;
 
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_start_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let line_end_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let return_type_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let parameters_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let body_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-
-                // The arm a definition sits under and the entity owning it; read
-                // by name, since they are the last columns and older batches may
-                // not have them.
-                let guard_array = batch
-                    .column_by_name("guard")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                let qualifier_array = batch
-                    .column_by_name("qualifier")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                for i in 0..batch.num_rows() {
-                    let name = name_array.value(i);
-
-                    if !regex.is_match(name) {
-                        continue;
-                    }
-
-                    let parameters: Vec<ParameterInfo> =
-                        serde_json::from_str(parameters_array.value(i))?;
-
-                    // Get function body from content table using hash (if not null)
-                    let body = if body_hash_array.is_null(i) {
-                        String::new()
-                    } else {
-                        let body_hash = body_hash_array.value(i);
-                        match self.content_store.get_content(body_hash).await? {
-                            Some(content) => content,
-                            None => {
-                                tracing::warn!(
-                                    "Body content not found for hash: {}",
-                                    body_hash.to_string()
-                                );
-                                String::new() // Fallback to empty body if content not found
-                            }
-                        }
-                    };
-
-                    functions.push(FunctionInfo {
-                        name: name.to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_start_array.value(i) as u32,
-                        line_end: line_end_array.value(i) as u32,
-                        return_type: return_type_array.value(i).to_string(),
-                        parameters,
-                        body,
-                        calls: None,
-                        types: None,
-                        guard: guard_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|guard| !guard.is_empty()),
-                        qualifier: qualifier_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|qualifier| !qualifier.is_empty()),
-                        is_static: crate::database::bool_column(batch, i, "is_static"),
-                        is_virtual: false,
-                        method_qualifiers: None,
-                    });
-                }
-            }
+            self.collect_functions(&results, Some(&regex), &mut metadata)?;
         }
-
-        Ok(functions)
+        self.function_store.load_function_bodies(metadata).await
     }
 }
 
