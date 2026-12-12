@@ -15,7 +15,9 @@ use crate::database::branches::IndexedBranchStore;
 use crate::database::functions::FunctionStore;
 use crate::database::lore_date::LoreDateFilter;
 use crate::database::schema::SchemaManager;
-use crate::database::search::{FunctionLocation, SearchManager, VectorSearchManager};
+use crate::database::search::{
+    FunctionLocation, FuzzyScope, SearchManager, VectorSearchManager, FUZZY_LIMIT,
+};
 use crate::database::symbol_filename::SymbolFilenameStore;
 use crate::database::type_references::{
     ReferrerKind, TypeReferenceStore, TABLE as TYPE_REFERENCES_TABLE,
@@ -3336,6 +3338,56 @@ impl DatabaseManager {
         local
     }
 
+    fn fuzzy_workdir<T, R>(
+        &self,
+        git_sha: &str,
+        pattern: &str,
+        rows: impl FnOnce(&WorkdirIndex) -> Vec<&T>,
+        name: impl Fn(&T) -> &str,
+        project: impl Fn(&T) -> R,
+    ) -> Result<FuzzyScope<R>> {
+        self.with_workdir(git_sha, |workdir| {
+            let mut rows = rows(workdir);
+            if rows.len() > FUZZY_LIMIT {
+                rows.sort_unstable_by(|left, right| name(left).cmp(name(right)));
+            }
+            let local_exact = rows.iter().any(|row| name(row) == pattern);
+            let local = if local_exact {
+                rows.into_iter()
+                    .filter(|row| name(row) == pattern)
+                    .take(FUZZY_LIMIT)
+                    .map(project)
+                    .collect()
+            } else if rows.is_empty() {
+                Vec::new()
+            } else {
+                let names = StringArray::from_iter_values(rows.iter().map(|row| name(row)));
+                let like = StringArray::new_scalar(format!("%{pattern}%"));
+                let mask = match arrow::compute::kernels::comparison::like(&names, &like) {
+                    Ok(mask) => mask,
+                    Err(error) => return Some(Err(error.into())),
+                };
+                mask.values()
+                    .set_indices()
+                    .take(FUZZY_LIMIT)
+                    .map(|index| project(rows[index]))
+                    .collect()
+            };
+            Some(Ok(FuzzyScope {
+                local,
+                local_exact,
+                overlaid: workdir.overlaid_paths(),
+            }))
+        })
+        .unwrap_or_else(|| {
+            Ok(FuzzyScope {
+                local: Vec::new(),
+                local_exact: false,
+                overlaid: HashSet::new(),
+            })
+        })
+    }
+
     fn workdir_dirty_count(&self, git_sha: &str) -> usize {
         self.with_workdir(git_sha, |w| w.dirty_file_count())
     }
@@ -4310,8 +4362,19 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| workdir.all_functions_iter().collect(),
+            |function| &function.name,
+            |function| FunctionInfo {
+                calls: None,
+                types: None,
+                ..function.clone()
+            },
+        )?;
         self.search_manager
-            .search_functions_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_functions(pattern, git_sha, scope)
             .await
     }
 
@@ -4320,8 +4383,19 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionLocation>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| workdir.all_functions_iter().collect(),
+            |function| &function.name,
+            |function| FunctionLocation {
+                name: function.name.clone(),
+                file_path: function.file_path.clone(),
+                line_start: function.line_start,
+            },
+        )?;
         self.search_manager
-            .list_function_locations(pattern, git_sha)
+            .list_function_locations(pattern, git_sha, scope)
             .await
     }
 
@@ -4626,8 +4700,23 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| {
+                workdir
+                    .all_types_iter()
+                    .filter(|ty| ty.kind != "typedef")
+                    .collect()
+            },
+            |ty| &ty.name,
+            |ty| TypeInfo {
+                types: None,
+                ..ty.clone()
+            },
+        )?;
         self.search_manager
-            .search_types_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_types(pattern, git_sha, scope, " AND kind != 'typedef'")
             .await
     }
 
@@ -4765,8 +4854,20 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| {
+                workdir
+                    .all_types_iter()
+                    .filter(|ty| ty.kind == "typedef")
+                    .collect()
+            },
+            |ty| &ty.name,
+            Clone::clone,
+        )?;
         self.search_manager
-            .search_typedefs_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_typedefs(pattern, git_sha, scope)
             .await
     }
 
@@ -10679,11 +10780,59 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
         let output = anstream::adapter::strip_str(&output).to_string();
         assert!(output.contains("Did you mean:"), "{output}");
-        assert!(output.contains("func --git listing_match ("), "{output}");
         assert!(
-            output.contains("func --git listing_match_extra ("),
+            output.contains(&format!("func --git {second} listing_match\n")),
             "{output}"
         );
+        assert!(
+            output.contains(&format!("func --git {second} listing_match_extra\n")),
+            "{output}"
+        );
+
+        db.set_git_only(false);
+        std::fs::write(
+            repo.join("a.c"),
+            "int listing_renamed(void) { return 42; }\n",
+        )
+        .unwrap();
+        db.note_repl_command();
+        let partial = db
+            .list_function_locations("listing_match", &second)
+            .await
+            .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].name, "listing_match_extra");
+        let locations = db
+            .list_function_locations(suggestion_pattern, &second)
+            .await
+            .unwrap();
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].name, "listing_renamed");
+        assert_eq!(locations[0].line_start, 1);
+        assert_eq!(locations[1].name, "listing_match_extra");
+        let renamed = db
+            .search_functions_fuzzy_git_aware("listing_renamed", &second)
+            .await
+            .unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert!(renamed[0].body.contains("return 42"));
+        let mut output = Vec::new();
+        crate::search::query_function_or_macro_to_writer_verbose(
+            &db,
+            suggestion_pattern,
+            &second,
+            &mut output,
+            false,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        assert!(
+            output.contains(&format!("func --git {second} listing_renamed\n")),
+            "{output}"
+        );
+        assert!(!output.contains(" listing_match\n"), "{output}");
     }
 
     #[tokio::test]
@@ -11308,6 +11457,101 @@ mod tests {
             .collect();
         db.insert_typedefs(aliases).await.unwrap();
         (dir, db, head, old)
+    }
+
+    #[tokio::test]
+    async fn fuzzy_limit_counts_visible_results_across_local_and_indexed_files() {
+        let (repo, db, head, _) = overlay_checkout_fixture().await;
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let mut functions: Vec<_> = (0..1000)
+            .map(|version| test_function("visible", "a.c", &format!("{version:040x}")))
+            .collect();
+        functions.push(test_function("visible", "a.c", &hash));
+        functions
+            .extend((0..101).map(|index| test_function(&format!("visible_{index}"), "a.c", &hash)));
+        db.function_store.insert_batch(functions).await.unwrap();
+        let local = repo.path().join("local.c");
+        std::fs::write(&local, "int visible_local(void) { return 1; }\n").unwrap();
+        git(repo.path(), &["add", "local.c"]);
+        let exact = db.list_function_locations("visible", &head).await.unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].name, "visible");
+        let partial = db.list_function_locations("vis", &head).await.unwrap();
+        assert_eq!(partial.len(), 100);
+        assert_eq!(partial[0].name, "visible_local");
+        assert!(partial[1..].iter().all(|row| row.file_path == "a.c"));
+
+        std::fs::write(
+            local,
+            "int vis(void) { return 2; }\nint visible(void) { return 3; }\n",
+        )
+        .unwrap();
+        db.note_repl_command();
+        let only_local = db.list_function_locations("vis", &head).await.unwrap();
+        assert_eq!(only_local.len(), 1);
+        assert_eq!(only_local[0].name, "vis");
+        let both = db.list_function_locations("visible", &head).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|row| row.name == "visible"));
+        assert_eq!(both[0].file_path, "local.c");
+        assert_eq!(both[1].file_path, "a.c");
+    }
+
+    #[tokio::test]
+    async fn fuzzy_search_prefers_visible_exact_matches() {
+        let (dir, db, head, old) = typedef_checkout(&["a.h", "b.h"]).await;
+        std::fs::write(
+            dir.path().join("a.h"),
+            "typedef long CountLocal;\nstruct CountStruct { int n; };\n",
+        )
+        .unwrap();
+        let exact = db
+            .search_typedefs_fuzzy_git_aware("Count", &head)
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].file_path, "b.h");
+        let aliases = db
+            .search_typedefs_fuzzy_git_aware("Cou%", &head)
+            .await
+            .unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].name, "CountLocal");
+        assert_eq!(aliases[0].underlying_type, "long");
+        assert_eq!(aliases[1].name, "Count");
+        let types = db
+            .search_types_fuzzy_git_aware("Cou%", &head)
+            .await
+            .unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].name, "CountStruct");
+        let mut output = Vec::new();
+        crate::search::query_type_or_typedef_to_writer(&db, "Cou%", &head, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        for name in ["CountStruct", "CountLocal", "Count"] {
+            assert!(
+                output.contains(&format!("type --git {head} {name}\n")),
+                "{output}"
+            );
+        }
+
+        std::fs::remove_file(dir.path().join("b.h")).unwrap();
+        db.note_repl_command();
+        let partial = db
+            .search_typedefs_fuzzy_git_aware("Count", &head)
+            .await
+            .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].name, "CountLocal");
+        let original = db
+            .search_typedefs_fuzzy_git_aware("Count", &old)
+            .await
+            .unwrap();
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().all(|alias| alias.name == "Count"));
     }
 
     #[tokio::test]

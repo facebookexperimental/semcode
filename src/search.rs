@@ -1391,10 +1391,10 @@ async fn query_function_or_macro_to_writer_with_options(
                         for func in func_suggestions.iter().take(3) {
                             writeln!(
                                 writer,
-                                "  - {} {} (function at git SHA {})",
+                                "  - {} {} {}",
                                 "func --git".yellow(),
-                                func.name,
-                                git_sha.yellow()
+                                git_sha.yellow(),
+                                func.name
                             )?;
                         }
                     }
@@ -1554,20 +1554,19 @@ pub async fn query_type_or_typedef_to_writer(
                     for typ in type_suggestions.iter().take(3) {
                         writeln!(
                             writer,
-                            "  - {} {} {} (at git SHA {})",
+                            "  - {} {} {}",
                             "type --git".yellow(),
-                            typ.kind,
-                            typ.name,
-                            git_sha.yellow()
+                            git_sha.yellow(),
+                            typ.name
                         )?;
                     }
                     for typedef in typedef_suggestions.iter().take(3) {
                         writeln!(
                             writer,
-                            "  - {} {} (at git SHA {})",
-                            "typedef --git".yellow(),
-                            typedef.name,
-                            git_sha.yellow()
+                            "  - {} {} {}",
+                            "type --git".yellow(),
+                            git_sha.yellow(),
+                            typedef.name
                         )?;
                     }
                 }
