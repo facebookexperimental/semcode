@@ -9110,12 +9110,9 @@ fn fd_param_rows_hide_alias() {
 
 /// Class-name param controls: defaults and annotations read the class but
 /// bind nothing, and a nested scope's parameters bind there, not
-/// here. Stay triple. Killers M-r4-params-defaults (whole-subtree
-/// read) turn the default and annotation rows bare, and
-/// M-params-defaults (shared helper) turns them bare too. (A nested
-/// def in first position still bares: the seed is pre-existing;
-/// F-d's new arms and parameter forms widen what reaches it. Every
-/// row here keeps a statement ahead of it.)
+/// here. Stay triple. Without the whole-subtree default read the default and
+/// annotation rows file bare, and weakened shared-helper default handling files
+/// them bare too.
 #[test]
 fn fd_param_controls() {
     let mut failed = Vec::new();
@@ -9140,24 +9137,40 @@ fn fd_param_controls() {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
-/// F-d cost: a nested function written first in the body is checked
-/// as if it enclosed the alias, so its own parameters and
-/// with-targets can drop a valid edge — neither g-local binding
-/// touches f's C1. Both rows assert BARE as a declared loss; a later
-/// seed fix flips them visibly. Killers M-r4-params (first row) and
-/// M-r4-with (second row) turn them triple.
+/// Seed recovery: the walk seeds at the alias assignment, so a
+/// nested function written first in the body no longer reads as the
+/// enclosing scope — its parameters and binder targets bind there,
+/// not here. All four rows prove. With the old block-start seed restored, every
+/// row files bare.
 #[test]
-fn fd_nested_first_position_cost() {
+fn fd_nested_first_position_pins() {
     let mut failed = Vec::new();
     for (label, tail, caller) in [
-        ("def-param", "def f():\n    def g(C1=None):\n        pass\n    A = C1\n    A()\n", "f"),
-        ("nested-with", "def f(cm):\n    def g():\n        with cm as C1:\n            pass\n    A = C1\n    A()\n", "f"),
+        ("def-param", "def f():\n    def g(Widget=None):\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("nested-with", "def f(cm):\n    def g():\n        with cm as Widget:\n            pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("def-plain", "def f():\n    def g(Widget):\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("def-assign", "def f():\n    def g():\n        Widget = 1\n    Alias = Widget\n    Alias()\n", "f"),
     ] {
         let functions = functions_of_py(&alias_src(tail));
         let got = calls_of(&functions, caller);
-        if got != [plain("Alias")] {
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
             failed.push((label, format!("{got:?}")));
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Seed outward step: where the capture function itself is the first
+/// statement of an outer function that binds the class, the outward
+/// walk still vetoes. Stays bare. With the direct-identifier recognizer it files
+/// triple; it stays bare under the old seed, which only moves it.
+#[test]
+fn fd_nested_outward_first_stays_bare() {
+    expect_calls(
+        &alias_src(
+            "def outer(Widget=None):\n    def f():\n        Alias = Widget\n        Alias()\n    return f\n",
+        ),
+        "f",
+        &[plain("Alias")],
+    );
 }

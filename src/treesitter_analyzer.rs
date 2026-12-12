@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 16;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 17;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -16279,7 +16279,12 @@ impl TreeSitterAnalyzer {
         if scope_body.id() == root.id() {
             return false;
         }
-        let mut func = Self::python_function_at(root, scope_body.start_byte());
+        // Seed the walk at the alias assignment: a body block starts
+        // at its first statement, so seeding at the block start can
+        // land inside a nested definition instead of the capture
+        // scope. The assignment always sits in the capture scope
+        // itself (nested scopes prune in scope_assign).
+        let mut func = Self::python_function_at(root, cap_at);
         while let Some(node) = func {
             let body = node.child_by_field_name("body");
             if let Some(body) = body {
