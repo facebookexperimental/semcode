@@ -9,10 +9,10 @@ use lancedb::query::{ExecutableQuery, Query, QueryBase, Select};
 use lancedb::{DistanceType, Table};
 
 use crate::database::content::ContentStore;
-use crate::database::functions::FunctionStore;
+use crate::database::functions::{FunctionMetadata, FunctionStore};
 use crate::database::get_column;
 use crate::database::lore_date::LoreDateFilter;
-use crate::types::{FieldInfo, FunctionInfo, ParameterInfo, TypeInfo, TypedefInfo};
+use crate::types::{FieldInfo, FunctionInfo, TypeInfo, TypedefInfo};
 use crate::vectorizer::CodeVectorizer;
 use std::collections::HashMap;
 
@@ -44,12 +44,14 @@ pub struct SearchManager {
     connection: Connection,
     git_repo_path: String,
     content_store: ContentStore,
+    function_store: FunctionStore,
 }
 
 impl SearchManager {
     pub fn new(connection: Connection, git_repo_path: String) -> Self {
         let content_store = ContentStore::new(connection.clone());
         Self {
+            function_store: FunctionStore::new(connection.clone()),
             connection,
             git_repo_path,
             content_store,
@@ -137,101 +139,27 @@ impl SearchManager {
                 .await?
         };
 
-        let mut functions = Vec::new();
-        for batch in &results {
-            let name_array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let git_hash_array = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-            let line_start_array = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let line_end_array = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let return_type_array = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let parameters_array = batch
-                .column(6)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let body_hash_array = batch
-                .column(7)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
+        let mut metadata = Vec::new();
+        self.collect_functions(&results, None, &mut metadata)?;
+        self.function_store.load_function_bodies(metadata).await
+    }
 
-            // The arm a definition sits under and the entity owning it; read
-            // by name, since they are the last columns and older batches may
-            // not have them.
-            let guard_array = batch
-                .column_by_name("guard")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            let qualifier_array = batch
-                .column_by_name("qualifier")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            for i in 0..batch.num_rows() {
-                let parameters: Vec<ParameterInfo> =
-                    serde_json::from_str(parameters_array.value(i))?;
-
-                // Get function body from content table using hash (if not null)
-                let body = if body_hash_array.is_null(i) {
-                    String::new()
-                } else {
-                    let body_hash = body_hash_array.value(i);
-                    match self.content_store.get_content(body_hash).await? {
-                        Some(content) => content,
-                        None => {
-                            tracing::warn!("Body content not found for hash: {}", body_hash);
-                            String::new() // Fallback to empty body if content not found
-                        }
-                    }
-                };
-
-                functions.push(FunctionInfo {
-                    name: name_array.value(i).to_string(),
-                    file_path: file_path_array.value(i).to_string(),
-                    git_file_hash: git_hash_array.value(i).to_string(),
-                    line_start: line_start_array.value(i) as u32,
-                    line_end: line_end_array.value(i) as u32,
-                    return_type: return_type_array.value(i).to_string(),
-                    parameters,
-                    body,
-                    calls: None, // Not populated in search results
-                    types: None, // Not populated in search results
-                    guard: guard_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|guard| !guard.is_empty()),
-                    qualifier: qualifier_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|qualifier| !qualifier.is_empty()),
-                    is_static: crate::database::bool_column(batch, i, "is_static"),
-                    is_virtual: false,
-                    method_qualifiers: None,
-                });
+    fn collect_functions(
+        &self,
+        batches: &[arrow::array::RecordBatch],
+        regex: Option<&regex::Regex>,
+        metadata: &mut Vec<FunctionMetadata>,
+    ) -> Result<()> {
+        for batch in batches {
+            let names = get_column::<StringArray>(batch, "name")?;
+            for row in 0..batch.num_rows() {
+                if regex.is_some_and(|pattern| !pattern.is_match(names.value(row))) {
+                    continue;
+                }
+                metadata.push(self.function_store.search_metadata(batch, row)?);
             }
         }
-
-        Ok(functions)
+        Ok(())
     }
 
     /// Find candidate paths with exact match priority and resolve them at the revision.
@@ -344,7 +272,7 @@ impl SearchManager {
         let git_hashes = self
             .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
             .await?;
-        let mut functions = Vec::new();
+        let mut metadata = Vec::new();
 
         // Process in chunks to avoid query size limits
         for chunk in git_hashes.chunks(100) {
@@ -354,101 +282,9 @@ impl SearchManager {
                 .try_collect::<Vec<_>>()
                 .await?;
 
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_start_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let line_end_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let return_type_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let parameters_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let body_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-
-                // The arm a definition sits under and the entity owning it; read
-                // by name, since they are the last columns and older batches may
-                // not have them.
-                let guard_array = batch
-                    .column_by_name("guard")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                let qualifier_array = batch
-                    .column_by_name("qualifier")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                for i in 0..batch.num_rows() {
-                    let parameters: Vec<ParameterInfo> =
-                        serde_json::from_str(parameters_array.value(i))?;
-
-                    // Get function body from content table using hash (if not null)
-                    let body = if body_hash_array.is_null(i) {
-                        String::new()
-                    } else {
-                        let body_hash = body_hash_array.value(i);
-                        match self.content_store.get_content(body_hash).await? {
-                            Some(content) => content,
-                            None => {
-                                tracing::warn!("Body content not found for hash: {}", body_hash);
-                                String::new() // Fallback to empty body if content not found
-                            }
-                        }
-                    };
-
-                    functions.push(FunctionInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_start_array.value(i) as u32,
-                        line_end: line_end_array.value(i) as u32,
-                        return_type: return_type_array.value(i).to_string(),
-                        parameters,
-                        body,
-                        calls: None, // Not populated in search results
-                        types: None, // Not populated in search results
-                        guard: guard_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|guard| !guard.is_empty()),
-                        qualifier: qualifier_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|qualifier| !qualifier.is_empty()),
-                        is_static: crate::database::bool_column(batch, i, "is_static"),
-                        is_virtual: false,
-                        method_qualifiers: None,
-                    });
-                }
-            }
+            self.collect_functions(&results, None, &mut metadata)?;
         }
-
-        Ok(functions)
+        self.function_store.load_function_bodies(metadata).await
     }
 
     pub async fn search_types_fuzzy(&self, pattern: &str) -> Result<Vec<TypeInfo>> {
@@ -1586,110 +1422,9 @@ impl SearchManager {
             Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
         };
 
-        let mut functions = Vec::new();
-        for batch in &results {
-            let name_array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let git_hash_array = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-            let line_start_array = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let line_end_array = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<arrow::array::Int64Array>()
-                .unwrap();
-            let return_type_array = batch
-                .column(5)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let parameters_array = batch
-                .column(6)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let body_hash_array = batch
-                .column(7)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .unwrap();
-
-            // The arm a definition sits under and the entity owning it; read
-            // by name, since they are the last columns and older batches may
-            // not have them.
-            let guard_array = batch
-                .column_by_name("guard")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            let qualifier_array = batch
-                .column_by_name("qualifier")
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-            for i in 0..batch.num_rows() {
-                let name = name_array.value(i);
-
-                if !regex.is_match(name) {
-                    continue;
-                }
-
-                let parameters: Vec<ParameterInfo> =
-                    serde_json::from_str(parameters_array.value(i))?;
-
-                // Get function body from content table using hash (if not null)
-                let body = if body_hash_array.is_null(i) {
-                    String::new()
-                } else {
-                    let body_hash = body_hash_array.value(i);
-                    match self.content_store.get_content(body_hash).await? {
-                        Some(content) => content,
-                        None => {
-                            tracing::warn!(
-                                "Body content not found for hash: {}",
-                                body_hash.to_string()
-                            );
-                            String::new() // Fallback to empty body if content not found
-                        }
-                    }
-                };
-
-                functions.push(FunctionInfo {
-                    name: name.to_string(),
-                    file_path: file_path_array.value(i).to_string(),
-                    git_file_hash: git_hash_array.value(i).to_string(),
-                    line_start: line_start_array.value(i) as u32,
-                    line_end: line_end_array.value(i) as u32,
-                    return_type: return_type_array.value(i).to_string(),
-                    parameters,
-                    body,
-                    calls: None, // Not populated in search results
-                    types: None, // Not populated in search results
-                    guard: guard_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|guard| !guard.is_empty()),
-                    qualifier: qualifier_array
-                        .map(|array| array.value(i).to_string())
-                        .filter(|qualifier| !qualifier.is_empty()),
-                    is_static: crate::database::bool_column(batch, i, "is_static"),
-                    is_virtual: false,
-                    method_qualifiers: None,
-                });
-            }
-        }
-
-        Ok(functions)
+        let mut metadata = Vec::new();
+        self.collect_functions(&results, Some(&regex), &mut metadata)?;
+        self.function_store.load_function_bodies(metadata).await
     }
 
     /// Search functions using regex patterns on the name column (git-aware)
@@ -1753,7 +1488,7 @@ impl SearchManager {
             Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
         };
 
-        let mut functions = Vec::new();
+        let mut metadata = Vec::new();
         for chunk in hash_values.chunks(100) {
             let hash_conditions: Vec<String> = chunk
                 .iter()
@@ -1769,110 +1504,9 @@ impl SearchManager {
                 .try_collect::<Vec<_>>()
                 .await?;
 
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_start_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let line_end_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let return_type_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let parameters_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let body_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-
-                // The arm a definition sits under and the entity owning it; read
-                // by name, since they are the last columns and older batches may
-                // not have them.
-                let guard_array = batch
-                    .column_by_name("guard")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                let qualifier_array = batch
-                    .column_by_name("qualifier")
-                    .and_then(|column| column.as_any().downcast_ref::<StringArray>());
-                for i in 0..batch.num_rows() {
-                    let name = name_array.value(i);
-
-                    if !regex.is_match(name) {
-                        continue;
-                    }
-
-                    let parameters: Vec<ParameterInfo> =
-                        serde_json::from_str(parameters_array.value(i))?;
-
-                    // Get function body from content table using hash (if not null)
-                    let body = if body_hash_array.is_null(i) {
-                        String::new()
-                    } else {
-                        let body_hash = body_hash_array.value(i);
-                        match self.content_store.get_content(body_hash).await? {
-                            Some(content) => content,
-                            None => {
-                                tracing::warn!(
-                                    "Body content not found for hash: {}",
-                                    body_hash.to_string()
-                                );
-                                String::new() // Fallback to empty body if content not found
-                            }
-                        }
-                    };
-
-                    functions.push(FunctionInfo {
-                        name: name.to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_start_array.value(i) as u32,
-                        line_end: line_end_array.value(i) as u32,
-                        return_type: return_type_array.value(i).to_string(),
-                        parameters,
-                        body,
-                        calls: None,
-                        types: None,
-                        guard: guard_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|guard| !guard.is_empty()),
-                        qualifier: qualifier_array
-                            .map(|array| array.value(i).to_string())
-                            .filter(|qualifier| !qualifier.is_empty()),
-                        is_static: crate::database::bool_column(batch, i, "is_static"),
-                        is_virtual: false,
-                        method_qualifiers: None,
-                    });
-                }
-            }
+            self.collect_functions(&results, Some(&regex), &mut metadata)?;
         }
-
-        Ok(functions)
+        self.function_store.load_function_bodies(metadata).await
     }
 }
 

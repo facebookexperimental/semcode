@@ -771,6 +771,30 @@ impl FunctionStore {
         batch: &RecordBatch,
         row: usize,
     ) -> Result<Option<FunctionMetadata>> {
+        let mut metadata = self.search_metadata(batch, row)?;
+        let calls_array = get_column::<StringArray>(batch, "calls")?;
+        let types_array = get_column::<StringArray>(batch, "types")?;
+        // Parse calls and types from JSON (they're nullable)
+        metadata.calls = if calls_array.is_null(row) {
+            None
+        } else {
+            Some(crate::database::parse_call_edges(calls_array.value(row))?)
+        };
+
+        metadata.types = if types_array.is_null(row) {
+            None
+        } else {
+            serde_json::from_str::<Vec<String>>(types_array.value(row)).ok()
+        };
+
+        Ok(Some(metadata))
+    }
+
+    pub(crate) fn search_metadata(
+        &self,
+        batch: &RecordBatch,
+        row: usize,
+    ) -> Result<FunctionMetadata> {
         let name_array = get_column::<StringArray>(batch, "name")?;
         let file_path_array = get_column::<StringArray>(batch, "file_path")?;
         let git_file_hash_array = get_column::<StringArray>(batch, "git_file_hash")?;
@@ -779,8 +803,6 @@ impl FunctionStore {
         let return_type_array = get_column::<StringArray>(batch, "return_type")?;
         let parameters_array = get_column::<StringArray>(batch, "parameters")?;
         let body_hash_array = get_column::<StringArray>(batch, "body_hash")?;
-        let calls_array = get_column::<StringArray>(batch, "calls")?;
-        let types_array = get_column::<StringArray>(batch, "types")?;
         // Stored as `""`, never null: the column is part of the merge key.
         // Tolerate a missing column for batches built before it existed.
         let guard = batch
@@ -826,20 +848,7 @@ impl FunctionStore {
             Some(body_hash_array.value(row).to_string())
         };
 
-        // Parse calls and types from JSON (they're nullable)
-        let calls = if calls_array.is_null(row) {
-            None
-        } else {
-            Some(crate::database::parse_call_edges(calls_array.value(row))?)
-        };
-
-        let types = if types_array.is_null(row) {
-            None
-        } else {
-            serde_json::from_str::<Vec<String>>(types_array.value(row)).ok()
-        };
-
-        Ok(Some(FunctionMetadata {
+        Ok(FunctionMetadata {
             name: name_array.value(row).to_string(),
             file_path: file_path_array.value(row).to_string(),
             git_file_hash: git_file_hash_array.value(row).to_string(),
@@ -848,14 +857,14 @@ impl FunctionStore {
             return_type: return_type_array.value(row).to_string(),
             parameters,
             body_hash,
-            calls,
-            types,
+            calls: None,
+            types: None,
             guard,
             qualifier,
             is_static,
             is_virtual,
             method_qualifiers,
-        }))
+        })
     }
 
     /// Bulk fetch content for multiple hashes
@@ -867,10 +876,6 @@ impl FunctionStore {
     }
 
     /// Extract all functions from a slice of batches using bulk content lookup.
-    ///
-    /// Iterates the batches to collect metadata and unique body hashes, then
-    /// issues a single bulk content fetch before assembling the final
-    /// `FunctionInfo` values.  This avoids one `open_table` call per row.
     pub async fn extract_functions_from_batches(
         &self,
         batches: &[RecordBatch],
@@ -897,15 +902,24 @@ impl FunctionStore {
         &self,
         metadata: Vec<FunctionMetadata>,
     ) -> Result<Vec<FunctionInfo>> {
-        let body_hashes = metadata
-            .iter()
-            .filter_map(|meta| meta.body_hash.clone())
-            .collect();
-        let content_map = self.fetch_bodies_for_hashes(body_hashes).await?;
-        Ok(metadata
-            .into_iter()
-            .map(|meta| Self::metadata_into_function(meta, &content_map))
-            .collect())
+        const BODY_BATCH_SIZE: usize = 2048;
+        let mut functions = Vec::with_capacity(metadata.len());
+        let mut rows = metadata.into_iter();
+        while !rows.as_slice().is_empty() {
+            let hashes = rows
+                .as_slice()
+                .iter()
+                .take(BODY_BATCH_SIZE)
+                .filter_map(|meta| meta.body_hash.clone())
+                .collect();
+            let bodies = self.fetch_bodies_for_hashes(hashes).await?;
+            functions.extend(
+                rows.by_ref()
+                    .take(BODY_BATCH_SIZE)
+                    .map(|meta| Self::metadata_into_function(meta, &bodies)),
+            );
+        }
+        Ok(functions)
     }
 
     /// Get functions by a list of names (batch lookup) - optimized to minimize content
