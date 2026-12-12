@@ -1460,7 +1460,8 @@ pub async fn query_type_or_typedef_to_writer(
     writeln!(writer, "{search_msg}")?;
 
     // First find all type definitions at the specific git SHA.
-    let type_results = db.find_types_git_aware(clean_name, git_sha).await?;
+    let mut type_results = db.find_types_git_aware(clean_name, git_sha).await?;
+    type_results.retain(|ty| ty.kind != "typedef");
     // Then try to find a typedef at the specific git SHA
     let typedef_result = db.find_typedef_git_aware(clean_name, git_sha).await?;
 

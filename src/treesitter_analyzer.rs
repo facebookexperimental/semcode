@@ -8137,7 +8137,7 @@ impl TreeSitterAnalyzer {
                         line_start = node.start_position().row as u32 + 1;
                     }
                     "underlying_type" => {
-                        underlying_type = Some(text.to_string());
+                        underlying_type = Some(collapse_whitespace(text));
                     }
                     // `typedef void (*bfa_isr_func_t)(struct bfa_s *)` aliases
                     // a function pointer, and the return type alone would read
