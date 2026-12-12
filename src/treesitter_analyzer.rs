@@ -145,7 +145,8 @@ impl Language {
             .and_then(|ext| match ext {
                 "c" => Some(Language::C),
                 "h" if !headers_as_cpp => Some(Language::C),
-                "cpp" | "cc" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" => Some(Language::Cpp),
+                "cpp" | "cc" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "hip" | "cu"
+                | "cuh" => Some(Language::Cpp),
                 "h" => Some(Language::Cpp),
                 "rs" => Some(Language::Rust),
                 "py" => Some(Language::Python),
@@ -13859,7 +13860,8 @@ test "helper ok" {
     #[test]
     fn cpp_extensions_read_as_cpp_and_headers_default_to_c() {
         for path in [
-            "box.cpp", "box.cc", "box.cxx", "box.c++", "box.hh", "box.hpp",
+            "box.cpp", "box.cc", "box.cxx", "box.c++", "box.hh", "box.hpp", "box.hip", "box.cu",
+            "box.cuh",
         ] {
             assert_eq!(
                 Language::from_path(Path::new(path)),

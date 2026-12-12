@@ -324,14 +324,14 @@ pub enum CalleeResolution {
 pub fn is_c_source_path(path: &str) -> bool {
     matches!(
         path.rsplit('.').next(),
-        Some("c" | "cc" | "cpp" | "cxx" | "C" | "c++")
+        Some("c" | "cc" | "cpp" | "cxx" | "C" | "c++" | "hip" | "cu")
     )
 }
 
 pub fn is_c_header_path(path: &str) -> bool {
     matches!(
         path.rsplit('.').next(),
-        Some("h" | "hh" | "hpp" | "hxx" | "h++")
+        Some("h" | "hh" | "hpp" | "hxx" | "h++" | "cuh")
     )
 }
 
