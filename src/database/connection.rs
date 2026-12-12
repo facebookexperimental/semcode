@@ -11078,6 +11078,26 @@ mod tests {
         assert_eq!(chosen.function.file_path, arms_path);
         assert_eq!(chosen.function.guard.as_deref(), Some("defined(CONFIG_A)"));
         assert_eq!(chosen.others.len(), 3);
+        for search in [
+            db.search_functions_fuzzy_git_aware("pick", &revision).await,
+            db.search_functions_regex_git_aware("^pick$", &revision)
+                .await,
+        ] {
+            let mut found = search.unwrap();
+            found.sort_by_key(|row| (row.file_path.clone(), row.line_start));
+            let found_sites: Vec<_> = found
+                .iter()
+                .map(|row| {
+                    (
+                        row.file_path.as_str(),
+                        row.git_file_hash.as_str(),
+                        row.line_start,
+                        row.guard.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(found_sites, sites);
+        }
     }
 
     #[tokio::test]

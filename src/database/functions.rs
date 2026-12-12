@@ -554,31 +554,10 @@ impl FunctionStore {
         let escaped_name = name.replace('\'', "''");
         let mut matches = Vec::with_capacity(files.len());
         for chunk in files.chunks(FILES_PER_QUERY) {
-            let hashes: Vec<_> = chunk
-                .iter()
-                .map(|(_, hash)| format!("'{}'", hash.replace('\'', "''")))
-                .collect();
-            let file_versions: Vec<_> = chunk
-                .iter()
-                .map(|(path, hash)| {
-                    format!(
-                        "'{}:{}'",
-                        hash.replace('\'', "''"),
-                        path.replace('\'', "''")
-                    )
-                })
-                .collect();
-
-            // Use the name and blob indexes, then refine to exact path/blob
-            // pairs before hydrating bodies. Git blob IDs contain no colon.
+            let filter = super::file_versions_filter(chunk);
             let results = table
                 .query()
-                .only_if(format!(
-                    "name = '{escaped_name}' AND git_file_hash IN ({}) \
-                     AND (git_file_hash || ':' || file_path) IN ({})",
-                    hashes.join(", "),
-                    file_versions.join(", ")
-                ))
+                .only_if(format!("name = '{escaped_name}' AND {filter}"))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()

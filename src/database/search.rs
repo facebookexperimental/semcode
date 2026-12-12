@@ -162,68 +162,67 @@ impl SearchManager {
         Ok(())
     }
 
-    /// Find candidate paths with exact match priority and resolve them at the revision.
-    async fn fuzzy_function_file_hashes(
+    async fn candidate_files(
+        &self,
+        query: Query,
+        fallback: Option<Query>,
+        git_sha: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut paths = std::collections::HashSet::new();
+        for query in std::iter::once(query).chain(fallback) {
+            let mut batches = query
+                .select(Select::columns(&["file_path"]))
+                .execute()
+                .await?;
+            while let Some(batch) = batches.try_next().await? {
+                let column = get_column::<StringArray>(&batch, "file_path")?;
+                for path in column.iter().flatten() {
+                    paths.insert(path.to_owned());
+                }
+            }
+            if !paths.is_empty() {
+                break;
+            }
+        }
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths: Vec<_> = paths.into_iter().collect();
+        Ok(self
+            .resolve_git_file_hashes(&paths, git_sha)
+            .await?
+            .into_iter()
+            .collect())
+    }
+
+    async fn fuzzy_files(
         &self,
         table: &Table,
         escaped_pattern: &str,
+        kind_filter: &str,
         git_sha: &str,
-    ) -> Result<Vec<String>> {
-        let paths = table
-            .query()
-            .select(Select::columns(&["file_path"]))
-            .limit(1000); // Allow more candidates before revision filtering.
-
-        // First try exact match
-        let exact_results = paths
+    ) -> Result<Vec<(String, String)>> {
+        let paths = table.query().limit(1000);
+        let exact = paths
             .clone()
-            .only_if(format!("name = '{escaped_pattern}'"))
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            paths
-                .only_if(format!("name LIKE '%{escaped_pattern}%'"))
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = get_column::<StringArray>(batch, "file_path")?;
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-        Ok(resolved_hashes.into_values().collect())
+            .only_if(format!("name = '{escaped_pattern}'{kind_filter}"));
+        let fuzzy = paths.only_if(format!("name LIKE '%{escaped_pattern}%'{kind_filter}"));
+        self.candidate_files(exact, Some(fuzzy), git_sha).await
     }
 
-    fn fuzzy_functions_at_hashes(table: &Table, hashes: &[String], escaped_pattern: &str) -> Query {
-        let hash_conditions: Vec<_> = hashes
-            .iter()
-            .map(|hash| format!("git_file_hash = '{hash}'"))
-            .collect();
-        let filter = format!(
-            "({}) AND name LIKE '%{escaped_pattern}%'",
-            hash_conditions.join(" OR ")
-        );
-        table.query().only_if(filter).limit(100)
+    fn fuzzy_at_revision(
+        table: &Table,
+        files: &[(String, String)],
+        escaped_pattern: &str,
+        kind_filter: &str,
+    ) -> Query {
+        let filter = super::file_versions_filter(files);
+        table
+            .query()
+            .only_if(format!(
+                "{filter} AND name LIKE '%{escaped_pattern}%'{kind_filter}"
+            ))
+            .limit(100)
     }
 
     pub(crate) async fn list_function_locations(
@@ -233,13 +232,13 @@ impl SearchManager {
     ) -> Result<Vec<FunctionLocation>> {
         let table = self.connection.open_table("functions").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-        let git_hashes = self
-            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
             .await?;
         let mut locations = Vec::new();
 
-        for chunk in git_hashes.chunks(100) {
-            let mut batches = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
+        for chunk in files.chunks(100) {
+            let mut batches = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
                 .select(Select::columns(&["name", "file_path", "line_start"]))
                 .execute()
                 .await?;
@@ -269,14 +268,14 @@ impl SearchManager {
     ) -> Result<Vec<FunctionInfo>> {
         let table = self.connection.open_table("functions").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-        let git_hashes = self
-            .fuzzy_function_file_hashes(&table, &escaped_pattern, git_sha)
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
             .await?;
         let mut metadata = Vec::new();
 
         // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let results = Self::fuzzy_functions_at_hashes(&table, chunk, &escaped_pattern)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -393,97 +392,15 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
-        // Phase 1: Search by name to get file paths
         let table = self.connection.open_table("types").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-
-        // First try exact match
-        let exact_results = table
-            .query()
-            .only_if(format!("name = '{escaped_pattern}'"))
-            .limit(1000)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let kind_filter = "";
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
             .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            table
-                .query()
-                .only_if(format!("name LIKE '%{escaped_pattern}%'"))
-                .limit(1000)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2: Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 3: Query with specific git_file_hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        self.search_types_by_git_hashes(&hash_values, Some(&escaped_pattern), None)
-            .await
-    }
-
-    /// Helper function to search types by git_file_hashes with optional filters
-    async fn search_types_by_git_hashes(
-        &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-        kind_filter: Option<&str>,
-    ) -> Result<Vec<TypeInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
         let mut types = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = hash_conditions.join(" OR ");
-
-            if let Some(pattern) = name_filter {
-                filter = format!("({filter}) AND name LIKE '%{pattern}%'");
-            }
-
-            if let Some(kind) = kind_filter {
-                filter = format!("({}) AND kind = '{}'", filter, kind.replace("'", "''"));
-            }
-
-            let results = table
-                .query()
-                .only_if(filter)
-                .limit(100)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -755,95 +672,15 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
-        // Phase 1: Search by name to get file paths
         let table = self.connection.open_table("types").execute().await?;
         let escaped_pattern = pattern.replace("'", "''");
-
-        // First try exact match
-        let exact_results = table
-            .query()
-            .only_if(format!("name = '{escaped_pattern}' AND kind = 'typedef'"))
-            .limit(1000)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let kind_filter = " AND kind = 'typedef'";
+        let files = self
+            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
             .await?;
-
-        // If exact matches found, use them; otherwise fall back to fuzzy search
-        let initial_results = if exact_results.iter().any(|batch| batch.num_rows() > 0) {
-            exact_results
-        } else {
-            table
-                .query()
-                .only_if(format!(
-                    "name LIKE '%{escaped_pattern}%' AND kind = 'typedef'"
-                ))
-                .limit(1000)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?
-        };
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 2: Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Phase 3: Query with specific git_file_hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        self.search_typedefs_by_git_hashes(&hash_values, Some(&escaped_pattern))
-            .await
-    }
-
-    /// Git-aware macro search: two-phase resolution with exact match priority
-    /// Helper function to search typedefs by git_file_hashes with optional name filter
-    async fn search_typedefs_by_git_hashes(
-        &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-    ) -> Result<Vec<TypedefInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
         let mut typedefs = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = format!("({}) AND kind = 'typedef'", hash_conditions.join(" OR "));
-
-            if let Some(pattern) = name_filter {
-                filter = format!("{filter} AND name LIKE '%{pattern}%'");
-            }
-
-            let results = table
-                .query()
-                .only_if(filter)
-                .limit(100)
+        for chunk in files.chunks(100) {
+            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1016,60 +853,15 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regexp_like
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         let mut types = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let hash_filter = hash_conditions.join(" OR ");
-            let filter = hash_filter; // Just use git hash filter
-
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1265,60 +1057,15 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regexp_like for typedefs
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         let mut typedefs = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let hash_filter = hash_conditions.join(" OR ");
-            let filter = hash_filter; // Just use git hash filter
-
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
@@ -1437,47 +1184,9 @@ impl SearchManager {
         let escaped_pattern = pattern.replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let initial_results = table
-            .query()
-            .only_if(&where_clause)
-            .execute()
-            .await?
-            .try_collect::<Vec<_>>()
+        let files = self
+            .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        if initial_results.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Extract unique file paths
-        let mut file_paths = std::collections::HashSet::new();
-        for batch in &initial_results {
-            let file_path_array = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for i in 0..batch.num_rows() {
-                file_paths.insert(file_path_array.value(i).to_string());
-            }
-        }
-
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Resolve file paths to git_file_hashes
-        let file_paths_vec: Vec<String> = file_paths.into_iter().collect();
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&file_paths_vec, git_sha)
-            .await?;
-
-        if resolved_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Query with specific git_file_hashes using regex filtering in code
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
 
         // Apply regex matching in code
         let regex = match regex::RegexBuilder::new(pattern)
@@ -1489,16 +1198,10 @@ impl SearchManager {
         };
 
         let mut metadata = Vec::new();
-        for chunk in hash_values.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let filter = hash_conditions.join(" OR ");
-
+        for chunk in files.chunks(100) {
             let results = table
                 .query()
-                .only_if(filter)
+                .only_if(super::file_versions_filter(chunk))
                 .execute()
                 .await?
                 .try_collect::<Vec<_>>()
