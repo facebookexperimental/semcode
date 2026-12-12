@@ -8409,3 +8409,433 @@ fn del_idiom_controls() {
     }
     assert!(failed.is_empty(), "{failed:?}");
 }
+
+/// Own-scope shadow rows: a bind in g hides f's alias for g's uses.
+/// Without the own-scope-write veto these turn red (late checking reds these plus
+/// the late rows). They stay bare with parameter shadowing, comprehension shadowing,
+/// or store shadowing weakened too.
+#[test]
+fn shadow_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("for", "def f(xs):\n    Alias = Widget\n    def g():\n        for Alias in xs:\n            pass\n        Alias()\n    return g\n"),
+        ("walrus", "def f(v):\n    Alias = Widget\n    def g():\n        y = (Alias := v)\n        Alias()\n    return g\n"),
+        ("except", "def f(v):\n    Alias = Widget\n    def g():\n        try:\n            pass\n        except E as Alias:\n            pass\n        Alias()\n    return g\n"),
+        ("import", "def f():\n    Alias = Widget\n    def g():\n        import m as Alias\n        Alias()\n    return g\n"),
+        ("tuple", "def f(t):\n    Alias = Widget\n    def g():\n        Alias, b = t\n        Alias()\n    return g\n"),
+        ("with", "def f(cm):\n    Alias = Widget\n    def g():\n        with cm as Alias:\n            pass\n        Alias()\n    return g\n"),
+        ("with-tuple", "def f(cm):\n    Alias = Widget\n    def g():\n        with cm as (Alias, b):\n            pass\n        Alias()\n    return g\n"),
+        ("match", "def f(x):\n    Alias = Widget\n    def g():\n        match x:\n            case Alias:\n                pass\n        Alias()\n    return g\n"),
+        ("aug", "def f(v):\n    Alias = Widget\n    def g():\n        Alias += v\n        Alias()\n    return g\n"),
+        ("annot", "def f():\n    Alias = Widget\n    def g():\n        Alias: int\n        Alias()\n    return g\n"),
+        ("del", "def f():\n    Alias = Widget\n    def g():\n        del Alias\n        Alias()\n    return g\n"),
+        ("def", "def f():\n    Alias = Widget\n    def g():\n        def Alias():\n            pass\n        Alias()\n    return g\n"),
+        ("star-tuple", "def f(t):\n    Alias = Widget\n    def g():\n        *Alias, b = t\n        Alias()\n    return g\n"),
+        ("for-tuple", "def f(xs):\n    Alias = Widget\n    def g():\n        for Alias, b in xs:\n            pass\n        Alias()\n    return g\n"),
+        ("comp-walrus", "def f(xs, v):\n    Alias = Widget\n    def g():\n        ys = [(Alias := v) for _ in xs]\n        Alias()\n    return g\n"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "g");
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Own-scope local class: a class suite in g binds Alias there, so the use
+/// resolves to the local class with its own constructor edge.
+/// Without the own-scope-write veto it falls back to f's Widget triple.
+#[test]
+fn shadow_local_class() {
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g():\n        class Alias:\n            pass\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias"), init("test.f.<locals>.g.<locals>.Alias")],
+    );
+}
+
+/// Own-scope double-write threshold: two own writes veto where one
+/// suffices. Files bare; without the own-scope-write veto it turns red, and without
+/// it on exactly one write (a `== 1` slip) it turns red too, while late checking
+/// stays green.
+#[test]
+fn double_write_threshold() {
+    expect_calls(
+        &alias_src("def f(xs):\n    Alias = Widget\n    def g():\n        Alias()\n        for Alias in xs:\n            pass\n        del Alias\n    return g\n"),
+        "g",
+        &[plain("Alias")],
+    );
+}
+
+/// Own-scope late binders: a write after the use still hides the alias,
+/// including through parentheses. The two-write shape has its own
+/// threshold pin below. Without the own-scope-write veto, without late checking, or
+/// without paren-aug unwrapping (paren-aug row), they turn red.
+#[test]
+fn late_binders_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("g-for-after", "def f(xs):\n    Alias = Widget\n    def g():\n        Alias()\n        for Alias in xs:\n            pass\n    return g\n", "g"),
+        ("g-aug-after", "def f(v):\n    Alias = Widget\n    def g():\n        Alias()\n        Alias += v\n    return g\n", "g"),
+        ("g-paren-aug", "def f(v):\n    Alias = Widget\n    def g():\n        Alias()\n        (Alias) += v\n    return g\n", "g"),
+        ("g-with-after", "def f(cm):\n    Alias = Widget\n    def g():\n        Alias()\n        with cm as Alias:\n            pass\n    return g\n", "g"),
+        ("g-del-after", "def f():\n    Alias = Widget\n    def g():\n        Alias()\n        del Alias\n    return g\n", "g"),
+        ("f-for-after", "Alias = Widget\ndef f(xs):\n    Alias()\n    for Alias in xs:\n        pass\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Parameter-shadow rows: every parameter form shadows.
+/// Without parameter shadowing (plain or splat forms) the rows turn red, while
+/// weakened default handling stays green here.
+#[test]
+fn param_rows_shadow() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        (
+            "default",
+            "def f():\n    Alias = Widget\n    def g(Alias=None):\n        Alias()\n    return g\n",
+        ),
+        (
+            "annot",
+            "def f():\n    Alias = Widget\n    def g(Alias: int):\n        Alias()\n    return g\n",
+        ),
+        (
+            "annot-default",
+            "def f():\n    Alias = Widget\n    def g(Alias: int = 0):\n        Alias()\n    return g\n",
+        ),
+        (
+            "star",
+            "def f():\n    Alias = Widget\n    def g(*Alias):\n        Alias()\n    return g\n",
+        ),
+        (
+            "starstar",
+            "def f():\n    Alias = Widget\n    def g(**Alias):\n        Alias()\n    return g\n",
+        ),
+        (
+            "lambda-default",
+            "def f():\n    Alias = Widget\n    def g():\n        cb = lambda Alias=None: Alias()\n    return g\n",
+        ),
+        (
+            "typed-star",
+            "def f():\n    Alias = Widget\n    def g(*Alias: int):\n        Alias()\n    return g\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "g");
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Own-scope shadow controls: reads after a comprehension, nonlocal,
+/// default and annotation reads, attribute and augmented stores,
+/// suite binds, lambda parameters and match heads keep the outer
+/// alias. Each stays TRIPLE; without comprehension shadowing (comp rows), store
+/// shadowing (store rows), weakened default handling (default rows), type-parameter
+/// shadowing (type row), body-walrus shadowing (body walrus row), or aug-store target
+/// binding (aug store rows), the matching control turns red, while without early
+/// checking every row turns red.
+#[test]
+fn shadow_controls() {
+    let triple = [plain("Alias"), plain("Widget"), init("test.Widget")];
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("comp-after", "def f(xs):\n    Alias = Widget\n    def g():\n        ys = [x for Alias in xs]\n        Alias()\n    return g\n", "g"),
+        ("nonlocal", "def f():\n    Alias = Widget\n    def g():\n        nonlocal Alias\n        Alias()\n    return g\n", "g"),
+        ("default-read", "def f():\n    Alias = Widget\n    def g(x=Alias):\n        Alias()\n    return g\n", "g"),
+        ("annot-read", "def f():\n    Alias = Widget\n    def g(x: Alias):\n        Alias()\n    return g\n", "g"),
+        ("attr-store", "def f(v):\n    Alias = Widget\n    def g():\n        v.Alias = 1\n        Alias()\n    return g\n", "g"),
+        ("sub-store", "def f(xs):\n    Alias = Widget\n    def g():\n        xs[Alias] = 1\n        Alias()\n    return g\n", "g"),
+        ("aug-attr", "def f(v):\n    Alias = Widget\n    def g():\n        v.Alias += 1\n        Alias()\n    return g\n", "g"),
+        ("aug-paren-attr", "def f(v):\n    Alias = Widget\n    def g():\n        (v.Alias) += 1\n        Alias()\n    return g\n", "g"),
+        ("aug-paren-sub", "def f(xs):\n    Alias = Widget\n    def g():\n        (xs[Alias]) += 1\n        Alias()\n    return g\n", "g"),
+        ("class-suite", "def f():\n    Alias = Widget\n    def g():\n        class K:\n            Alias = 1\n        Alias()\n    return g\n", "g"),
+        ("inner-h", "def f():\n    Alias = Widget\n    def g():\n        def h():\n            Alias = 1\n        Alias()\n    return g\n", "g"),
+        ("lambda-param", "def f():\n    Alias = Widget\n    def g():\n        cb = lambda Alias=None: Alias\n        Alias()\n    return g\n", "g"),
+        ("case-call", "def f(x):\n    Alias = Widget\n    def g():\n        match x:\n            case Alias():\n                pass\n        Alias()\n    return g\n", "g"),
+        ("case-attr", "def f(x, v):\n    Alias = Widget\n    def g():\n        match x:\n            case v.Alias:\n                pass\n        Alias()\n    return g\n", "g"),
+        ("case-kw", "def f(x):\n    Alias = Widget\n    def g():\n        match x:\n            case Gadget(Alias=1):\n                pass\n        Alias()\n    return g\n", "g"),
+        ("lambda-body", "def f(v):\n    Alias = Widget\n    def g():\n        cb = lambda: (Alias := v)\n        Alias()\n    return g\n", "g"),
+        ("type-use", "def f():\n    Alias = Widget\n    def g():\n        type T[Alias] = Alias\n        Alias()\n", "g"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != triple {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[test]
+fn module_family_hides_alias() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("for", "Alias = Widget\ndef f(xs):\n    for Alias in xs:\n        pass\n    Alias()\n"),
+        ("walrus", "Alias = Widget\ndef f(v):\n    y = (Alias := v)\n    Alias()\n"),
+        ("with", "Alias = Widget\ndef f(cm):\n    with cm as Alias:\n        pass\n    Alias()\n"),
+        ("match", "Alias = Widget\ndef f(x):\n    match x:\n        case Alias:\n            pass\n    Alias()\n"),
+        ("tuple", "Alias = Widget\ndef f(t):\n    Alias, b = t\n    Alias()\n"),
+        ("import", "Alias = Widget\ndef f():\n    import m as Alias\n    Alias()\n"),
+        ("except", "Alias = Widget\ndef f(v):\n    try:\n        pass\n    except E as Alias:\n        pass\n    Alias()\n"),
+        ("except-star", "Alias = Widget\ndef f(v):\n    try:\n        pass\n    except* E as Alias:\n        pass\n    Alias()\n"),
+        ("aug", "Alias = Widget\ndef f(v):\n    Alias += v\n    Alias()\n"),
+        ("paren-aug", "Alias = Widget\ndef f(v):\n    (Alias) += v\n    Alias()\n"),
+        ("annot", "Alias = Widget\ndef f():\n    Alias: int\n    Alias()\n"),
+        ("def", "Alias = Widget\ndef f():\n    def Alias():\n        pass\n    Alias()\n"),
+        ("del", "Alias = Widget\ndef f():\n    del Alias\n    Alias()\n"),
+        ("comp-walrus", "Alias = Widget\ndef f(xs, v):\n    ys = [(Alias := v) for _ in xs]\n    Alias()\n"),
+        ("default-param", "Alias = Widget\ndef f(Alias=None):\n    Alias()\n"),
+        ("annot-param", "Alias = Widget\ndef f(Alias: int):\n    Alias()\n"),
+        ("method", "Alias = Widget\nclass K:\n    def mm(self, xs):\n        for Alias in xs:\n            pass\n        Alias()\n"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, if label == "method" { "mm" } else { "f" });
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Own-scope module controls: comprehension-after reads and plain method
+/// reads keep the module alias. Each stays TRIPLE; without comprehension shadowing
+/// the comp rows turn red.
+#[test]
+fn module_controls() {
+    let triple = [plain("Alias"), plain("Widget"), init("test.Widget")];
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        (
+            "comp-after",
+            "Alias = Widget\ndef f(xs):\n    ys = [x for Alias in xs]\n    Alias()\n",
+            "f",
+        ),
+        (
+            "genexp-after",
+            "Alias = Widget\ndef f(xs):\n    ys = (x for Alias in xs)\n    Alias()\n",
+            "f",
+        ),
+        (
+            "method-read",
+            "Alias = Widget\nclass K:\n    def mm(self):\n        Alias()\n",
+            "mm",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != triple {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Own-scope del variants: tuple/list deletes and except-star bind the
+/// name. Without del counting the del rows turn red; without the except-suite walk
+/// they stay green here.
+#[test]
+fn del_except_variants() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("del-tuple", "def f(t):\n    Alias = Widget\n    del Alias, b\n    Alias()\n", "f"),
+        ("del-paren", "def f(t):\n    Alias = Widget\n    del (Alias, b)\n    Alias()\n", "f"),
+        ("del-list", "def f(t):\n    Alias = Widget\n    del [Alias]\n    Alias()\n", "f"),
+        ("except-star", "def f(v):\n    Alias = Widget\n    try:\n        pass\n    except* E as Alias:\n        pass\n    Alias()\n", "f"),
+        ("except-tuple", "def f(v):\n    Alias = Widget\n    try:\n        pass\n    except (E1, E2) as Alias:\n        pass\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Del-attribute controls: deleting a field or element leaves
+/// the alias alone. Each stays TRIPLE; deleting any name turns them red.
+#[test]
+fn del_attr_controls() {
+    let triple = [plain("Alias"), plain("Widget"), init("test.Widget")];
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        (
+            "del-attr",
+            "def f(v):\n    Alias = Widget\n    del Alias.x\n    Alias()\n",
+        ),
+        (
+            "del-sub",
+            "def f(v):\n    Alias = Widget\n    del Alias[0]\n    Alias()\n",
+        ),
+        (
+            "del-sub-key",
+            "def f(v):\n    Alias = Widget\n    del v[Alias]\n    Alias()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != triple {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Own-scope module-except-def control: g's own with-target is g-local,
+/// so f still reads the module alias. Stays TRIPLE; without the except-suite walk
+/// it turns red. A second shape binds the header
+/// `as` over a nested `as` in the handler and files bare: only the
+/// header target counts.
+#[test]
+fn module_except_def_control() {
+    expect_calls(
+        &alias_src("Alias = Widget\ntry:\n    pass\nexcept E:\n    def g(cm):\n        with cm as Alias:\n            pass\ndef f():\n    Alias()\n"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    expect_calls(
+        &alias_src("Alias = Widget\ndef f(cm):\n    try:\n        pass\n    except E as Alias:\n        with cm as x:\n            Alias()\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Lambda-guard pair: a header walrus shadows, a body walrus
+/// does not, and a default use reads the outer alias. The
+/// header-walrus row files bare; the body-walrus row stays
+/// TRIPLE (without body-walrus shadowing it turns red); the
+/// default-use row stays TRIPLE (without the lambda-header default read it turns
+/// red). Without the own-scope-write veto the header-walrus row turns red.
+#[test]
+fn lambda_guard_pair() {
+    expect_calls(
+        &alias_src("def f(v):\n    Alias = Widget\n    def g():\n        cb = lambda x=(Alias := v): x\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src("def f(v):\n    Alias = Widget\n    def g():\n        cb = lambda: (Alias := v)\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g():\n        cb = lambda Alias=Alias(): 0\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Type-guard pair: an alias's own name shadows, its type
+/// parameters do not. The bind row files bare; the use row stays
+/// TRIPLE (without type-parameter shadowing it turns red).
+#[test]
+fn type_guard_pair() {
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g():\n        type Alias[T] = T\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g():\n        type T[Alias] = Alias\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Nearer-Gadget control: a nearer plain alias proves through the
+/// same frame. Stays TRIPLE; without early checking it turns red.
+#[test]
+fn nearer_d_control() {
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g():\n        Alias = Gadget\n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias"), plain("Gadget"), init("test.Gadget")],
+    );
+}
+
+/// Def-type-parameter pin: a function type parameter shadows
+/// the alias through the whole body, while a class type parameter
+/// never leaks into the enclosing scope. Every def row files bare
+/// except the bound-read `[T: Alias]` row (without type-parameter shadowing
+/// the bare rows turn red); the class, nested-h and bound rows stay
+/// TRIPLE.
+#[test]
+fn def_type_param_shadows() {
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g[Alias]():\n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g[Alias: int]():\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g[*Alias](): \n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g[**Alias]():\n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g[T, Alias]():\n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g():\n        class K[Alias]:\n            pass\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    expect_calls(
+        &alias_src("def f():\n    Alias = Widget\n    def g():\n        def h[Alias]():\n            pass\n        Alias()\n    return g\n"),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+    expect_calls(
+        &alias_src(
+            "def f():\n    Alias = Widget\n    def g[T: Alias]():\n        Alias()\n    return g\n",
+        ),
+        "g",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// F-b global-skip cost: the skip lands on f's rebinding instead
+/// of the module, so h files bare. Declared cost of the shadow
+/// check running before the module fallthrough.
+#[test]
+fn fb_global_skip_cost() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef f(cm):\n    with cm as Alias:\n        pass\n    def h():\n        global Alias\n        Alias()\n"),
+        "h",
+        &[plain("Alias")],
+    );
+}

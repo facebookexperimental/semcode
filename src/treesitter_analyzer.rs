@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 14;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 15;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -699,12 +699,14 @@ enum PythonValueOrigin {
 }
 
 /// Which reader a write count serves: the alias proof (which a
-/// `del` ends) or a right-hand-side reader (where a `del` takes
-/// nothing away).
+/// `del` ends), a right-hand-side reader (where a `del` takes
+/// nothing away), or a use-scope shadow check (which sees the
+/// body's own locals through the same arms).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PythonCountMode {
     Alias,
     Rhs,
+    Own,
 }
 
 /// Where one rebinding sits: straight-line code runs once in order,
@@ -15284,6 +15286,74 @@ impl TreeSitterAnalyzer {
         None
     }
 
+    /// Whether one parameter list binds the name: parameter names
+    /// only, never defaults or annotations. Covers plain, default,
+    /// typed and splat forms, for functions and lambdas alike.
+    fn python_params_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        fn leaves_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+            let mut cursor = node.walk();
+            for leaf in node.children(&mut cursor) {
+                if leaf.kind() == "identifier" && source[leaf.byte_range()].trim() == name {
+                    return true;
+                }
+            }
+            false
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let bound = match child.kind() {
+                "identifier" => source[child.byte_range()].trim() == name,
+                "default_parameter" | "typed_default_parameter" => child
+                    .child_by_field_name("name")
+                    .is_some_and(|id| source[id.byte_range()].trim() == name),
+                "typed_parameter" => child.named_child(0).is_some_and(|first| {
+                    if first.kind() == "identifier" {
+                        source[first.byte_range()].trim() == name
+                    } else {
+                        leaves_bind(first, source, name)
+                    }
+                }),
+                "list_splat_pattern" | "dictionary_splat_pattern" => {
+                    leaves_bind(child, source, name)
+                }
+                _ => false,
+            };
+            if bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the owner's type parameters declare the name: the
+    /// first identifier of each top-level `type` item (`[A]`,
+    /// `[A: bound]`, `[T, A]`, `[*A]`). Bounds follow their item's
+    /// name, so only the first identifier declares.
+    fn python_type_params_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut cursor = node.walk();
+        let items: Vec<_> = node.children(&mut cursor).collect();
+        for item in items {
+            if item.kind() != "type" {
+                continue;
+            }
+            let mut stack = vec![item];
+            while let Some(current) = stack.pop() {
+                if current.kind() == "identifier" {
+                    if source[current.byte_range()].trim() == name {
+                        return true;
+                    }
+                    break;
+                }
+                let mut inner = current.walk();
+                let kids: Vec<_> = current.children(&mut inner).collect();
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the use at one byte reads a binder nested between the
     /// use and the scope body: a lambda or function parameter, or a
     /// comprehension target. Such a use never reads the alias.
@@ -15323,18 +15393,10 @@ impl TreeSitterAnalyzer {
         };
         if owner.is_some_and(|func| {
             func.child_by_field_name("parameters")
-                .is_some_and(|parameters| {
-                    let mut cursor = parameters.walk();
-                    let mut found = false;
-                    for child in parameters.children(&mut cursor) {
-                        if child.kind() == "identifier" && source[child.byte_range()].trim() == name
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                    found
-                })
+                .is_some_and(|parameters| Self::python_params_bind(parameters, source, name))
+                || func
+                    .child_by_field_name("type_parameters")
+                    .is_some_and(|tps| Self::python_type_params_bind(tps, source, name))
         }) {
             return true;
         }
@@ -15394,7 +15456,18 @@ impl TreeSitterAnalyzer {
                         bodies.push(body);
                     }
                 }
-            } else if parent.kind() == "lambda" || parent.id() == root.id() {
+            } else if parent.kind() == "lambda" {
+                // A use in the parameters (a default) reads the
+                // enclosing scope: only a body use meets the lambda's
+                // own parameters, the way a function header never meets
+                // its body's names.
+                if parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| byte >= b.start_byte() && byte < b.end_byte())
+                {
+                    bodies.push(parent);
+                }
+            } else if parent.id() == root.id() {
                 bodies.push(parent);
             }
             current = parent.parent();
@@ -15451,7 +15524,11 @@ impl TreeSitterAnalyzer {
                     cap_at: assign.start_byte(),
                 });
             }
-            if !is_module && Self::python_nested_binder(root, source, byte, body, name) {
+            if !is_module
+                && (Self::python_nested_binder(root, source, byte, body, name)
+                    || Self::python_count_writes(body, source, name, false, PythonCountMode::Own)
+                        > 0)
+            {
                 return Err(PythonAliasVeto::UseSite);
             }
         }
@@ -15670,7 +15747,16 @@ impl TreeSitterAnalyzer {
                     count += 1;
                 }
                 if kind == "lambda" {
-                    count += Self::python_lambda_walruses(current, source, name);
+                    if mode == PythonCountMode::Own {
+                        // Own mode sees header walruses only: a body
+                        // walrus runs in the lambda's scope, a header
+                        // one in this body's.
+                        if let Some(parameters) = current.child_by_field_name("parameters") {
+                            count += Self::python_header_walruses(parameters, source, name).len();
+                        }
+                    } else {
+                        count += Self::python_lambda_walruses(current, source, name);
+                    }
                     continue;
                 }
                 if nested || !Self::python_declares_nonlocal(current, source, name) {
@@ -15679,6 +15765,28 @@ impl TreeSitterAnalyzer {
                     count += Self::python_header_walruses(current, source, name).len();
                     continue;
                 }
+            }
+            // Own mode counts a use-scope shadow here, before the
+            // shared arms (which must not see these nodes again:
+            // their target_binds would double-count and break the
+            // late threshold): name leaves for plain and loop targets
+            // (never attribute or subscript stores), never
+            // comprehension targets, and for a type alias only its
+            // own name. Walruses below still count by descent.
+            if mode == PythonCountMode::Own
+                && matches!(
+                    kind,
+                    "assignment" | "for_statement" | "for_in_clause" | "type_alias_statement"
+                )
+            {
+                if Self::python_own_binds(current, source, name) {
+                    count += 1;
+                }
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+                continue;
             }
             match kind {
                 "assignment"
@@ -15697,7 +15805,20 @@ impl TreeSitterAnalyzer {
                 }
                 "augmented_assignment"
                     if current.child_by_field_name("left").is_some_and(|left| {
-                        left.kind() == "identifier" && source[left.byte_range()].trim() == name
+                        // The one-name tuple pattern the grammar makes of
+                        // `(A) += v` still stores the name; anything else
+                        // wrapped (an attribute, a subscript) stores
+                        // through it, never the name itself.
+                        let mut target = left;
+                        while target.kind() == "tuple_pattern" {
+                            match target.named_child(0) {
+                                Some(inner) if target.named_child_count() == 1 => {
+                                    target = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                        target.kind() == "identifier" && source[target.byte_range()].trim() == name
                     }) =>
                 {
                     count += 1;
@@ -15733,7 +15854,7 @@ impl TreeSitterAnalyzer {
                     continue;
                 }
                 "delete_statement"
-                    if mode == PythonCountMode::Alias && {
+                    if mode != PythonCountMode::Rhs && {
                         let mut bound = std::collections::HashSet::new();
                         Self::python_delete_binds(
                             current,
@@ -15769,6 +15890,45 @@ impl TreeSitterAnalyzer {
             }
         }
         count
+    }
+
+    /// Whether one statement binds the name as a use-scope shadow:
+    /// name leaves for plain and loop targets (never attribute or
+    /// subscript stores), never comprehension targets, and for a
+    /// type alias only its own name (never its parameters).
+    fn python_own_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        match node.kind() {
+            "assignment" | "for_statement" => {
+                node.child_by_field_name("left").is_some_and(|left| {
+                    let mut bound = Vec::new();
+                    Self::python_left_binds(left, source, &mut bound, true);
+                    bound.iter().any(|held| held == name)
+                })
+            }
+            "for_in_clause" => false,
+            "type_alias_statement" => node
+                .child_by_field_name("left")
+                .and_then(|left| Self::python_type_alias_name(left, source))
+                .is_some_and(|held| held == name),
+            _ => false,
+        }
+    }
+
+    /// The name one type alias binds: the alias itself, never its
+    /// type parameters. `type A[T] = T` binds A; `type T[A] = A`
+    /// only reads it.
+    fn python_type_alias_name(node: tree_sitter::Node, source: &str) -> Option<String> {
+        if node.kind() != "type" {
+            return None;
+        }
+        let inner = node.named_child(0)?;
+        let name_node = if inner.kind() == "generic_type" {
+            inner.named_child(0)?
+        } else {
+            inner
+        };
+        (name_node.kind() == "identifier")
+            .then(|| source[name_node.byte_range()].trim().to_string())
     }
 
     /// Whether a binding target position names the alias.
