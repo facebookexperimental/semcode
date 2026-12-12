@@ -6523,7 +6523,7 @@ async fn index_current_commit_background(
             }
 
             // Check if database needs optimization
-            match db_manager.check_optimization_health().await {
+            match db_manager.check_fragmentation_health().await {
                 Ok((needs_optimization, _diagnostic_msg)) => {
                     if needs_optimization {
                         eprintln!("[Background] Database needs optimization");
@@ -6539,7 +6539,9 @@ async fn index_current_commit_background(
                             }
                         }
                     } else {
-                        eprintln!("[Background] Database is healthy, skipping optimization");
+                        eprintln!(
+                            "[Background] Database fragmentation is below optimization thresholds"
+                        );
                     }
                 }
                 Err(e) => {
