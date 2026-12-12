@@ -6,6 +6,29 @@ commit.  You can also pass a specific commit you're interested in, or a branch n
 **Regex**: all patterns are case-insensitive; no `(?i)` needed.  Applies to
 function names, commit messages, symbols, and lore email searches.
 
+## Optional MCP tools
+
+By default, Semcode advertises all tools, even if you haven't indexed mailing
+lists or generated embeddings. To omit those tools, pass `--disable-feature`
+in stdio or Streamable HTTP mode. Repeat the option or use a comma-separated
+list. Command-line values replace `SEMCODE_DISABLE_FEATURES` rather than adding
+to it.
+
+```sh
+semcode-mcp --disable-feature lore --disable-feature vectors
+semcode-mcp --disable-feature lore,vectors
+SEMCODE_DISABLE_FEATURES=lore,vectors semcode-mcp
+```
+
+| Feature | Tools disabled |
+| --- | --- |
+| `lore` | `lore_search`, `dig`, `vlore_similar_emails` |
+| `vectors` | `vgrep_functions`, `vcommit_similar_commits`, `vlore_similar_emails` |
+
+Disabling either required feature disables `vlore_similar_emails`. Disabled tools
+are omitted from discovery, including in `--lazy` mode, and calls to them
+return an error. Unknown feature names cause a startup error.
+
 ## Common parameters
 
 - **git_sha**: commit to search (default: current)
