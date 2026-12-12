@@ -864,7 +864,10 @@ pub fn path_is_other_program(file_path: &str) -> bool {
 /// file type nobody has thought about does not silently join C.
 pub fn path_language(file_path: &str) -> &str {
     match file_path.rsplit_once('.') {
-        Some((_, "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "inc")) => "c",
+        Some((
+            _,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "inc" | "hip" | "cu" | "cuh",
+        )) => "c",
         Some((_, extension)) => extension,
         None => "",
     }

@@ -28,9 +28,8 @@ enum SurveyLanguage {
 impl SurveyLanguage {
     fn from_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
-            "c" | "h" | "cpp" | "cc" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" => {
-                Some(Self::C)
-            }
+            "c" | "h" | "cpp" | "cc" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "hip"
+            | "cu" | "cuh" => Some(Self::C),
             "rs" => Some(Self::Rust),
             "py" => Some(Self::Python),
             "zig" => Some(Self::Zig),
