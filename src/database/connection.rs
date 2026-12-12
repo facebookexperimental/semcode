@@ -15,7 +15,9 @@ use crate::database::branches::IndexedBranchStore;
 use crate::database::functions::FunctionStore;
 use crate::database::lore_date::LoreDateFilter;
 use crate::database::schema::SchemaManager;
-use crate::database::search::{FunctionLocation, SearchManager, VectorSearchManager};
+use crate::database::search::{
+    FunctionLocation, FuzzyScope, SearchManager, VectorSearchManager, FUZZY_LIMIT,
+};
 use crate::database::symbol_filename::SymbolFilenameStore;
 use crate::database::type_references::{
     ReferrerKind, TypeReferenceStore, TABLE as TYPE_REFERENCES_TABLE,
@@ -57,6 +59,19 @@ enum Absent {
     PathsNotInTree,
     /// The files are in the tree, holding content no indexed row has.
     ContentNotIndexed,
+}
+
+enum TypeCandidates {
+    Found {
+        indexed: Vec<(String, String)>,
+        edited: Vec<TypeInfo>,
+    },
+    Missing(Absent),
+}
+
+enum FunctionCandidates {
+    Found(Vec<FunctionInfo>),
+    Missing(Absent),
 }
 
 impl Absent {
@@ -2028,7 +2043,6 @@ impl DatabaseManager {
         let Some(name) = bare.split_whitespace().next_back() else {
             return Ok(false);
         };
-        // A typedef the index does not hold cannot support the claim.
         Ok(match self.find_typedef_git_aware(name, git_sha).await? {
             Some(typedef) => typedef.underlying_type.contains("(*"),
             None => false,
@@ -3307,6 +3321,73 @@ impl DatabaseManager {
         })
     }
 
+    fn merge_search_results<T>(
+        mut local: Vec<T>,
+        overlaid: &HashSet<String>,
+        indexed: Vec<T>,
+        path: impl Fn(&T) -> &str,
+    ) -> Vec<T> {
+        if overlaid.is_empty() {
+            return indexed;
+        }
+        local.extend(
+            indexed
+                .into_iter()
+                .filter(|row| !overlaid.contains(path(row))),
+        );
+        local
+    }
+
+    fn fuzzy_workdir<T, R>(
+        &self,
+        git_sha: &str,
+        pattern: &str,
+        rows: impl FnOnce(&WorkdirIndex) -> Vec<&T>,
+        name: impl Fn(&T) -> &str,
+        project: impl Fn(&T) -> R,
+    ) -> Result<FuzzyScope<R>> {
+        self.with_workdir(git_sha, |workdir| {
+            let mut rows = rows(workdir);
+            if rows.len() > FUZZY_LIMIT {
+                rows.sort_unstable_by(|left, right| name(left).cmp(name(right)));
+            }
+            let local_exact = rows.iter().any(|row| name(row) == pattern);
+            let local = if local_exact {
+                rows.into_iter()
+                    .filter(|row| name(row) == pattern)
+                    .take(FUZZY_LIMIT)
+                    .map(project)
+                    .collect()
+            } else if rows.is_empty() {
+                Vec::new()
+            } else {
+                let names = StringArray::from_iter_values(rows.iter().map(|row| name(row)));
+                let like = StringArray::new_scalar(format!("%{pattern}%"));
+                let mask = match arrow::compute::kernels::comparison::like(&names, &like) {
+                    Ok(mask) => mask,
+                    Err(error) => return Some(Err(error.into())),
+                };
+                mask.values()
+                    .set_indices()
+                    .take(FUZZY_LIMIT)
+                    .map(|index| project(rows[index]))
+                    .collect()
+            };
+            Some(Ok(FuzzyScope {
+                local,
+                local_exact,
+                overlaid: workdir.overlaid_paths(),
+            }))
+        })
+        .unwrap_or_else(|| {
+            Ok(FuzzyScope {
+                local: Vec::new(),
+                local_exact: false,
+                overlaid: HashSet::new(),
+            })
+        })
+    }
+
     fn workdir_dirty_count(&self, git_sha: &str) -> usize {
         self.with_workdir(git_sha, |w| w.dirty_file_count())
     }
@@ -3490,16 +3571,13 @@ impl DatabaseManager {
         git_sha: &str,
         why: Absent,
     ) -> Result<Option<TypedefInfo>> {
-        // On-miss scan: typedefs are stored as types in the workdir overlay.
-        // If a dirty file defines a type of the same name, surface that it
-        // exists in the working tree rather than silently returning absence.
-        let on_miss = self.workdir_find_all_types(name, git_sha);
-        if !on_miss.is_empty() {
-            let dirty = self.workdir_dirty_count(git_sha);
-            tracing::info!(
-                "typedef '{name}' is not in the index at {git_sha}: {}; but {dirty} dirty file(s) have a type of the same name — answering from the working tree (on-miss)",
-                why.reason()
-            );
+        if let Some(alias) = self
+            .workdir_find_all_types(name, git_sha)
+            .into_iter()
+            .filter(|ty| ty.name == name)
+            .find_map(TypeInfo::into_typedef)
+        {
+            return Ok(Some(alias));
         }
         let place = self
             .find_typedef(name)
@@ -3625,10 +3703,6 @@ impl DatabaseManager {
         git_sha: &str,
     ) -> Result<Option<FunctionInfo>> {
         let git_manifest = self.git_manifest_cached(git_sha).await?;
-        if git_manifest.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return self.function_not_at_revision(name, git_sha, why).await;
-        }
         self.find_function_with_manifest(name, &git_manifest).await
     }
 
@@ -3644,15 +3718,6 @@ impl DatabaseManager {
         context: crate::domain::Context,
     ) -> Result<Resolution> {
         let git_manifest = self.git_manifest_cached(git_sha).await?;
-        if git_manifest.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return Ok(self
-                .function_not_at_revision(name, git_sha, why)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
-        }
         self.find_function_with_manifest_reporting(name, &git_manifest, context)
             .await
     }
@@ -3681,60 +3746,87 @@ impl DatabaseManager {
             sha => sha,
         };
 
-        // A spelled path (`Arc::new`) names the owner as well as the
-        // definition: the bare name drives every lookup below, and the rows
-        // it finds are kept only where the path addresses their owner.
+        match self
+            .function_candidates(name, git_manifest.revision(), Some(git_manifest))
+            .await?
+        {
+            FunctionCandidates::Found(matches) => Ok(self.choose_definition_in(matches, context)),
+            FunctionCandidates::Missing(why) => Ok(self
+                .function_not_at_revision(name, revision, why)
+                .await?
+                .map_or(Resolution::NotFound, |function| {
+                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
+                })),
+        }
+    }
+
+    async fn type_candidates(&self, name: &str, git_sha: &str) -> Result<TypeCandidates> {
+        let paths = self
+            .symbol_filename_store
+            .get_filenames_for_symbol(name)
+            .await?;
+        if paths.is_empty() {
+            return Ok(TypeCandidates::Missing(Absent::PathsNotInTree));
+        }
+        let files = self.resolve_git_file_hashes(&paths, git_sha).await?;
+        if files.is_empty() {
+            return Ok(TypeCandidates::Missing(self.why_nothing_resolved(git_sha)));
+        }
+        let mut indexed = Vec::new();
+        let mut edited = Vec::new();
+        for (path, hash) in files {
+            match self.candidate_state(&path, &hash, git_sha) {
+                CandidateFile::Indexed => indexed.push((path, hash)),
+                CandidateFile::Edited => edited.extend(self.reparse_types(&path, name)),
+                CandidateFile::Deleted => {}
+            }
+        }
+        Ok(TypeCandidates::Found { indexed, edited })
+    }
+
+    async fn function_candidates(
+        &self,
+        name: &str,
+        revision: &str,
+        manifest: Option<&crate::database::resolution::RevisionPaths>,
+    ) -> Result<FunctionCandidates> {
         let (bare_name, owner_path) = crate::types::split_callee_edge(name);
-        // Step 1: Get candidate file paths from symbol_filename table
-        let unique_file_paths = self
+        let paths = self
             .symbol_filename_store
             .get_filenames_for_symbol(bare_name)
             .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this function: the on-miss path is the
-            // only one that can still find it, in an edit the index has
-            // never seen.
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::PathsNotInTree)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
+        if paths.is_empty() {
+            return Ok(FunctionCandidates::Missing(Absent::PathsNotInTree));
         }
-
-        // Step 2: Use manifest to get hashes for candidate files (fast HashMap lookups)
-        let mut resolved_hashes = Vec::new();
-        for file_path in &unique_file_paths {
-            if let Some(hash) = git_manifest.hash_of(file_path) {
-                resolved_hashes.push((file_path.clone(), hash));
+        let cached;
+        let manifest = match manifest {
+            Some(manifest) => manifest,
+            None => {
+                cached = self.git_manifest_cached(revision).await?;
+                &cached
             }
+        };
+        if !revision.is_empty() && manifest.is_empty() {
+            return Ok(FunctionCandidates::Missing(
+                self.why_nothing_resolved(revision),
+            ));
         }
-
-        if resolved_hashes.is_empty() {
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::PathsNotInTree)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
+        let files: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| manifest.hash_of(&path).map(|hash| (path, hash)))
+            .collect();
+        if files.is_empty() {
+            return Ok(FunctionCandidates::Missing(Absent::PathsNotInTree));
         }
-
         let matches = self
-            .functions_in_candidate_files(bare_name, revision, &resolved_hashes)
+            .functions_in_candidate_files(bare_name, revision, &files)
             .await?;
         let matches = Self::only_addressed_owner(matches, owner_path);
-
-        // Step 4: Pick the best result (prefer implementation over declaration)
-        if matches.is_empty() {
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::ContentNotIndexed)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
-        }
-
-        Ok(self.choose_definition_in(matches, context))
+        Ok(if matches.is_empty() {
+            FunctionCandidates::Missing(Absent::ContentNotIndexed)
+        } else {
+            FunctionCandidates::Found(matches)
+        })
     }
 
     async fn functions_in_candidate_files(
@@ -3879,66 +3971,12 @@ impl DatabaseManager {
         name: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
-        // A spelled path (`Arc::new`) names the owner as well as the
-        // definition: the bare name drives every lookup below, and the rows
-        // it finds are kept only where the path addresses their owner. A
-        // bare name answers as before; the misses still report the name as
-        // spelled.
-        let (bare_name, owner_path) = crate::types::split_callee_edge(name);
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full function records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(bare_name)
-            .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this function: only the on-miss path can
-            // still find it, in an edit the index has never seen.
-            return self
-                .functions_not_at_revision(name, git_sha, Absent::PathsNotInTree)
-                .await;
-        }
-
-        tracing::debug!(
-            "find_all_functions_git_aware: Found {} unique files for function '{}'",
-            unique_file_paths.len(),
-            name
-        );
-
-        // Step 2: Resolve file paths to git hashes at target commit, through
-        // the cached manifest. Resolving them against the repository on every
-        // call cost one git tree walk per lookup: following a handover through
-        // a name with forty definitions did forty of them and took fourteen
-        // seconds, where the manifest is read once. It is also what
-        // `find_function_with_manifest` already resolves against, so the two
-        // paths now agree about which blob a path has at a revision.
-        let git_manifest = self.git_manifest_cached(git_sha).await?;
-        let resolved_hashes: Vec<(String, String)> = unique_file_paths
-            .iter()
-            .filter_map(|file_path| {
-                git_manifest
-                    .hash_of(file_path)
-                    .map(|hash| (file_path.clone(), hash.to_string()))
-            })
-            .collect();
-        if resolved_hashes.is_empty() {
-            return self
-                .functions_not_at_revision(name, git_sha, self.why_nothing_resolved(git_sha))
-                .await;
-        }
-
-        let matches = self
-            .functions_in_candidate_files(bare_name, git_sha, &resolved_hashes)
-            .await?;
-        let matches = Self::only_addressed_owner(matches, owner_path);
-
-        // Step 4: Filter out declarations but keep all implementations
-        if matches.is_empty() {
-            // Not a resolution failure: the revision is known and no row holds
-            // the content it has. Either way the symbol is not in that tree.
-            return self
-                .functions_not_at_revision(name, git_sha, Absent::ContentNotIndexed)
-                .await;
-        }
+        let matches = match self.function_candidates(name, git_sha, None).await? {
+            FunctionCandidates::Found(matches) => matches,
+            FunctionCandidates::Missing(why) => {
+                return self.functions_not_at_revision(name, git_sha, why).await
+            }
+        };
 
         let mut implementations = self.filter_implementations_only(matches);
         // A stable order, so two runs and two readers see the same list. The
@@ -4324,8 +4362,19 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| workdir.all_functions_iter().collect(),
+            |function| &function.name,
+            |function| FunctionInfo {
+                calls: None,
+                types: None,
+                ..function.clone()
+            },
+        )?;
         self.search_manager
-            .search_functions_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_functions(pattern, git_sha, scope)
             .await
     }
 
@@ -4334,8 +4383,19 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionLocation>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| workdir.all_functions_iter().collect(),
+            |function| &function.name,
+            |function| FunctionLocation {
+                name: function.name.clone(),
+                file_path: function.file_path.clone(),
+                line_start: function.line_start,
+            },
+        )?;
         self.search_manager
-            .list_function_locations(pattern, git_sha)
+            .list_function_locations(pattern, git_sha, scope)
             .await
     }
 
@@ -4564,46 +4624,16 @@ impl DatabaseManager {
 
     /// Find all type definitions with an exact name at a specific git commit.
     pub async fn find_types_git_aware(&self, name: &str, git_sha: &str) -> Result<Vec<TypeInfo>> {
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full type records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(name)
-            .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this type: only the on-miss path can
-            // still find it, in an edit the index has never seen.
-            return self
-                .types_not_at_revision(name, git_sha, Absent::PathsNotInTree)
-                .await;
-        }
-
-        // Step 2: Resolve file paths to git hashes at target commit
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&unique_file_paths, git_sha)
-            .await?;
-        if resolved_hashes.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return self.types_not_at_revision(name, git_sha, why).await;
-        }
-
-        // Step 3: stat (and, on a mismatch, hash) each candidate against the
-        // blob it has at this revision. A match keeps its hash for one batched
-        // DB query — the common case pays for a stat and nothing else; a
-        // difference is an edit, answered by parsing that one file; a
-        // deletion answers nothing for that candidate.
-        let mut trusted_hashes: Vec<String> = Vec::new();
-        let mut matches: Vec<TypeInfo> = Vec::new();
-        for (file_path, git_hash) in &resolved_hashes {
-            match self.candidate_state(file_path, git_hash, git_sha) {
-                CandidateFile::Indexed => trusted_hashes.push(git_hash.clone()),
-                CandidateFile::Edited => matches.extend(self.reparse_types(file_path, name)),
-                CandidateFile::Deleted => {}
+        let (indexed, mut matches) = match self.type_candidates(name, git_sha).await? {
+            TypeCandidates::Found { indexed, edited } => (indexed, edited),
+            TypeCandidates::Missing(why) => {
+                return self.types_not_at_revision(name, git_sha, why).await
             }
-        }
-        if !trusted_hashes.is_empty() {
+        };
+        if !indexed.is_empty() {
             matches.extend(
                 self.type_store
-                    .find_by_git_hashes(&trusted_hashes, Some(name), None)
+                    .find_by_file_versions(name, &indexed)
                     .await?,
             );
         }
@@ -4670,8 +4700,23 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| {
+                workdir
+                    .all_types_iter()
+                    .filter(|ty| ty.kind != "typedef")
+                    .collect()
+            },
+            |ty| &ty.name,
+            |ty| TypeInfo {
+                types: None,
+                ..ty.clone()
+            },
+        )?;
         self.search_manager
-            .search_types_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_types(pattern, git_sha, scope, " AND kind != 'typedef'")
             .await
     }
 
@@ -4755,39 +4800,32 @@ impl DatabaseManager {
         name: &str,
         git_sha: &str,
     ) -> Result<Option<TypedefInfo>> {
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full typedef records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(name)
-            .await?;
-        if unique_file_paths.is_empty() {
-            return Ok(None);
+        let (indexed, edited) = match self.type_candidates(name, git_sha).await? {
+            TypeCandidates::Found { indexed, edited } => (indexed, edited),
+            TypeCandidates::Missing(why) => {
+                return self.typedef_not_at_revision(name, git_sha, why).await
+            }
+        };
+        if let Some(alias) = edited
+            .into_iter()
+            .filter(|ty| ty.name == name)
+            .find_map(TypeInfo::into_typedef)
+        {
+            return Ok(Some(alias));
         }
-
-        // Step 2: Resolve file paths to git hashes at target commit
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&unique_file_paths, git_sha)
-            .await?;
-        if resolved_hashes.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return self.typedef_not_at_revision(name, git_sha, why).await;
+        if !indexed.is_empty() {
+            if let Some(alias) = self
+                .typedef_store
+                .find_by_file_versions(name, &indexed)
+                .await?
+                .into_iter()
+                .next()
+            {
+                return Ok(Some(alias));
+            }
         }
-
-        // Step 3: Direct targeted search using git hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
-        let typedefs = self
-            .typedef_store
-            .find_by_git_hashes(&hash_values, Some(name))
-            .await?;
-
-        if typedefs.is_empty() {
-            return self
-                .typedef_not_at_revision(name, git_sha, Absent::ContentNotIndexed)
-                .await;
-        }
-
-        // Return the first match
-        Ok(typedefs.into_iter().next())
+        self.typedef_not_at_revision(name, git_sha, Absent::ContentNotIndexed)
+            .await
     }
 
     pub async fn get_all_typedefs(&self) -> Result<Vec<TypedefInfo>> {
@@ -4816,8 +4854,20 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
+        let scope = self.fuzzy_workdir(
+            git_sha,
+            pattern,
+            |workdir| {
+                workdir
+                    .all_types_iter()
+                    .filter(|ty| ty.kind == "typedef")
+                    .collect()
+            },
+            |ty| &ty.name,
+            Clone::clone,
+        )?;
         self.search_manager
-            .search_typedefs_fuzzy_git_aware(pattern, git_sha)
+            .fuzzy_typedefs(pattern, git_sha, scope)
             .await
     }
 
@@ -4848,20 +4898,18 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
-        let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
-
-        let mut db_results = self
+        let (mut local, overlaid) = self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
+        local.retain(|ty| ty.kind != "typedef");
+        let indexed = self
             .search_manager
             .search_types_regex_git_aware(pattern, git_sha)
             .await?;
-
-        // Filter out DB results from dirty/deleted files, then prepend workdir matches
-        db_results.retain(|t| !overlaid.contains(&t.file_path));
-
-        let mut merged = workdir_matches;
-        merged.extend(db_results);
-        Ok(merged)
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |ty| &ty.file_path,
+        ))
     }
 
     /// Search typedefs using regex patterns on the name column without git awareness (non-git-aware)
@@ -4887,9 +4935,21 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
-        self.search_manager
+        let (types, overlaid) = self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
+        let local = types
+            .into_iter()
+            .filter_map(TypeInfo::into_typedef)
+            .collect();
+        let indexed = self
+            .search_manager
             .search_typedefs_regex_git_aware(pattern, git_sha)
-            .await
+            .await?;
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |alias| &alias.file_path,
+        ))
     }
 
     async fn store_functions(
@@ -4951,19 +5011,17 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
-        let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_functions_regex(pattern));
-
-        let mut db_results = self
+        let (local, overlaid) = self.search_workdir(git_sha, |w| w.find_functions_regex(pattern));
+        let indexed = self
             .search_manager
             .search_functions_regex_git_aware(pattern, git_sha)
             .await?;
-
-        db_results.retain(|f| !overlaid.contains(&f.file_path));
-
-        let mut merged = workdir_matches;
-        merged.extend(db_results);
-        Ok(merged)
+        Ok(Self::merge_search_results(
+            local,
+            &overlaid,
+            indexed,
+            |function| &function.file_path,
+        ))
     }
 
     // Call relationship operations
@@ -10575,6 +10633,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regex_search_preserves_all_matches_and_shared_bodies() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        db.set_git_only(true);
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let expected = [
+            ("read_first", "shared body"),
+            ("read_second", "distinct body"),
+            ("read_third", "shared body"),
+        ];
+        let functions = expected.map(|(name, body)| {
+            let mut function = test_function(name, "a.c", &hash);
+            function.body = body.into();
+            function
+        });
+        db.insert_functions(functions.into()).await.unwrap();
+        let results = db
+            .search_functions_regex_git_aware("^READ_", &revision)
+            .await
+            .unwrap();
+        let mut matches: Vec<_> = results
+            .iter()
+            .map(|function| (function.name.as_str(), function.body.as_str()))
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, expected);
+    }
+
+    #[tokio::test]
+    async fn function_search_preserves_method_metadata_without_relationships() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        db.set_git_only(true);
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let mut method = test_function("read_value", "a.c", &hash);
+        method.qualifier = Some("Widget".into());
+        method.method_qualifiers = Some("const &".into());
+        method.is_virtual = true;
+        method.types = Some(vec!["Widget".into()]);
+        db.insert_functions(vec![method.clone()]).await.unwrap();
+
+        for results in [
+            db.search_functions_fuzzy("read_val").await,
+            db.search_functions_fuzzy_git_aware("read_val", &revision)
+                .await,
+            db.search_functions_regex("^read_value$").await,
+            db.search_functions_regex_git_aware("^read_value$", &revision)
+                .await,
+        ] {
+            let results = results.unwrap();
+            assert_eq!(results.len(), 1);
+            let found = &results[0];
+            assert_eq!(found.body, method.body);
+            assert_eq!(found.qualifier, method.qualifier);
+            assert_eq!(found.method_qualifiers, method.method_qualifiers);
+            assert!(found.is_virtual);
+            assert!(found.calls.is_none() && found.types.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn function_listing_and_suggestions_use_revision_metadata_without_loading_bodies() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -10663,11 +10780,59 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
         let output = anstream::adapter::strip_str(&output).to_string();
         assert!(output.contains("Did you mean:"), "{output}");
-        assert!(output.contains("func --git listing_match ("), "{output}");
         assert!(
-            output.contains("func --git listing_match_extra ("),
+            output.contains(&format!("func --git {second} listing_match\n")),
             "{output}"
         );
+        assert!(
+            output.contains(&format!("func --git {second} listing_match_extra\n")),
+            "{output}"
+        );
+
+        db.set_git_only(false);
+        std::fs::write(
+            repo.join("a.c"),
+            "int listing_renamed(void) { return 42; }\n",
+        )
+        .unwrap();
+        db.note_repl_command();
+        let partial = db
+            .list_function_locations("listing_match", &second)
+            .await
+            .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].name, "listing_match_extra");
+        let locations = db
+            .list_function_locations(suggestion_pattern, &second)
+            .await
+            .unwrap();
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].name, "listing_renamed");
+        assert_eq!(locations[0].line_start, 1);
+        assert_eq!(locations[1].name, "listing_match_extra");
+        let renamed = db
+            .search_functions_fuzzy_git_aware("listing_renamed", &second)
+            .await
+            .unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert!(renamed[0].body.contains("return 42"));
+        let mut output = Vec::new();
+        crate::search::query_function_or_macro_to_writer_verbose(
+            &db,
+            suggestion_pattern,
+            &second,
+            &mut output,
+            false,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        assert!(
+            output.contains(&format!("func --git {second} listing_renamed\n")),
+            "{output}"
+        );
+        assert!(!output.contains(" listing_match\n"), "{output}");
     }
 
     #[tokio::test]
@@ -11019,6 +11184,26 @@ mod tests {
         assert_eq!(chosen.function.file_path, arms_path);
         assert_eq!(chosen.function.guard.as_deref(), Some("defined(CONFIG_A)"));
         assert_eq!(chosen.others.len(), 3);
+        for search in [
+            db.search_functions_fuzzy_git_aware("pick", &revision).await,
+            db.search_functions_regex_git_aware("^pick$", &revision)
+                .await,
+        ] {
+            let mut found = search.unwrap();
+            found.sort_by_key(|row| (row.file_path.clone(), row.line_start));
+            let found_sites: Vec<_> = found
+                .iter()
+                .map(|row| {
+                    (
+                        row.file_path.as_str(),
+                        row.git_file_hash.as_str(),
+                        row.line_start,
+                        row.guard.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(found_sites, sites);
+        }
     }
 
     #[tokio::test]
@@ -11242,6 +11427,338 @@ mod tests {
         files.sort_unstable();
 
         assert_eq!(files, vec!["a.c", "b.c"]);
+    }
+
+    async fn typedef_checkout(
+        headers: &[&str],
+    ) -> (tempfile::TempDir, DatabaseManager, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        for path in headers {
+            std::fs::write(repo.join(path), "typedef int Count;\n").unwrap();
+            git(repo, &["add", path]);
+        }
+        git(repo, &["commit", "-qm", "initial"]);
+        let old = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["commit", "--allow-empty", "-qm", "second"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let db = test_db(repo).await;
+        let aliases = headers
+            .iter()
+            .map(|path| TypedefInfo {
+                name: "Count".into(),
+                file_path: path.to_string(),
+                git_file_hash: git(repo, &["rev-parse", &format!("HEAD:{path}")]),
+                line_start: 1,
+                underlying_type: "int".into(),
+                definition: "typedef int Count;".into(),
+            })
+            .collect();
+        db.insert_typedefs(aliases).await.unwrap();
+        (dir, db, head, old)
+    }
+
+    #[tokio::test]
+    async fn fuzzy_limit_counts_visible_results_across_local_and_indexed_files() {
+        let (repo, db, head, _) = overlay_checkout_fixture().await;
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let mut functions: Vec<_> = (0..1000)
+            .map(|version| test_function("visible", "a.c", &format!("{version:040x}")))
+            .collect();
+        functions.push(test_function("visible", "a.c", &hash));
+        functions
+            .extend((0..101).map(|index| test_function(&format!("visible_{index}"), "a.c", &hash)));
+        db.function_store.insert_batch(functions).await.unwrap();
+        let local = repo.path().join("local.c");
+        std::fs::write(&local, "int visible_local(void) { return 1; }\n").unwrap();
+        git(repo.path(), &["add", "local.c"]);
+        let exact = db.list_function_locations("visible", &head).await.unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].name, "visible");
+        let partial = db.list_function_locations("vis", &head).await.unwrap();
+        assert_eq!(partial.len(), 100);
+        assert_eq!(partial[0].name, "visible_local");
+        assert!(partial[1..].iter().all(|row| row.file_path == "a.c"));
+
+        std::fs::write(
+            local,
+            "int vis(void) { return 2; }\nint visible(void) { return 3; }\n",
+        )
+        .unwrap();
+        db.note_repl_command();
+        let only_local = db.list_function_locations("vis", &head).await.unwrap();
+        assert_eq!(only_local.len(), 1);
+        assert_eq!(only_local[0].name, "vis");
+        let both = db.list_function_locations("visible", &head).await.unwrap();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|row| row.name == "visible"));
+        assert_eq!(both[0].file_path, "local.c");
+        assert_eq!(both[1].file_path, "a.c");
+    }
+
+    #[tokio::test]
+    async fn fuzzy_search_prefers_visible_exact_matches() {
+        let (dir, db, head, old) = typedef_checkout(&["a.h", "b.h"]).await;
+        std::fs::write(
+            dir.path().join("a.h"),
+            "typedef long CountLocal;\nstruct CountStruct { int n; };\n",
+        )
+        .unwrap();
+        let exact = db
+            .search_typedefs_fuzzy_git_aware("Count", &head)
+            .await
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].file_path, "b.h");
+        let aliases = db
+            .search_typedefs_fuzzy_git_aware("Cou%", &head)
+            .await
+            .unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].name, "CountLocal");
+        assert_eq!(aliases[0].underlying_type, "long");
+        assert_eq!(aliases[1].name, "Count");
+        let types = db
+            .search_types_fuzzy_git_aware("Cou%", &head)
+            .await
+            .unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].name, "CountStruct");
+        let mut output = Vec::new();
+        crate::search::query_type_or_typedef_to_writer(&db, "Cou%", &head, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        for name in ["CountStruct", "CountLocal", "Count"] {
+            assert!(
+                output.contains(&format!("type --git {head} {name}\n")),
+                "{output}"
+            );
+        }
+
+        std::fs::remove_file(dir.path().join("b.h")).unwrap();
+        db.note_repl_command();
+        let partial = db
+            .search_typedefs_fuzzy_git_aware("Count", &head)
+            .await
+            .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].name, "CountLocal");
+        let original = db
+            .search_typedefs_fuzzy_git_aware("Count", &old)
+            .await
+            .unwrap();
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().all(|alias| alias.name == "Count"));
+    }
+
+    #[tokio::test]
+    async fn regex_replaces_only_the_changed_headers_matches() {
+        let (dir, db, head, old) = typedef_checkout(&["a.h", "b.h", "c.h"]).await;
+        std::fs::write(
+            dir.path().join("a.h"),
+            "typedef long Size;\nstruct Count { int n; };\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("c.h")).unwrap();
+        let pattern = "^(count|SIZE)$";
+        let aliases = db
+            .search_typedefs_regex_git_aware(pattern, &head)
+            .await
+            .unwrap();
+        let rows: Vec<_> = aliases
+            .iter()
+            .map(|alias| {
+                (
+                    alias.name.as_str(),
+                    alias.file_path.as_str(),
+                    alias.underlying_type.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("Size", "a.h", "long"), ("Count", "b.h", "int")]);
+        let types = db
+            .search_types_regex_git_aware(pattern, &head)
+            .await
+            .unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].kind, "struct");
+        let original = db
+            .search_typedefs_regex_git_aware(pattern, &old)
+            .await
+            .unwrap();
+        assert_eq!(original.len(), 3);
+        assert!(original.iter().all(|alias| alias.name == "Count"));
+    }
+
+    #[tokio::test]
+    async fn exact_typedef_follows_local_edits_only_at_checkout() {
+        let (dir, db, head, old) = typedef_checkout(&["count.h"]).await;
+        let header = dir.path().join("count.h");
+        std::fs::write(&header, "typedef long Count;\n").unwrap();
+        let local = db
+            .find_typedef_git_aware("Count", &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(local.underlying_type, "long");
+        assert_eq!(local.definition, "typedef long Count;");
+        std::fs::write(&header, "struct Count { int n; };\ntypedef int Size;\n").unwrap();
+        db.note_repl_command();
+        assert!(db
+            .find_typedef_git_aware("Count", &head)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.find_typedef_git_aware("Size", &head)
+                .await
+                .unwrap()
+                .unwrap()
+                .file_path,
+            "count.h"
+        );
+        std::fs::remove_file(header).unwrap();
+        std::fs::write(dir.path().join("added.h"), "typedef int Added;\n").unwrap();
+        git(dir.path(), &["add", "added.h"]);
+        db.note_repl_command();
+        assert!(db
+            .find_typedef_git_aware("Count", &head)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.find_typedef_git_aware("Added", &head)
+                .await
+                .unwrap()
+                .unwrap()
+                .file_path,
+            "added.h"
+        );
+        for revision in [&old, &head] {
+            db.set_git_only(revision == &head);
+            let indexed = db
+                .find_typedef_git_aware("Count", revision)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed.underlying_type, "int");
+            assert!(db
+                .find_typedef_git_aware("Added", revision)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn edited_multiline_typedef_is_shown_once() {
+        let (dir, db, head, _) = typedef_checkout(&["a.h", "b.h"]).await;
+        let definition = "typedef struct {\n    int n;\n} Metric;";
+        std::fs::write(dir.path().join("a.h"), definition).unwrap();
+        let remaining = db
+            .find_typedef_git_aware("Count", &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.file_path, "b.h");
+        let metric = db
+            .find_typedef_git_aware("Metric", &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metric.underlying_type, "struct { int n; }");
+        assert_eq!(metric.definition, definition);
+        let mut output = Vec::new();
+        crate::search::query_type_or_typedef_to_writer(&db, "Metric", &head, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches(definition).count(), 1, "{output}");
+        assert!(!output.contains("Found both"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn type_search_and_lookup_follow_a_renamed_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let definition = "struct record { int value; };";
+        let alias = "typedef struct record record_t;";
+        std::fs::write(repo.join("old.h"), format!("{definition}\n{alias}\n")).unwrap();
+        git(repo, &["add", "old.h"]);
+        git(repo, &["commit", "-q", "-m", "initial"]);
+        let first = git(repo, &["rev-parse", "HEAD"]);
+        let hash = git(repo, &["rev-parse", "HEAD:old.h"]);
+        git(repo, &["mv", "old.h", "new.h"]);
+        git(repo, &["commit", "-q", "-m", "rename"]);
+        let second = git(repo, &["rev-parse", "HEAD"]);
+        let db = test_db(repo).await;
+        db.set_git_only(true);
+        let paths = ["old.h", "new.h"];
+        db.insert_types(
+            paths
+                .map(|path| TypeInfo {
+                    name: "record".into(),
+                    file_path: path.into(),
+                    git_file_hash: hash.clone(),
+                    line_start: 1,
+                    kind: "struct".into(),
+                    size: None,
+                    members: Vec::new(),
+                    definition: definition.into(),
+                    types: None,
+                    qualifier: None,
+                })
+                .into(),
+        )
+        .await
+        .unwrap();
+        db.insert_typedefs(
+            paths
+                .map(|path| TypedefInfo {
+                    name: "record_t".into(),
+                    file_path: path.into(),
+                    git_file_hash: hash.clone(),
+                    line_start: 2,
+                    underlying_type: "struct record".into(),
+                    definition: alias.into(),
+                })
+                .into(),
+        )
+        .await
+        .unwrap();
+        for (sha, path) in [(&first, "old.h"), (&second, "new.h")] {
+            for result in [
+                db.find_types_git_aware("record", sha).await,
+                db.search_types_regex_git_aware("^record$", sha).await,
+            ] {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_path, path);
+            }
+            let types = db
+                .search_types_fuzzy_git_aware("record", sha)
+                .await
+                .unwrap();
+            assert!(!types.is_empty() && types.iter().all(|row| row.file_path == path));
+            let found = db
+                .find_typedef_git_aware("record_t", sha)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.file_path, path);
+            for result in [
+                db.search_typedefs_fuzzy_git_aware("record_t", sha).await,
+                db.search_typedefs_regex_git_aware("^record_t$", sha).await,
+            ] {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_path, path);
+            }
+        }
     }
 
     #[tokio::test]

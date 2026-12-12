@@ -703,32 +703,17 @@ impl TypeStore {
         Ok(result)
     }
 
-    /// Helper function to find types by git_file_hashes with optional filters
-    pub async fn find_by_git_hashes(
+    pub async fn find_by_file_versions(
         &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-        kind_filter: Option<&str>,
+        name: &str,
+        files: &[(String, String)],
     ) -> Result<Vec<TypeInfo>> {
         let table = self.connection.open_table("types").execute().await?;
         let mut types = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = hash_conditions.join(" OR ");
-
-            if let Some(name) = name_filter {
-                filter = format!("({}) AND name = '{}'", filter, name.replace("'", "''"));
-            }
-
-            if let Some(kind) = kind_filter {
-                filter = format!("({}) AND kind = '{}'", filter, kind.replace("'", "''"));
-            }
-
+        let name = name.replace("'", "''");
+        for chunk in files.chunks(100) {
+            let versions = super::file_versions_filter(chunk);
+            let filter = format!("{versions} AND name = '{name}'");
             let results = table
                 .query()
                 .only_if(filter)
@@ -866,7 +851,8 @@ impl TypedefStore {
             .map(|typedef| {
                 let full_definition = format!(
                     "// Underlying type: {}\n{}",
-                    typedef.underlying_type, typedef.definition
+                    typedef.underlying_type.replace(['\r', '\n'], " "),
+                    typedef.definition
                 );
 
                 TypeInfo {
@@ -1021,27 +1007,17 @@ impl TypedefStore {
         Ok(result)
     }
 
-    /// Helper function to find typedefs by git_file_hashes with optional name filter
-    pub async fn find_by_git_hashes(
+    pub async fn find_by_file_versions(
         &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
+        name: &str,
+        files: &[(String, String)],
     ) -> Result<Vec<TypedefInfo>> {
         let table = self.connection.open_table("types").execute().await?;
         let mut typedefs = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = format!("({}) AND kind = 'typedef'", hash_conditions.join(" OR "));
-
-            if let Some(name) = name_filter {
-                filter = format!("{} AND name = '{}'", filter, name.replace("'", "''"));
-            }
-
+        let name = name.replace("'", "''");
+        for chunk in files.chunks(100) {
+            let versions = super::file_versions_filter(chunk);
+            let filter = format!("{versions} AND name = '{name}' AND kind = 'typedef'");
             let results = table
                 .query()
                 .only_if(filter)
@@ -1117,21 +1093,7 @@ impl TypedefStore {
             }
         };
 
-        // Extract underlying type from definition field
-        let (underlying_type, actual_definition) = if definition.starts_with("// Underlying type: ")
-        {
-            if let Some(newline_pos) = definition.find('\n') {
-                let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                let actual_def = &definition[newline_pos + 1..];
-                (underlying_line.to_string(), actual_def.to_string())
-            } else {
-                // Fallback if format is unexpected
-                ("unknown".to_string(), definition.to_string())
-            }
-        } else {
-            // No underlying type info embedded, use definition as-is
-            ("unknown".to_string(), definition.to_string())
-        };
+        let (underlying_type, definition) = decode_typedef(definition);
 
         Ok(Some(TypedefInfo {
             name: name_array.value(row).to_string(),
@@ -1139,7 +1101,49 @@ impl TypedefStore {
             git_file_hash: git_file_hash_array.value(row).to_string(),
             line_start: line_array.value(row) as u32,
             underlying_type,
-            definition: actual_definition,
+            definition,
         }))
+    }
+}
+
+pub(super) fn decode_typedef(definition: String) -> (String, String) {
+    let Some(text) = definition.strip_prefix("// Underlying type: ") else {
+        return ("unknown".into(), definition);
+    };
+    match text.find("\ntypedef").or_else(|| text.find('\n')) {
+        Some(offset) => (
+            text[..offset]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            text[offset + 1..].into(),
+        ),
+        None => ("unknown".into(), definition),
+    }
+}
+
+#[test]
+fn legacy_multiline_typedef_keeps_the_original_declaration() {
+    let declaration = "typedef struct {\n    int n;\n} Metric;";
+    let stored = format!("// Underlying type: struct {{\n    int n;\n}}\n{declaration}");
+    let (underlying, source) = decode_typedef(stored);
+    assert_eq!(underlying, "struct { int n; }");
+    assert_eq!(source, declaration);
+}
+
+impl TypeInfo {
+    pub(super) fn into_typedef(self) -> Option<TypedefInfo> {
+        if self.kind != "typedef" {
+            return None;
+        }
+        let (underlying_type, definition) = decode_typedef(self.definition);
+        Some(TypedefInfo {
+            name: self.name,
+            file_path: self.file_path,
+            git_file_hash: self.git_file_hash,
+            line_start: self.line_start,
+            underlying_type,
+            definition,
+        })
     }
 }
