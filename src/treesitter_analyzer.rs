@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 15;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 16;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -16297,9 +16297,9 @@ impl TreeSitterAnalyzer {
     }
 
     /// Whether one body rebinds the RHS outside its own class
-    /// statements: writes, imports, walruses, parameters (they are
-    /// R4's), nested def names. Class statements named for the RHS
-    /// belong to R3 and never fire here.
+    /// statements: writes, imports, walruses, with/except/case/del
+    /// targets, parameters (they are R4's), nested def names. Class
+    /// statements named for the RHS belong to R3 and never fire here.
     fn python_scope_rebinds(
         body: tree_sitter::Node,
         source: &str,
@@ -16307,7 +16307,10 @@ impl TreeSitterAnalyzer {
         cap_at: usize,
         post_only: bool,
     ) -> bool {
-        // The body's own function parameters bind first.
+        // The body's own function parameters bind first. A parameter
+        // shadows the capture itself, not just later writes, so this
+        // check stays unconditional under post_only: a parameter named
+        // for the RHS means the alias no longer proves the class.
         if let Some(func) = body.parent().filter(|parent| {
             parent.kind() == "function_definition"
                 && parent
@@ -16316,18 +16319,7 @@ impl TreeSitterAnalyzer {
         }) {
             if func
                 .child_by_field_name("parameters")
-                .is_some_and(|params| {
-                    let mut cursor = params.walk();
-                    let mut found = false;
-                    for child in params.children(&mut cursor) {
-                        if child.kind() == "identifier" && source[child.byte_range()].trim() == rhs
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                    found
-                })
+                .is_some_and(|params| Self::python_params_bind(params, source, rhs))
             {
                 return true;
             }
@@ -16387,6 +16379,38 @@ impl TreeSitterAnalyzer {
                     hit = node
                         .child_by_field_name("left")
                         .is_some_and(|left| Self::python_target_binds(left, source, rhs));
+                }
+                "with_item" => {
+                    hit = node.child_by_field_name("value").is_some_and(|value| {
+                        let mut bound = Vec::new();
+                        Self::python_header_as_targets(value, source, &mut bound);
+                        bound.iter().any(|held| held == rhs)
+                    });
+                }
+                "except_clause" => {
+                    // The header counts, but the suite still walks: a
+                    // later write in the handler rebinds too, so a
+                    // gated header hit must not prune the descent.
+                    if Self::python_except_binds(node, source, rhs)
+                        && (!post_only || node.start_byte() > cap_at)
+                    {
+                        return true;
+                    }
+                }
+                "case_pattern" => {
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(node, source, &mut bound);
+                    hit = bound.iter().any(|held| held == rhs);
+                }
+                "delete_statement" => {
+                    let mut bound = std::collections::HashSet::new();
+                    Self::python_delete_binds(
+                        node,
+                        source,
+                        &std::collections::HashSet::new(),
+                        &mut bound,
+                    );
+                    hit = bound.contains(rhs);
                 }
                 "global_statement" | "nonlocal_statement" => {
                     let mut cursor = node.walk();
@@ -30577,6 +30601,28 @@ mod python_alias_memo_tests {
     #[test]
     fn precapture_class_header_walrus_logs_exactly_r2() {
         let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    class K((B := Gadget)):\n        pass\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// Except-suite late write: a pre-capture except header counts, but the suite still
+    /// walks — g nests in the handler so the header is gated, and a
+    /// late handler write vetoes beside the dirty-capture one.
+    #[test]
+    fn fd_except_suite_late_write_logs_r2_r4() {
+        let source = "from m import B\ndef f():\n    x = 1\n    try:\n        pass\n    except E as B:\n        def g():\n            Alias = B\n            Alias()\n        B = None\n    return g\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 2, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+        assert!(matches!(vetoes[1], PythonAliasVeto::R4), "{vetoes:?}");
+    }
+
+    /// Except-suite clean: without the late write the gated header vetoes nothing
+    /// and the suite stays clean — only the dirty-capture veto fires.
+    #[test]
+    fn fd_except_suite_clean_logs_only_r2() {
+        let source = "from m import B\ndef f():\n    x = 1\n    try:\n        pass\n    except E as B:\n        def g():\n            Alias = B\n            Alias()\n        pass\n    return g\n";
         let vetoes = vetoes_of(source, "Alias");
         assert_eq!(vetoes.len(), 1, "{vetoes:?}");
         assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");

@@ -8839,3 +8839,325 @@ fn fb_global_skip_cost() {
         &[plain("Alias")],
     );
 }
+
+/// Class-name with rows: rebinding the class name through `with` breaks the
+/// proof — the alias no longer proves the class. A `with` target is
+/// function-local, so the alias reads the rebound name or raises.
+/// Without the with-arm walk every row files triple; without the whole with
+/// statement they stay bare.
+#[test]
+fn fd_with_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("with", "def f(cm):\n    with cm as Widget:\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("with-after", "def f(cm):\n    Alias = Widget\n    with cm as Widget:\n        pass\n    Alias()\n", "f"),
+        ("with-tuple", "def f(cm):\n    with cm as (Widget, x):\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("async-with", "async def f(cm):\n    async with cm as Widget:\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("outer", "def f(cm):\n    x = 1\n    with cm as Widget:\n        pass\n    def g():\n        Alias = Widget\n        Alias()\n    return g\n", "g"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name with controls: reads of the class in the header, and binds
+/// pruned inside a nested def, never break the proof. Without the whole with
+/// statement the nested row files bare.
+#[test]
+fn fd_with_controls() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("context-read", "def f(cm):\n    with Widget as x:\n        pass\n    Alias = Widget\n    Alias()\n"),
+        ("read-attr", "def f(cm):\n    with cm as Widget.x:\n        pass\n    Alias = Widget\n    Alias()\n"),
+        ("read-subscript", "def f(cm):\n    with cm as v[Widget]:\n        pass\n    Alias = Widget\n    Alias()\n"),
+        ("nested", "def f(cm):\n    with Widget as x:\n        def g():\n            with cm as Widget:\n                pass\n    Alias = Widget\n    Alias()\n"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name except rows: `except E as Widget` rebinds the class name, so the
+/// alias no longer proves the class. The with-body row pins the
+/// suite walk beside the header. Without the except-arm walk every row files
+/// triple; with only the suite walk the with-body row files triple.
+#[test]
+fn fd_except_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("except", "def f(v):\n    try:\n        pass\n    except E as Widget:\n        with v as x:\n            pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("except-star", "def f(v):\n    try:\n        pass\n    except* E as Widget:\n        pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("outer", "def f(v):\n    x = 1\n    try:\n        pass\n    except E as Widget:\n        pass\n    def g():\n        Alias = Widget\n        Alias()\n    return g\n", "g"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name except control: matching ON the class reads it; only `as Widget`
+/// binds. Stays triple.
+#[test]
+fn fd_except_controls() {
+    expect_calls(
+        &alias_src("def f(v):\n    try:\n        pass\n    except Widget as e:\n        pass\n    Alias = Widget\n    Alias()\n"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Class-name match rows: a capture or as-pattern for the class name rebinds
+/// it, so the alias no longer proves the class. Without the match-arm walk every
+/// row files triple; without the whole match statement they stay bare.
+#[test]
+fn fd_match_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("case", "def f(x):\n    match x:\n        case Widget:\n            pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("case-as", "def f(x):\n    match x:\n        case [y] as Widget:\n            pass\n    Alias = Widget\n    Alias()\n", "f"),
+        ("outer", "def f(x):\n    y = 1\n    match x:\n        case Widget:\n            pass\n    def g():\n        Alias = Widget\n        Alias()\n    return g\n", "g"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name match controls: class patterns, dotted paths, keyword labels
+/// and the subject read the class; none bind it. Without the whole match statement
+/// the subject row files bare.
+#[test]
+fn fd_match_controls() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("class-pattern", "def f(x):\n    match x:\n        case Widget():\n            pass\n    Alias = Widget\n    Alias()\n"),
+        ("dotted", "def f(x):\n    match x:\n        case m.Widget:\n            pass\n    Alias = Widget\n    Alias()\n"),
+        ("keyword", "def f(x):\n    match x:\n        case Gadget(Widget=1):\n            pass\n    Alias = Widget\n    Alias()\n"),
+        ("subject", "def f(x):\n    match Widget:\n        case 1:\n            pass\n    Alias = Widget\n    Alias()\n"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name del rows: deleting the class name unbinds it, so the proof
+/// breaks — the alias no longer proves the class. Without the del-arm walk every
+/// row files triple.
+#[test]
+fn fd_del_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        (
+            "del",
+            "def f():\n    Alias = Widget\n    del Widget\n    Alias()\n",
+        ),
+        (
+            "del-list",
+            "def f(t):\n    Alias = Widget\n    del [Widget]\n    Alias()\n",
+        ),
+        (
+            "del-tuple",
+            "def f(t):\n    Alias = Widget\n    del t, Widget\n    Alias()\n",
+        ),
+        (
+            "del-paren",
+            "def f(t):\n    Alias = Widget\n    del (Widget, t)\n    Alias()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name del controls: a module-scope delete never walks rule 4, and
+/// attribute/subscript deletes bind nothing. Stay triple.
+#[test]
+fn fd_del_controls() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        (
+            "module-del",
+            "Alias = Widget\ndel Widget\ndef f():\n    Alias()\n",
+        ),
+        (
+            "del-attr",
+            "def f(v):\n    del Widget.x\n    Alias = Widget\n    Alias()\n",
+        ),
+        (
+            "del-subscript",
+            "def f(v):\n    del v[Widget]\n    Alias = Widget\n    Alias()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name for-before regression: a loop target for the class name ahead
+/// of the alias keeps the proof broken in both scopes — function
+/// scope through the rule-4 for-arm, module scope through rule 3. Stay bare;
+/// no class-name arm touches them.
+#[test]
+fn fd_for_before_regression() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        (
+            "function",
+            "def f(xs):\n    for Widget in xs:\n        pass\n    Alias = Widget\n    Alias()\n",
+            "f",
+        ),
+        (
+            "module",
+            "for Widget in xs:\n    pass\nAlias = Widget\ndef f():\n    Alias()\n",
+            "f",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Standalone single-local class: with no module Widget anywhere, rule 3
+/// counts exactly the local class and the alias proves. Stays triple.
+#[test]
+fn fd_single_local_class_proves() {
+    expect_calls(
+        "def f():\n    class Widget:\n        pass\n    Alias = Widget\n    Alias()\n",
+        "f",
+        &[
+            plain("Alias"),
+            plain("Widget"),
+            init("test.f.<locals>.Widget"),
+        ],
+    );
+}
+
+/// Own-class del cost: deleting the function's own class after saving it in an
+/// alias drops that constructor edge — A still holds the class at
+/// runtime, so this bare is a declared loss. Without the del-arm walk it files triple.
+#[test]
+fn fd_single_local_del_cost() {
+    expect_calls(
+        "def f():\n    class Widget:\n        pass\n    Alias = Widget\n    del Widget\n    Alias()\n",
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Class-name param rows: a parameter named for the class shadows it, so the
+/// alias no longer proves the class — in every parameter form.
+/// With the direct-identifier recognizer restored, every row but the plain one
+/// files triple.
+#[test]
+fn fd_param_rows_hide_alias() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("plain", "def f(Widget):\n    Alias = Widget\n    Alias()\n", "f"),
+        ("default", "def f(Widget=None):\n    Alias = Widget\n    Alias()\n", "f"),
+        ("typed", "def f(Widget: int):\n    Alias = Widget\n    Alias()\n", "f"),
+        ("splat", "def f(*Widget):\n    Alias = Widget\n    Alias()\n", "f"),
+        ("dict-splat", "def f(**Widget):\n    Alias = Widget\n    Alias()\n", "f"),
+        (
+            "typed-default",
+            "def f(Widget: int = 0):\n    Alias = Widget\n    Alias()\n",
+            "f",
+        ),
+        ("kw-only", "def f(*, Widget=None):\n    Alias = Widget\n    Alias()\n", "f"),
+        (
+            "outer",
+            "def f(Widget=None):\n    x = 1\n    def g():\n        Alias = Widget\n        Alias()\n    return g\n",
+            "g",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Class-name param controls: defaults and annotations read the class but
+/// bind nothing, and a nested scope's parameters bind there, not
+/// here. Stay triple. Killers M-r4-params-defaults (whole-subtree
+/// read) turn the default and annotation rows bare, and
+/// M-params-defaults (shared helper) turns them bare too. (A nested
+/// def in first position still bares: the seed is pre-existing;
+/// F-d's new arms and parameter forms widen what reaches it. Every
+/// row here keeps a statement ahead of it.)
+#[test]
+fn fd_param_controls() {
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("default-read", "def f(x=Widget):\n    Alias = Widget\n    Alias()\n"),
+        ("annotation-read", "def f(x: Widget):\n    Alias = Widget\n    Alias()\n"),
+        (
+            "nested-def-param",
+            "def f():\n    x = 1\n    def g(Widget):\n        pass\n    Alias = Widget\n    Alias()\n",
+        ),
+        (
+            "lambda-param",
+            "def f():\n    h = lambda Widget: Widget\n    Alias = Widget\n    Alias()\n",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, "f");
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// F-d cost: a nested function written first in the body is checked
+/// as if it enclosed the alias, so its own parameters and
+/// with-targets can drop a valid edge — neither g-local binding
+/// touches f's C1. Both rows assert BARE as a declared loss; a later
+/// seed fix flips them visibly. Killers M-r4-params (first row) and
+/// M-r4-with (second row) turn them triple.
+#[test]
+fn fd_nested_first_position_cost() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("def-param", "def f():\n    def g(C1=None):\n        pass\n    A = C1\n    A()\n", "f"),
+        ("nested-with", "def f(cm):\n    def g():\n        with cm as C1:\n            pass\n    A = C1\n    A()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
