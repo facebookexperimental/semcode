@@ -3687,6 +3687,18 @@ impl DatabaseManager {
         }
     }
 
+    async fn type_files(&self, name: &str, git_sha: &str) -> Result<Option<Vec<(String, String)>>> {
+        let paths = self
+            .symbol_filename_store
+            .get_filenames_for_symbol(name)
+            .await?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let files = self.resolve_git_file_hashes(&paths, git_sha).await?;
+        Ok(Some(files.into_iter().collect()))
+    }
+
     async fn function_candidates(
         &self,
         name: &str,
@@ -4505,46 +4517,28 @@ impl DatabaseManager {
 
     /// Find all type definitions with an exact name at a specific git commit.
     pub async fn find_types_git_aware(&self, name: &str, git_sha: &str) -> Result<Vec<TypeInfo>> {
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full type records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(name)
-            .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this type: only the on-miss path can
-            // still find it, in an edit the index has never seen.
+        let Some(files) = self.type_files(name, git_sha).await? else {
             return self
                 .types_not_at_revision(name, git_sha, Absent::PathsNotInTree)
                 .await;
-        }
-
-        // Step 2: Resolve file paths to git hashes at target commit
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&unique_file_paths, git_sha)
-            .await?;
-        if resolved_hashes.is_empty() {
+        };
+        if files.is_empty() {
             let why = self.why_nothing_resolved(git_sha);
             return self.types_not_at_revision(name, git_sha, why).await;
         }
-
-        // Step 3: stat (and, on a mismatch, hash) each candidate against the
-        // blob it has at this revision. A match keeps its hash for one batched
-        // DB query — the common case pays for a stat and nothing else; a
-        // difference is an edit, answered by parsing that one file; a
-        // deletion answers nothing for that candidate.
-        let mut trusted_hashes: Vec<String> = Vec::new();
-        let mut matches: Vec<TypeInfo> = Vec::new();
-        for (file_path, git_hash) in &resolved_hashes {
-            match self.candidate_state(file_path, git_hash, git_sha) {
-                CandidateFile::Indexed => trusted_hashes.push(git_hash.clone()),
-                CandidateFile::Edited => matches.extend(self.reparse_types(file_path, name)),
+        let mut indexed = Vec::new();
+        let mut matches = Vec::new();
+        for (path, hash) in files {
+            match self.candidate_state(&path, &hash, git_sha) {
+                CandidateFile::Indexed => indexed.push((path, hash)),
+                CandidateFile::Edited => matches.extend(self.reparse_types(&path, name)),
                 CandidateFile::Deleted => {}
             }
         }
-        if !trusted_hashes.is_empty() {
+        if !indexed.is_empty() {
             matches.extend(
                 self.type_store
-                    .find_by_git_hashes(&trusted_hashes, Some(name), None)
+                    .find_by_file_versions(name, &indexed)
                     .await?,
             );
         }
@@ -4696,29 +4690,16 @@ impl DatabaseManager {
         name: &str,
         git_sha: &str,
     ) -> Result<Option<TypedefInfo>> {
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full typedef records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(name)
-            .await?;
-        if unique_file_paths.is_empty() {
+        let Some(files) = self.type_files(name, git_sha).await? else {
             return Ok(None);
-        }
-
-        // Step 2: Resolve file paths to git hashes at target commit
-        let resolved_hashes = self
-            .resolve_git_file_hashes(&unique_file_paths, git_sha)
-            .await?;
-        if resolved_hashes.is_empty() {
+        };
+        if files.is_empty() {
             let why = self.why_nothing_resolved(git_sha);
             return self.typedef_not_at_revision(name, git_sha, why).await;
         }
-
-        // Step 3: Direct targeted search using git hashes
-        let hash_values: Vec<String> = resolved_hashes.values().cloned().collect();
         let typedefs = self
             .typedef_store
-            .find_by_git_hashes(&hash_values, Some(name))
+            .find_by_file_versions(name, &files)
             .await?;
 
         if typedefs.is_empty() {
@@ -11262,6 +11243,87 @@ mod tests {
         files.sort_unstable();
 
         assert_eq!(files, vec!["a.c", "b.c"]);
+    }
+
+    #[tokio::test]
+    async fn type_search_and_lookup_follow_a_renamed_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let definition = "struct record { int value; };";
+        let alias = "typedef struct record record_t;";
+        std::fs::write(repo.join("old.h"), format!("{definition}\n{alias}\n")).unwrap();
+        git(repo, &["add", "old.h"]);
+        git(repo, &["commit", "-q", "-m", "initial"]);
+        let first = git(repo, &["rev-parse", "HEAD"]);
+        let hash = git(repo, &["rev-parse", "HEAD:old.h"]);
+        git(repo, &["mv", "old.h", "new.h"]);
+        git(repo, &["commit", "-q", "-m", "rename"]);
+        let second = git(repo, &["rev-parse", "HEAD"]);
+        let db = test_db(repo).await;
+        db.set_git_only(true);
+        let paths = ["old.h", "new.h"];
+        db.insert_types(
+            paths
+                .map(|path| TypeInfo {
+                    name: "record".into(),
+                    file_path: path.into(),
+                    git_file_hash: hash.clone(),
+                    line_start: 1,
+                    kind: "struct".into(),
+                    size: None,
+                    members: Vec::new(),
+                    definition: definition.into(),
+                    types: None,
+                    qualifier: None,
+                })
+                .into(),
+        )
+        .await
+        .unwrap();
+        db.insert_typedefs(
+            paths
+                .map(|path| TypedefInfo {
+                    name: "record_t".into(),
+                    file_path: path.into(),
+                    git_file_hash: hash.clone(),
+                    line_start: 2,
+                    underlying_type: "struct record".into(),
+                    definition: alias.into(),
+                })
+                .into(),
+        )
+        .await
+        .unwrap();
+        for (sha, path) in [(&first, "old.h"), (&second, "new.h")] {
+            for result in [
+                db.find_types_git_aware("record", sha).await,
+                db.search_types_regex_git_aware("^record$", sha).await,
+            ] {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_path, path);
+            }
+            let types = db
+                .search_types_fuzzy_git_aware("record", sha)
+                .await
+                .unwrap();
+            assert!(!types.is_empty() && types.iter().all(|row| row.file_path == path));
+            let found = db
+                .find_typedef_git_aware("record_t", sha)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.file_path, path);
+            for result in [
+                db.search_typedefs_fuzzy_git_aware("record_t", sha).await,
+                db.search_typedefs_regex_git_aware("^record_t$", sha).await,
+            ] {
+                let rows = result.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].file_path, path);
+            }
+        }
     }
 
     #[tokio::test]
