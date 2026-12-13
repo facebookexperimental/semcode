@@ -16,6 +16,9 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "hpp", // C++ header files
     "hxx", // C++ header files
     "h++", // C++ header files
+    "hip", // HIP sources (C++ dialect)
+    "cu",  // CUDA sources (C++ dialect)
+    "cuh", // CUDA headers
     "rs",  // Rust source files
     "py",  // Python source files
     "zig", // Zig source files
@@ -64,6 +67,9 @@ pub fn is_c_cpp_file(file_path: &str) -> bool {
         || file_path.ends_with(".hpp")
         || file_path.ends_with(".hxx")
         || file_path.ends_with(".h++")
+        || file_path.ends_with(".hip")
+        || file_path.ends_with(".cu")
+        || file_path.ends_with(".cuh")
 }
 
 /// Check if a file path is a Python file
