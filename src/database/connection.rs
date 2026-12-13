@@ -3463,7 +3463,11 @@ impl DatabaseManager {
         if !self.workdir_overlay_usable(git_sha) {
             return CandidateFile::Indexed;
         }
-        let abs_path = Path::new(&self.git_repo_path).join(file_path);
+        let root = Path::new(&self.git_repo_path);
+        if crate::worktree::has_symlink_parent(root, Path::new(file_path)) {
+            return CandidateFile::Deleted;
+        }
+        let abs_path = root.join(file_path);
         match self.working_copy.compare(&abs_path, expected_hash) {
             Ok(WorkingCopy::Same) => CandidateFile::Indexed,
             Ok(WorkingCopy::Different) => CandidateFile::Edited,
@@ -3485,12 +3489,12 @@ impl DatabaseManager {
     /// whatever compares it against one.
     fn reparse_file(&self, file_path: &str) -> Option<crate::treesitter_analyzer::FileAnalysis> {
         let abs_path = Path::new(&self.git_repo_path).join(file_path);
-        let content = std::fs::read_to_string(&abs_path).ok()?;
-        let hash = self.working_copy.blob_id_of(&abs_path).ok().flatten()?;
+        let bytes = std::fs::read(&abs_path).ok()?;
+        let hash = crate::worktree::blob_id(&bytes);
         let mut analyzer = TreeSitterAnalyzer::new().ok()?;
         let source_root = Some(Path::new(&self.git_repo_path));
         match analyzer.analyze_source_with_metadata(
-            &content,
+            &String::from_utf8_lossy(&bytes),
             Path::new(file_path),
             &hash,
             source_root,
@@ -5786,8 +5790,8 @@ impl DatabaseManager {
             CandidateFile::Deleted => return None,
             CandidateFile::Edited => {
                 let abs = Path::new(&self.git_repo_path).join(file_path);
-                if let Ok(text) = std::fs::read_to_string(abs) {
-                    return Some(text);
+                if let Ok(bytes) = std::fs::read(abs) {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
                 }
             }
             CandidateFile::Indexed => {}
@@ -12497,6 +12501,23 @@ mod tests {
         db.insert_functions(vec![caller, second]).await.unwrap();
 
         (repo_dir, db, first_sha, second_sha)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exact_function_lookup_ignores_replacements_even_on_a_cold_lookup() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        let path = repo.path().join("a.c");
+        std::fs::rename(&path, repo.path().join("target.c")).unwrap();
+        std::os::unix::fs::symlink("target.c", &path).unwrap();
+        let lookup = || db.find_function_git_aware("committed_caller", &revision);
+        assert!(lookup().await.unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        db.note_repl_command();
+        assert!(lookup().await.unwrap().is_none());
+        db.set_git_only(true);
+        assert!(lookup().await.unwrap().is_some());
     }
 
     #[tokio::test]

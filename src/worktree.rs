@@ -19,7 +19,7 @@ pub enum WorkingCopy {
     /// The file exists and holds something else: an edit, or a row from
     /// another revision. Which one it is takes a question to git.
     Different,
-    /// There is no such file.
+    /// The path is missing or is not a regular file.
     Absent,
 }
 
@@ -54,7 +54,7 @@ impl WorkingCopyHashes {
         Self::default()
     }
 
-    /// The blob id of a file on disk, or None if it is not there.
+    /// The blob ID of a regular file, or None for missing and non-regular paths.
     pub fn blob_id_of(&self, path: &Path) -> Result<Option<String>> {
         let key = path.to_string_lossy().into_owned();
         let Some(stat) = stat_of(path)? else {
@@ -94,22 +94,33 @@ impl WorkingCopyHashes {
     }
 }
 
-fn stat_of(path: &Path) -> Result<Option<(u64, i64)>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            Ok(Some((meta.len(), mtime)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+pub(crate) fn has_symlink_parent(root: &Path, relative: &Path) -> bool {
+    relative
+        .ancestors()
+        .skip(1)
+        .take_while(|parent| !parent.as_os_str().is_empty())
+        .any(|parent| root.join(parent).is_symlink())
+}
+
+pub(crate) fn source_metadata(path: &Path) -> std::io::Result<Option<gix::index::fs::Metadata>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match gix::index::fs::Metadata::from_path_no_follow(path) {
+        Ok(meta) => Ok(meta.is_file().then_some(meta)),
+        Err(err) if matches!(err.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
+fn stat_of(path: &Path) -> Result<Option<(u64, i64)>> {
+    Ok(source_metadata(path)?.map(|meta| {
+        let mtime = meta
+            .modified()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i64)
+            .unwrap_or(0);
+        (meta.len(), mtime)
+    }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
