@@ -59,6 +59,11 @@ enum Absent {
     ContentNotIndexed,
 }
 
+enum FunctionCandidates {
+    Found(Vec<FunctionInfo>),
+    Missing(Absent),
+}
+
 impl Absent {
     fn reason(self) -> &'static str {
         match self {
@@ -3625,10 +3630,6 @@ impl DatabaseManager {
         git_sha: &str,
     ) -> Result<Option<FunctionInfo>> {
         let git_manifest = self.git_manifest_cached(git_sha).await?;
-        if git_manifest.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return self.function_not_at_revision(name, git_sha, why).await;
-        }
         self.find_function_with_manifest(name, &git_manifest).await
     }
 
@@ -3644,15 +3645,6 @@ impl DatabaseManager {
         context: crate::domain::Context,
     ) -> Result<Resolution> {
         let git_manifest = self.git_manifest_cached(git_sha).await?;
-        if git_manifest.is_empty() {
-            let why = self.why_nothing_resolved(git_sha);
-            return Ok(self
-                .function_not_at_revision(name, git_sha, why)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
-        }
         self.find_function_with_manifest_reporting(name, &git_manifest, context)
             .await
     }
@@ -3681,60 +3673,63 @@ impl DatabaseManager {
             sha => sha,
         };
 
-        // A spelled path (`Arc::new`) names the owner as well as the
-        // definition: the bare name drives every lookup below, and the rows
-        // it finds are kept only where the path addresses their owner.
+        match self
+            .function_candidates(name, git_manifest.revision(), Some(git_manifest))
+            .await?
+        {
+            FunctionCandidates::Found(matches) => Ok(self.choose_definition_in(matches, context)),
+            FunctionCandidates::Missing(why) => Ok(self
+                .function_not_at_revision(name, revision, why)
+                .await?
+                .map_or(Resolution::NotFound, |function| {
+                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
+                })),
+        }
+    }
+
+    async fn function_candidates(
+        &self,
+        name: &str,
+        revision: &str,
+        manifest: Option<&crate::database::resolution::RevisionPaths>,
+    ) -> Result<FunctionCandidates> {
         let (bare_name, owner_path) = crate::types::split_callee_edge(name);
-        // Step 1: Get candidate file paths from symbol_filename table
-        let unique_file_paths = self
+        let paths = self
             .symbol_filename_store
             .get_filenames_for_symbol(bare_name)
             .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this function: the on-miss path is the
-            // only one that can still find it, in an edit the index has
-            // never seen.
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::PathsNotInTree)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
+        if paths.is_empty() {
+            return Ok(FunctionCandidates::Missing(Absent::PathsNotInTree));
         }
-
-        // Step 2: Use manifest to get hashes for candidate files (fast HashMap lookups)
-        let mut resolved_hashes = Vec::new();
-        for file_path in &unique_file_paths {
-            if let Some(hash) = git_manifest.hash_of(file_path) {
-                resolved_hashes.push((file_path.clone(), hash));
+        let cached;
+        let manifest = match manifest {
+            Some(manifest) => manifest,
+            None => {
+                cached = self.git_manifest_cached(revision).await?;
+                &cached
             }
+        };
+        if !revision.is_empty() && manifest.is_empty() {
+            return Ok(FunctionCandidates::Missing(
+                self.why_nothing_resolved(revision),
+            ));
         }
-
-        if resolved_hashes.is_empty() {
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::PathsNotInTree)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
+        let files: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| manifest.hash_of(&path).map(|hash| (path, hash)))
+            .collect();
+        if files.is_empty() {
+            return Ok(FunctionCandidates::Missing(Absent::PathsNotInTree));
         }
-
         let matches = self
-            .functions_in_candidate_files(bare_name, revision, &resolved_hashes)
+            .functions_in_candidate_files(bare_name, revision, &files)
             .await?;
         let matches = Self::only_addressed_owner(matches, owner_path);
-
-        // Step 4: Pick the best result (prefer implementation over declaration)
-        if matches.is_empty() {
-            return Ok(self
-                .function_not_at_revision(name, revision, Absent::ContentNotIndexed)
-                .await?
-                .map_or(Resolution::NotFound, |function| {
-                    Resolution::Chosen(Box::new(ChosenDefinition::only(function)))
-                }));
-        }
-
-        Ok(self.choose_definition_in(matches, context))
+        Ok(if matches.is_empty() {
+            FunctionCandidates::Missing(Absent::ContentNotIndexed)
+        } else {
+            FunctionCandidates::Found(matches)
+        })
     }
 
     async fn functions_in_candidate_files(
@@ -3879,66 +3874,12 @@ impl DatabaseManager {
         name: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
-        // A spelled path (`Arc::new`) names the owner as well as the
-        // definition: the bare name drives every lookup below, and the rows
-        // it finds are kept only where the path addresses their owner. A
-        // bare name answers as before; the misses still report the name as
-        // spelled.
-        let (bare_name, owner_path) = crate::types::split_callee_edge(name);
-        // Step 1: Get candidate file paths from symbol_filename table (optimized - no need to load full function records)
-        let unique_file_paths = self
-            .symbol_filename_store
-            .get_filenames_for_symbol(bare_name)
-            .await?;
-        if unique_file_paths.is_empty() {
-            // No row has ever named this function: only the on-miss path can
-            // still find it, in an edit the index has never seen.
-            return self
-                .functions_not_at_revision(name, git_sha, Absent::PathsNotInTree)
-                .await;
-        }
-
-        tracing::debug!(
-            "find_all_functions_git_aware: Found {} unique files for function '{}'",
-            unique_file_paths.len(),
-            name
-        );
-
-        // Step 2: Resolve file paths to git hashes at target commit, through
-        // the cached manifest. Resolving them against the repository on every
-        // call cost one git tree walk per lookup: following a handover through
-        // a name with forty definitions did forty of them and took fourteen
-        // seconds, where the manifest is read once. It is also what
-        // `find_function_with_manifest` already resolves against, so the two
-        // paths now agree about which blob a path has at a revision.
-        let git_manifest = self.git_manifest_cached(git_sha).await?;
-        let resolved_hashes: Vec<(String, String)> = unique_file_paths
-            .iter()
-            .filter_map(|file_path| {
-                git_manifest
-                    .hash_of(file_path)
-                    .map(|hash| (file_path.clone(), hash.to_string()))
-            })
-            .collect();
-        if resolved_hashes.is_empty() {
-            return self
-                .functions_not_at_revision(name, git_sha, self.why_nothing_resolved(git_sha))
-                .await;
-        }
-
-        let matches = self
-            .functions_in_candidate_files(bare_name, git_sha, &resolved_hashes)
-            .await?;
-        let matches = Self::only_addressed_owner(matches, owner_path);
-
-        // Step 4: Filter out declarations but keep all implementations
-        if matches.is_empty() {
-            // Not a resolution failure: the revision is known and no row holds
-            // the content it has. Either way the symbol is not in that tree.
-            return self
-                .functions_not_at_revision(name, git_sha, Absent::ContentNotIndexed)
-                .await;
-        }
+        let matches = match self.function_candidates(name, git_sha, None).await? {
+            FunctionCandidates::Found(matches) => matches,
+            FunctionCandidates::Missing(why) => {
+                return self.functions_not_at_revision(name, git_sha, why).await
+            }
+        };
 
         let mut implementations = self.filter_implementations_only(matches);
         // A stable order, so two runs and two readers see the same list. The
