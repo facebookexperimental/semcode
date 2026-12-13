@@ -28,9 +28,9 @@ you'll need to reindex your database.
 
 - **Fast indexing** of C/C++, Rust, Python, and Zig codebases using Tree-sitter
   (HIP and CUDA sources are read as C++: add `hip,cu,cuh` to `--extensions`;
-  a `.h` header is read as C++ when code outside its `#if` blocks, include
-  guards aside, uses C++ such as a namespace, a template or `::`, and as C
-  otherwise)
+  a kernel launch is recorded as a call to the kernel; a `.h` header is read
+  as C++ when code outside its `#if` blocks, include guards aside, uses C++
+  such as a namespace, a template or `::`, and as C otherwise)
 - **Interactive query interface** with comprehensive command set
 - **Semantic search** of source code and lore email archives using an embed model
 - **Call graph analysis** with forward/reverse traversal
