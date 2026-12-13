@@ -115,6 +115,48 @@ fn write_fixture(repo: &Path) {
          }\n",
     )
     .unwrap();
+    // Kernels named through HIP's `HIP_KERNEL_NAME(...)`, bare, with
+    // template arguments, qualified, in parentheses, as an arm of `?:`
+    // and before `<<<...>>>`.
+    std::fs::write(
+        repo.join("wrapped.hip"),
+        "template <typename T>\n\
+         __global__ void wrap_kernel(T *y)\n\
+         {\n\
+         \ty[threadIdx.x] += 1;\n\
+         }\n\
+         namespace gpu {\n\
+         __global__ void wrap_scoped(float *y)\n\
+         {\n\
+         \ty[threadIdx.x] += 1.0f;\n\
+         }\n\
+         }\n\
+         void launch_wrapped(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(HIP_KERNEL_NAME(wrap_kernel), dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void launch_wrapped_args(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(HIP_KERNEL_NAME(wrap_kernel<float>), dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void launch_wrapped_paren(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL((HIP_KERNEL_NAME(wrap_kernel)), dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void launch_wrapped_either(bool c, float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(c ? HIP_KERNEL_NAME(wrap_kernel) : (wrap_kernel<float>), dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void chevron_wrapped(float *y)\n\
+         {\n\
+         \tHIP_KERNEL_NAME(wrap_kernel)<<<1, 32>>>(y);\n\
+         }\n\
+         void launch_wrapped_scoped(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(HIP_KERNEL_NAME(gpu::wrap_scoped), dim3(1), dim3(64), 0, 0, y);\n\
+         }\n",
+    )
+    .unwrap();
 }
 
 async fn index_fixture(extensions: &[&str]) -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
@@ -247,6 +289,58 @@ async fn callers_of_a_kernel_launched_through_a_pointer() {
     let text = String::from_utf8_lossy(&out);
     assert!(!text.contains("launch_step_scoped"), "{text}");
     assert!(!text.contains("Handed"), "{text}");
+}
+
+// A launch looks through `HIP_KERNEL_NAME(...)`, and through parentheses
+// and `?:` around it, so each launcher is a direct caller of the kernel.
+// `HIP_KERNEL_NAME` is a call too, and before, the kernel as its argument
+// was also listed as handed to it and never invoked, by `callers` and by
+// `registrations`. A qualified kernel was listed so under its last name.
+#[tokio::test]
+async fn callers_of_a_kernel_named_through_hip_kernel_name() {
+    let (_dir, db, sha) = index_fixture(&["hip", "cu", "cuh"]).await;
+    for (kernel, launchers) in [
+        (
+            "wrap_kernel",
+            &[
+                "chevron_wrapped",
+                "launch_wrapped",
+                "launch_wrapped_args",
+                "launch_wrapped_either",
+                "launch_wrapped_paren",
+            ][..],
+        ),
+        ("gpu::wrap_scoped", &["launch_wrapped_scoped"][..]),
+    ] {
+        let mut callers = db
+            .get_function_callers_git_aware(kernel, &sha)
+            .await
+            .unwrap();
+        callers.sort();
+        assert_eq!(callers, launchers, "callers of {kernel}");
+    }
+
+    for kernel in ["wrap_kernel", "wrap_scoped", "gpu::wrap_scoped"] {
+        let handed = db
+            .find_argument_functions_of_git_aware(kernel, &sha)
+            .await
+            .unwrap();
+        assert!(handed.is_empty(), "{kernel}: {handed:?}");
+
+        let mut out = Vec::new();
+        semcode::callchain::show_callers_to_writer(&db, kernel, &mut out, false, &sha)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("Handed"), "{text}");
+
+        let mut out = Vec::new();
+        semcode::callchain::show_registrations_to_writer(&db, kernel, &mut out, &sha)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("Handed"), "{text}");
+    }
 }
 
 #[test]

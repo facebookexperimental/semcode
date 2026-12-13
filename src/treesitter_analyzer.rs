@@ -3112,6 +3112,9 @@ impl TreeSitterAnalyzer {
         }
 
         let bound = Self::value_names(tree.root_node(), source_code);
+        // Where each launched kernel is named, for the handovers below.
+        let launched: std::collections::HashSet<usize> =
+            launches.iter().map(|(_, start, _)| *start).collect();
         // A kernel named by a local or a parameter (`[&](auto kern) {
         // hipLaunchKernelGGL(kern, ...); }`) is a value, and what it holds
         // is not read here; a handover skips it for the same reason.
@@ -3125,7 +3128,17 @@ impl TreeSitterAnalyzer {
             Self::collect_walk_b_facts(tree.root_node(), source_code, &bound, &locals, language);
         extraction.pointer_vars = walk_b.pointer_vars;
         extraction.registrations = walk_b.registrations;
-        extraction.argument_functions = walk_b.argument_functions;
+        // The kernel a launch names is recorded as a call to it. Listed as
+        // a handover too, it would read as never run, because the launch
+        // macro is defined outside the tree. What the launch looks through
+        // to find the kernel can be a call itself (`HIP_KERNEL_NAME(k)`),
+        // which hands it `k`, so the rows are dropped by where the kernel
+        // is named, not by which call takes it.
+        extraction.argument_functions = walk_b
+            .argument_functions
+            .into_iter()
+            .filter(|argument| !launched.contains(&argument.byte_start))
+            .collect();
         extraction.globals = walk_b.globals;
         extraction.includes = walk_b.includes;
 
@@ -6898,20 +6911,8 @@ impl TreeSitterAnalyzer {
                         let base_type = locals.get(&source[base.byte_range()])?;
                         Some((base_type.clone(), source[member.byte_range()].to_string()))
                     });
-                    // The kernel a C++ launch names is recorded as a call to
-                    // it (the launch arms of the C++ call query). Listed as a
-                    // handover too, it would read as never run, because the
-                    // launch macro is defined outside the tree.
-                    let launch = language == Language::Cpp && callee_name == "hipLaunchKernelGGL";
-
                     for (index, argument) in crate::call_actuals(arguments).into_iter().enumerate()
                     {
-                        if launch
-                            && index == 0
-                            && matches!(argument.kind(), "identifier" | "qualified_identifier")
-                        {
-                            continue;
-                        }
                         // A local of the same name does not shadow a qualified
                         // spelling, so the shadowing filter is skipped for
                         // those rows; a qualified self-call is still recursion.
@@ -19186,6 +19187,44 @@ mod kernel_launch_tests {
             found.iter().any(|name| name == "hipLaunchKernelGGL"),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_launched_kernel_is_not_also_handed_over() {
+        // `HIP_KERNEL_NAME(k)` is a call that hands it `k`; the launch
+        // looks through it, and through parentheses and `?:` around it,
+        // to the kernel it runs. That kernel is a call only. The same
+        // kernel handed to some other call is still a handover.
+        let analysis = analyze(
+            "void named(float *y) { hipLaunchKernelGGL(HIP_KERNEL_NAME(k_named), dim3(1), dim3(64), 0, 0, y); }\n\
+             void scoped(float *y) { hipLaunchKernelGGL(HIP_KERNEL_NAME(ns::k_scoped), dim3(1), dim3(64), 0, 0, y); }\n\
+             void paren(float *y) { hipLaunchKernelGGL((HIP_KERNEL_NAME(k_paren)), dim3(1), dim3(64), 0, 0, y); }\n\
+             void either(bool c, float *y) { hipLaunchKernelGGL(c ? HIP_KERNEL_NAME(k_a) : (k_b), dim3(1), dim3(64), 0, 0, y); }\n\
+             void chevron(float *y) { HIP_KERNEL_NAME(k_chevron)<<<1, 32>>>(y); }\n\
+             void handed(float *y) { hipLaunchKernelGGL(HIP_KERNEL_NAME(k_handed), dim3(1), dim3(64), 0, 0, y); enqueue(k_handed, y); }\n",
+            "launch.hip",
+        );
+        for (function, kernel) in [
+            ("named", "k_named"),
+            ("scoped", "ns::k_scoped"),
+            ("paren", "k_paren"),
+            ("either", "k_a"),
+            ("either", "k_b"),
+            ("chevron", "k_chevron"),
+            ("handed", "k_handed"),
+        ] {
+            let found = callees(&analysis, function);
+            assert!(
+                found.iter().any(|name| name == kernel),
+                "{function}: {found:?}"
+            );
+        }
+        let handed: Vec<(&str, &str)> = analysis
+            .argument_functions
+            .iter()
+            .map(|row| (row.callee.as_str(), row.target.as_str()))
+            .collect();
+        assert_eq!(handed, [("enqueue", "k_handed")]);
     }
 
     #[test]
