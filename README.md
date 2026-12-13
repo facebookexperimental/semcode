@@ -27,7 +27,8 @@ you'll need to reindex your database.
 ## Features
 
 - **Fast indexing** of C/C++, Rust, Python, and Zig codebases using Tree-sitter
-  (HIP and CUDA sources are read as C++: add `hip,cu,cuh` to `--extensions`)
+  (HIP and CUDA sources are read as C++: add `hip,cu,cuh` to `--extensions`;
+  a kernel launch is recorded as a call to the kernel)
 - **Interactive query interface** with comprehensive command set
 - **Semantic search** of source code and lore email archives using an embed model
 - **Call graph analysis** with forward/reverse traversal
