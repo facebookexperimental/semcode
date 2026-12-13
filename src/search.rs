@@ -1383,6 +1383,10 @@ async fn query_function_or_macro_to_writer_with_options(
                         git_sha.yellow()
                     );
                     writeln!(writer, "{error_msg}")?;
+                    let note = crate::coverage::absence_note(db, git_sha).await;
+                    if !note.is_empty() {
+                        writeln!(writer, "{}", note.bright_black())?;
+                    }
 
                     let func_suggestions = db.list_function_locations(name, git_sha).await?;
 
