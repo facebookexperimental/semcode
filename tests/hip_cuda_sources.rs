@@ -28,7 +28,8 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 fn write_fixture(repo: &Path) {
     // The shapes a HIP tree uses: a device helper in a header, a templated
-    // `__global__` kernel with a launch bound, and a host launcher.
+    // `__global__` kernel with a launch bound, and host launchers that
+    // name the kernel with and without its template arguments.
     std::fs::write(
         repo.join("scale.cuh"),
         "__device__ inline float twice(float v) { return v * 2.0f; }\n",
@@ -47,6 +48,10 @@ fn write_fixture(repo: &Path) {
          void launch_scale(float *y, const float *x, int n)\n\
          {\n\
          \thipLaunchKernelGGL(scale_kernel<float>, dim3(1), dim3(64), 0, 0, y, x, n);\n\
+         }\n\
+         void launch_scale_deduced(float *y, const float *x, int n)\n\
+         {\n\
+         \thipLaunchKernelGGL(scale_kernel, dim3(1), dim3(64), 0, 0, y, x, n);\n\
          }\n",
     )
     .unwrap();
@@ -110,6 +115,46 @@ async fn kernels_and_device_helpers_in_hip_and_cuda_files_are_indexed() {
             found.file_path
         );
     }
+}
+
+// A launch runs the kernel it names, so `callers` of a kernel names the
+// host functions that launch it: the kernel as `hipLaunchKernelGGL`'s
+// first argument, with or without template arguments, and `<<<...>>>`.
+// Before, `callers` named none of them: it answered that no function
+// calls the kernel, or listed the launch as a handover never invoked.
+#[tokio::test]
+async fn callers_of_a_kernel_name_the_functions_that_launch_it() {
+    let (_dir, db, sha) = index_fixture(&["hip", "cu", "cuh"]).await;
+    for (kernel, launchers) in [
+        (
+            "scale_kernel",
+            &["launch_scale", "launch_scale_deduced"][..],
+        ),
+        ("fill_kernel", &["launch_fill"][..]),
+    ] {
+        let mut callers = db
+            .get_function_callers_git_aware(kernel, &sha)
+            .await
+            .unwrap();
+        callers.sort();
+        assert_eq!(callers, launchers, "callers of {kernel}");
+
+        let mut out = Vec::new();
+        semcode::callchain::show_callers_to_writer(&db, kernel, &mut out, false, &sha)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("No functions call"), "{text}");
+        // Nor is the launch listed again as a handover it never runs.
+        assert!(!text.contains("Handed"), "{text}");
+    }
+
+    let mut out = Vec::new();
+    semcode::callchain::show_callees_to_writer(&db, "launch_fill", &mut out, false, &sha)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("fill_kernel"), "{text}");
 }
 
 #[test]

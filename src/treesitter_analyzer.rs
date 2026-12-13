@@ -52,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 13;
+pub const EXTRACTOR_VERSION: u32 = 14;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -1490,6 +1490,26 @@ impl TreeSitterAnalyzer {
                     field: (template_method) @member_name
                 )
             ) @method_call
+
+            ; A GPU kernel launch runs the kernel it names, so the kernel
+            ; is recorded as a call. HIP launches through a macro whose
+            ; first argument is the kernel. CUDA and HIP also write
+            ; `k<<<grid, block>>>(args)`, which the grammar has no rule
+            ; for: it reads `k << <grid, block>`, a template argument
+            ; list whose name is missing, shifted right by `(args)`. The
+            ; missing name is what tells it from a real shift, and it is
+            ; checked where the capture is read.
+            (call_expression
+                function: (identifier) @launcher
+                arguments: (argument_list . (_) @launched_kernel)
+                (#eq? @launcher "hipLaunchKernelGGL")
+            )
+
+            (binary_expression
+                left: (_) @launched_kernel
+                operator: "<<"
+                right: (template_function) @launch_config
+            )
         "#,
         )?;
 
@@ -2765,6 +2785,7 @@ impl TreeSitterAnalyzer {
         language: Language,
     ) -> Result<CallExtraction> {
         let mut extraction = CallExtraction::default();
+        let mut launches: Vec<(String, usize, usize)> = Vec::new();
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(
             &queries.call_query,
@@ -2781,6 +2802,8 @@ impl TreeSitterAnalyzer {
             let mut static_call_name: Option<tree_sitter::Node> = None;
             let mut static_call_key: Option<tree_sitter::Node> = None;
             let mut static_call_site: Option<tree_sitter::Node> = None;
+            let mut launched_kernel: Option<tree_sitter::Node> = None;
+            let mut launch_config: Option<tree_sitter::Node> = None;
 
             for capture in call_match.captures() {
                 match queries.call_query.capture_names()[capture.index as usize] {
@@ -2848,6 +2871,8 @@ impl TreeSitterAnalyzer {
                     "static_call_name" => static_call_name = Some(capture.node),
                     "static_call_key" => static_call_key = Some(capture.node),
                     "static_call_site" => static_call_site = Some(capture.node),
+                    "launched_kernel" => launched_kernel = Some(capture.node),
+                    "launch_config" => launch_config = Some(capture.node),
                     "pointer_expr" => {
                         // `(*fp)(...)`: a call through a pointer value, which
                         // the plain call pattern does not match at all.
@@ -2872,6 +2897,18 @@ impl TreeSitterAnalyzer {
                         }
                     }
                     _ => {}
+                }
+            }
+
+            // A kernel launch is a call to the kernel. In `k<<<g, b>>>(x)`
+            // the launch configuration reads as a template argument list
+            // with no name, so it starts with its own `<`; a real shift
+            // (`x << f<int>`) never does.
+            if let Some(kernel) = launched_kernel {
+                if launch_config
+                    .is_none_or(|config| source_code[config.byte_range()].starts_with('<'))
+                {
+                    Self::launched_kernels(kernel, source_code, &mut launches);
                 }
             }
 
@@ -3075,6 +3112,14 @@ impl TreeSitterAnalyzer {
         }
 
         let bound = Self::value_names(tree.root_node(), source_code);
+        // A kernel named by a local or a parameter (`[&](auto kern) {
+        // hipLaunchKernelGGL(kern, ...); }`) is a value, and what it holds
+        // is not read here; a handover skips it for the same reason.
+        extraction.calls.extend(
+            launches
+                .into_iter()
+                .filter(|(name, start, _)| name.contains("::") || !bound.contains(name, *start)),
+        );
         let locals = Self::collect_local_struct_types(tree.root_node(), source_code);
         let walk_b =
             Self::collect_walk_b_facts(tree.root_node(), source_code, &bound, &locals, language);
@@ -6853,9 +6898,20 @@ impl TreeSitterAnalyzer {
                         let base_type = locals.get(&source[base.byte_range()])?;
                         Some((base_type.clone(), source[member.byte_range()].to_string()))
                     });
+                    // The kernel a C++ launch names is recorded as a call to
+                    // it (the launch arms of the C++ call query). Listed as a
+                    // handover too, it would read as never run, because the
+                    // launch macro is defined outside the tree.
+                    let launch = language == Language::Cpp && callee_name == "hipLaunchKernelGGL";
 
                     for (index, argument) in crate::call_actuals(arguments).into_iter().enumerate()
                     {
+                        if launch
+                            && index == 0
+                            && matches!(argument.kind(), "identifier" | "qualified_identifier")
+                        {
+                            continue;
+                        }
                         // A local of the same name does not shadow a qualified
                         // spelling, so the shadowing filter is skipped for
                         // those rows; a qualified self-call is still recursion.
@@ -7372,6 +7428,71 @@ impl TreeSitterAnalyzer {
         }
 
         Some((name.to_string(), node.start_byte(), node.end_byte()))
+    }
+
+    /// The kernels a launch runs, as call sites. A kernel named with
+    /// template arguments records the bare name its definition carries
+    /// (`k<float, 4>` is `k`, `ns::k<T>` is `ns::k`), as a member
+    /// template call does. Parentheses (which keep a template's commas
+    /// out of the launch macro's arguments), HIP's `HIP_KERNEL_NAME`
+    /// wrapper and both arms of `?:` are looked through; any other
+    /// expression names no kernel and records nothing.
+    fn launched_kernels(
+        node: tree_sitter::Node,
+        source_code: &str,
+        calls: &mut Vec<(String, usize, usize)>,
+    ) {
+        match node.kind() {
+            "identifier" | "qualified_identifier" | "template_function" => {
+                let mut leaf = node;
+                while leaf.kind() == "qualified_identifier" {
+                    let Some(name) = leaf.child_by_field_name("name") else {
+                        return;
+                    };
+                    leaf = name;
+                }
+                let end = match leaf.kind() {
+                    "identifier" => leaf.end_byte(),
+                    "template_function" => match leaf.child_by_field_name("arguments") {
+                        Some(arguments) => arguments.start_byte(),
+                        None => return,
+                    },
+                    _ => return,
+                };
+                let name = source_code[node.start_byte()..end].trim_end();
+                if !name.is_empty() {
+                    calls.push((name.to_string(), node.start_byte(), end));
+                }
+            }
+            "parenthesized_expression" => {
+                if let Some(inner) = node.named_child(0) {
+                    Self::launched_kernels(inner, source_code, calls);
+                }
+            }
+            "conditional_expression" => {
+                for arm in ["consequence", "alternative"] {
+                    if let Some(arm) = node.child_by_field_name(arm) {
+                        Self::launched_kernels(arm, source_code, calls);
+                    }
+                }
+            }
+            "call_expression" => {
+                let wraps = node
+                    .child_by_field_name("function")
+                    .is_some_and(|head| &source_code[head.byte_range()] == "HIP_KERNEL_NAME");
+                if !wraps {
+                    return;
+                }
+                if let Some(inner) = node
+                    .child_by_field_name("arguments")
+                    .filter(|arguments| arguments.named_child_count() == 1)
+                    .and_then(|arguments| arguments.named_child(0))
+                {
+                    Self::launched_kernels(inner, source_code, calls);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Extract functions with pre-computed call data (avoids per-function tree traversals)
@@ -18956,5 +19077,155 @@ mod data_access_tests {
         assert_eq!(tag.len(), 1);
         assert_eq!(tag[0].container_base_type.as_deref(), Some("out"));
         assert_eq!(tag[0].container_field.as_deref(), Some("priv"));
+    }
+}
+
+#[cfg(test)]
+mod kernel_launch_tests {
+    use super::*;
+
+    fn analyze(source: &str, path: &str) -> FileAnalysis {
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        analyzer
+            .analyze_source_with_metadata(source, Path::new(path), "testhash", None)
+            .unwrap()
+    }
+
+    /// The callees of one function, sorted.
+    fn callees(analysis: &FileAnalysis, function: &str) -> Vec<String> {
+        let found = analysis
+            .functions
+            .iter()
+            .find(|f| f.name == function)
+            .unwrap_or_else(|| panic!("no {function}: {:?}", analysis.functions));
+        let mut names: Vec<String> = found
+            .calls
+            .iter()
+            .flatten()
+            .map(|edge| edge.callee().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_hip_launch_calls_the_kernel_it_names() {
+        let analysis = analyze(
+            "void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n\
+             void args(float *y) { hipLaunchKernelGGL(k_args<float, 4>, dim3(1), dim3(64), 0, 0, y); }\n\
+             void paren(float *y) { hipLaunchKernelGGL((k_paren<float, 4>), dim3(1), dim3(64), 0, 0, y); }\n\
+             void named(float *y) { hipLaunchKernelGGL(HIP_KERNEL_NAME(k_named<float, 4>), dim3(1), dim3(64), 0, 0, y); }\n\
+             void scoped(float *y) { hipLaunchKernelGGL(ns::k_scoped<float>, dim3(1), dim3(64), 0, 0, y); }\n\
+             void either(bool c, float *y) { hipLaunchKernelGGL(c ? k_a<1> : k_b<2>, dim3(1), dim3(64), 0, 0, y); }\n",
+            "launch.hip",
+        );
+        let launch = |kernel: &str| -> Vec<String> {
+            let mut names = vec![
+                "dim3".to_string(),
+                "hipLaunchKernelGGL".to_string(),
+                kernel.to_string(),
+            ];
+            names.sort();
+            names
+        };
+        assert_eq!(callees(&analysis, "plain"), launch("k_plain"));
+        assert_eq!(callees(&analysis, "args"), launch("k_args"));
+        assert_eq!(callees(&analysis, "paren"), launch("k_paren"));
+        let mut named = launch("k_named");
+        named.insert(0, "HIP_KERNEL_NAME".to_string());
+        assert_eq!(callees(&analysis, "named"), named);
+        assert_eq!(callees(&analysis, "scoped"), launch("ns::k_scoped"));
+        let mut either = launch("k_a");
+        either.push("k_b".to_string());
+        either.sort();
+        assert_eq!(callees(&analysis, "either"), either);
+        // The kernel is a call, so it is not also a handover.
+        assert!(
+            analysis.argument_functions.is_empty(),
+            "{:?}",
+            analysis.argument_functions
+        );
+    }
+
+    #[test]
+    fn a_triple_chevron_launch_calls_the_kernel_it_names() {
+        let analysis = analyze(
+            "void plain(float *y) { k_plain<<<1, 32>>>(y); }\n\
+             void args(float *y, hipStream_t st) { k_args<float, 4><<<dim3(2), 64, 0, st>>>(y); }\n\
+             void scoped(float *y) { ns::k_scoped<float><<<1, 32>>>(y); }\n\
+             void either(bool c, float *y) { (c ? k_a<1> : k_b<2>)<<<1, 32>>>(y); }\n\
+             void bare() { k_bare<<<1, 1>>>(); }\n",
+            "launch.cu",
+        );
+        assert_eq!(callees(&analysis, "plain"), ["k_plain"]);
+        assert_eq!(callees(&analysis, "args"), ["dim3", "k_args"]);
+        assert_eq!(callees(&analysis, "scoped"), ["ns::k_scoped"]);
+        assert_eq!(callees(&analysis, "either"), ["k_a", "k_b"]);
+        assert_eq!(callees(&analysis, "bare"), ["k_bare"]);
+    }
+
+    #[test]
+    fn a_kernel_held_in_a_value_records_no_call() {
+        // A lambda parameter or a local holds whatever kernel it was
+        // given; the launch names no function, so nothing is recorded.
+        let analysis = analyze(
+            "void run(float *y)\n\
+             {\n\
+             \tauto launch = [&](auto kern) { hipLaunchKernelGGL(kern, dim3(1), dim3(64), 0, 0, y); };\n\
+             \tauto k = k_plain;\n\
+             \tk<<<1, 32>>>(y);\n\
+             }\n",
+            "launch.hip",
+        );
+        let found = callees(&analysis, "run");
+        assert!(
+            !found.iter().any(|name| name == "kern" || name == "k"),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|name| name == "hipLaunchKernelGGL"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_shift_or_another_call_is_not_a_launch() {
+        // A shift of a template's value and a kernel handed to some other
+        // call name no launch: the first records nothing, the second the
+        // handover it always did.
+        let analysis = analyze(
+            "int shift(int a) { return a << width<int>; }\n\
+             void other(float *y) { enqueue(k_plain, y); }\n",
+            "launch.hip",
+        );
+        assert!(callees(&analysis, "shift").is_empty());
+        assert_eq!(callees(&analysis, "other"), ["enqueue"]);
+        assert!(
+            analysis
+                .argument_functions
+                .iter()
+                .any(|row| row.callee == "enqueue" && row.target == "k_plain"),
+            "{:?}",
+            analysis.argument_functions
+        );
+    }
+
+    #[test]
+    fn a_launch_read_as_c_keeps_its_handover() {
+        // Launches are read in C++ only: a file (or a macro body) read
+        // as C records the handover, as before.
+        let analysis = analyze(
+            "void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n",
+            "launch.c",
+        );
+        assert_eq!(callees(&analysis, "plain"), ["dim3", "hipLaunchKernelGGL"]);
+        assert!(
+            analysis
+                .argument_functions
+                .iter()
+                .any(|row| row.callee == "hipLaunchKernelGGL" && row.target == "k_plain"),
+            "{:?}",
+            analysis.argument_functions
+        );
     }
 }
