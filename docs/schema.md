@@ -112,7 +112,8 @@ name                (Utf8, NOT NULL)     - Type name
 file_path           (Utf8, NOT NULL)     - Source file path
 git_file_hash       (Utf8, NOT NULL)     - SHA-1 hash of file content as hex string
 line                (Int64, NOT NULL)    - Line number where type is defined
-kind                (Utf8, NOT NULL)     - Type kind: "struct", "union", "enum", "typedef"
+kind                (Utf8, NOT NULL)     - Type kind: "struct", "union", "enum", "typedef" (a C++
+                                           `using X = ...;` alias is a "typedef" too)
 size                (Int64, nullable)    - Size in bytes (if available)
 fields              (Utf8, NOT NULL)     - JSON string of field/member information
 definition_hash     (Utf8, nullable)     - Blake3 hash referencing content table as hex string (nullable for empty definitions)

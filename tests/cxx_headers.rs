@@ -71,6 +71,8 @@ fn write_fixture(repo: &Path) {
         "#pragma once\n\
          #include \"shapes.h\"\n\
          namespace geom {\n\
+         typedef int (*AreaFn)(const Box &b);\n\
+         using Scale = int;\n\
          inline int area(const Box &b, int scale = 1)\n\
          {\n\
          \treturn b.w * b.h * scale;\n\
@@ -148,6 +150,27 @@ async fn functions_in_a_cpp_header_are_found_with_their_calls() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("area"), "{text}");
     assert!(text.contains("perimeter"), "{text}");
+}
+
+#[tokio::test]
+async fn typedefs_and_aliases_in_a_cpp_header_answer_type() {
+    // A header read as C++ keeps the typedefs a C reading found, and its
+    // `using` aliases are typedefs too.
+    let (_dir, db, sha) = index_fixture().await;
+    for name in ["AreaFn", "Scale"] {
+        let typedef = db.find_typedef_git_aware(name, &sha).await.unwrap();
+        assert!(
+            typedef.as_ref().is_some_and(|t| t.file_path == "geom.h"),
+            "{name}: {typedef:?}"
+        );
+        let mut out = Vec::new();
+        semcode::search::query_type_or_typedef_to_writer(&db, name, &sha, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("geom.h"), "{text}");
+        assert!(!text.contains("No type or typedef"), "{text}");
+    }
 }
 
 #[tokio::test]

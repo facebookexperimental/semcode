@@ -52,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 13;
+pub const EXTRACTOR_VERSION: u32 = 14;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -221,6 +221,26 @@ pub struct ExtractionContext<'a> {
     pub source_root: Option<&'a Path>,
     pub language: Language,
 }
+
+/// The typedefs C and C++ write alike: a name for a type, and a name for a
+/// pointer to a function. Compiled once per grammar: a query belongs to the
+/// grammar it was built for.
+const TYPEDEF_PATTERNS: &str = r#"
+            (type_definition
+                type: (_) @underlying_type
+                declarator: (type_identifier) @typedef_name
+            ) @typedef
+
+            (type_definition
+                type: (_) @underlying_type
+                declarator: (function_declarator
+                    declarator: (parenthesized_declarator
+                        (pointer_declarator declarator: (type_identifier) @typedef_name)
+                    )
+                    parameters: (parameter_list) @pointer_params
+                )
+            ) @typedef
+        "#;
 
 struct LanguageQueries {
     function_query: Query,
@@ -914,25 +934,7 @@ impl TreeSitterAnalyzer {
         )?;
 
         // Query for typedef definitions
-        let typedef_query = Query::new(
-            language,
-            r#"
-            (type_definition
-                type: (_) @underlying_type
-                declarator: (type_identifier) @typedef_name
-            ) @typedef
-
-            (type_definition
-                type: (_) @underlying_type
-                declarator: (function_declarator
-                    declarator: (parenthesized_declarator
-                        (pointer_declarator declarator: (type_identifier) @typedef_name)
-                    )
-                    parameters: (parameter_list) @pointer_params
-                )
-            ) @typedef
-        "#,
-        )?;
+        let typedef_query = Query::new(language, TYPEDEF_PATTERNS)?;
 
         // Query for macro definitions
         let macro_query = Query::new(
@@ -1536,11 +1538,27 @@ impl TreeSitterAnalyzer {
         "#,
         )?;
 
+        // Typedefs as C writes them, and `using X = ...;`, which names a
+        // type the same way (`template <class T> using X = ...;` too: the
+        // alias sits inside the template declaration).
+        let typedef_query = Query::new(
+            language,
+            &format!(
+                "{TYPEDEF_PATTERNS}{}",
+                r#"
+            (alias_declaration
+                name: (type_identifier) @typedef_name
+                type: (type_descriptor) @underlying_type
+            ) @typedef
+        "#
+            ),
+        )?;
+
         Ok(LanguageQueries {
             function_query,
             comment_query,
             type_query,
-            typedef_query: None,
+            typedef_query: Some(typedef_query),
             macro_query,
             call_query,
         })
@@ -1920,14 +1938,16 @@ impl TreeSitterAnalyzer {
         let mut raw_types = self.extract_types(&ctx, &comments)?;
         let mut raw_macros = Vec::new();
 
-        // Extract typedefs as TypeInfo with kind="typedef" and add to types (C only)
-        if language == Language::C {
+        // Extract typedefs (and C++'s `using` aliases) as TypeInfo with
+        // kind="typedef" and add to types
+        if matches!(language, Language::C | Language::Cpp) {
             raw_types.extend(self.extract_typedefs_as_typeinfo(
                 &tree,
                 &source_code,
                 file_path,
                 &git_hash,
                 source_root,
+                language,
             )?);
         }
 
@@ -2065,14 +2085,16 @@ impl TreeSitterAnalyzer {
             language,
         )?;
 
-        // Extract typedefs as TypeInfo with kind="typedef" and add to types (C only)
-        if language == Language::C {
+        // Extract typedefs (and C++'s `using` aliases) as TypeInfo with
+        // kind="typedef" and add to types
+        if matches!(language, Language::C | Language::Cpp) {
             raw_types.extend(self.extract_typedefs_as_typeinfo(
                 &tree,
                 source_code,
                 file_path,
                 git_hash,
                 source_root,
+                language,
             )?);
         }
 
@@ -8150,13 +8172,14 @@ impl TreeSitterAnalyzer {
         file_path: &Path,
         git_hash: &str,
         source_root: Option<&Path>,
+        language: Language,
     ) -> Result<Vec<TypeInfo>> {
-        // This is C-specific, so always use C queries
-        let queries = &self.c_queries;
-        let typedef_query = queries
+        let typedef_query = self
+            .get_queries(language)
             .typedef_query
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No typedef query available for this language"))?;
+        let relative_path = self.make_relative_path(file_path, source_root);
 
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(typedef_query, tree.root_node(), source.as_bytes());
@@ -8168,6 +8191,7 @@ impl TreeSitterAnalyzer {
             let mut line_start = 0;
             let mut typedef_start_byte = 0;
             let mut typedef_end_byte = 0;
+            let mut typedef_node = None;
             let mut pointer_params: Option<String> = None;
 
             for capture in m.captures() {
@@ -8190,6 +8214,7 @@ impl TreeSitterAnalyzer {
                         pointer_params = Some(collapse_whitespace(text));
                     }
                     "typedef" => {
+                        typedef_node = Some(node);
                         typedef_start_byte = node.start_byte();
                         typedef_end_byte = node.end_byte();
                         if line_start == 0 {
@@ -8239,7 +8264,7 @@ impl TreeSitterAnalyzer {
 
                 let type_info = TypeInfo {
                     name,
-                    file_path: self.make_relative_path(file_path, source_root),
+                    file_path: relative_path.clone(),
                     git_file_hash: git_hash.to_string(),
                     line_start,
                     kind: "typedef".to_string(),
@@ -8251,8 +8276,14 @@ impl TreeSitterAnalyzer {
                     } else {
                         Some(referenced_types)
                     },
-                    // Typedefs are C-only, and C has no owners.
-                    qualifier: None,
+                    // C has no owners; a C++ alias is named where it sits,
+                    // as a class is (`rad::arch`, `Box` for a member alias).
+                    qualifier: Self::owner_qualifier(
+                        language,
+                        typedef_node,
+                        source,
+                        &relative_path,
+                    ),
                 };
                 typedef_types.push(type_info);
             }
@@ -11915,9 +11946,50 @@ mod tests {
             analysis
                 .types
                 .iter()
-                .any(|t| t.name == "node_t" && t.kind == "typedef"),
+                .any(|t| t.name == "node_t" && t.kind == "typedef" && t.qualifier.is_none()),
             "{:?}",
             analysis.types
+        );
+    }
+
+    #[test]
+    fn cpp_typedefs_and_aliases_are_types() {
+        // C++ names a type with `typedef`, as C does, and with `using`: each
+        // is a typedef row, owned where it sits, as a class is.
+        let source = "namespace geom {\n\
+                      struct Box { using Coord = int; int w, h; };\n\
+                      typedef int (*AreaFn)(const Box &b);\n\
+                      typedef unsigned long Size;\n\
+                      using Scale = int;\n\
+                      template <class T> using Ptr = T *;\n\
+                      }\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("geom.hpp"), "hash", None)
+            .unwrap();
+        let mut typedefs: Vec<(&str, Option<&str>)> = analysis
+            .types
+            .iter()
+            .filter(|t| t.kind == "typedef")
+            .map(|t| (t.name.as_str(), t.qualifier.as_deref()))
+            .collect();
+        typedefs.sort();
+        assert_eq!(
+            typedefs,
+            [
+                ("AreaFn", Some("geom")),
+                ("Coord", Some("geom::Box")),
+                ("Ptr", Some("geom")),
+                ("Scale", Some("geom")),
+                ("Size", Some("geom")),
+            ]
+        );
+        // A function-pointer alias spells what it points at, as in C.
+        let area = analysis.types.iter().find(|t| t.name == "AreaFn").unwrap();
+        assert!(
+            area.definition.contains("(*)(const Box &b)"),
+            "{}",
+            area.definition
         );
     }
 
