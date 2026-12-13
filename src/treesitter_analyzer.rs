@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 18;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 19;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -15354,6 +15354,87 @@ impl TreeSitterAnalyzer {
         false
     }
 
+    /// Whether one comprehension clause target binds the name: the
+    /// bare names its target rebinds, so attribute and subscript
+    /// stores bind nothing.
+    fn python_comp_target_binds(clause: tree_sitter::Node, source: &str, name: &str) -> bool {
+        clause.child_by_field_name("left").is_some_and(|left| {
+            let mut bound = Vec::new();
+            Self::python_left_binds(left, source, &mut bound, true);
+            bound.iter().any(|held| held == name)
+        })
+    }
+
+    /// Whether a comprehension loop target between the use node and
+    /// the file root binds the name: every for-target name is local
+    /// to the whole comprehension — only the first clause's iterable
+    /// runs outside it — so a use there keeps walking outward while
+    /// any other use meets every direct target. The guard re-applies
+    /// at every nesting level.
+    fn python_comp_loop_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        // The node below the level under review, from the use up.
+        let mut child = node;
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            let mut clauses = Vec::new();
+            let mut cursor = parent.walk();
+            for kid in parent.children(&mut cursor) {
+                if kid.kind() == "for_in_clause" {
+                    clauses.push(kid);
+                }
+            }
+            if !clauses.is_empty() {
+                let mut entered = None;
+                for (i, clause) in clauses.iter().enumerate() {
+                    if clause.start_byte() <= child.start_byte()
+                        && child.end_byte() <= clause.end_byte()
+                    {
+                        entered = Some(i);
+                        break;
+                    }
+                }
+                match entered {
+                    None => {
+                        // Element, filter, or any other non-clause
+                        // child: every for-target name is local to
+                        // the whole comprehension, so all of them
+                        // count.
+                        for clause in &clauses {
+                            if Self::python_comp_target_binds(*clause, source, name) {
+                                return true;
+                            }
+                        }
+                    }
+                    Some(k) => {
+                        // Guard (a): a use in the first clause's
+                        // iterable evaluates outside this
+                        // comprehension — nothing here binds, so the
+                        // walk continues outward. Anywhere else every
+                        // direct target is local to the comprehension,
+                        // so all of them count.
+                        let in_first_iter = k == 0
+                            && clauses[k]
+                                .child_by_field_name("right")
+                                .is_some_and(|right| {
+                                    right.start_byte() <= node.start_byte()
+                                        && node.end_byte() <= right.end_byte()
+                                });
+                        if !in_first_iter {
+                            for clause in &clauses {
+                                if Self::python_comp_target_binds(*clause, source, name) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            child = parent;
+            current = parent.parent();
+        }
+        false
+    }
+
     /// Whether the use at one byte reads a binder nested between the
     /// use and the scope body: a lambda or function parameter, or a
     /// comprehension target. Such a use never reads the alias.
@@ -15446,6 +15527,13 @@ impl TreeSitterAnalyzer {
                 Some(child) if child.id() != node.id() => node = child,
                 _ => break,
             }
+        }
+        // A comprehension loop target owns uses inside it: one check
+        // here covers module uses, header defaults, `global`-skipped
+        // bodies and own-scope captures alike, before any scope is
+        // selected.
+        if Self::python_comp_loop_binds(node, source, name) {
+            return Err(PythonAliasVeto::UseSite);
         }
         let mut bodies = Vec::new();
         let mut current = Some(node);
@@ -30673,6 +30761,18 @@ mod python_alias_memo_tests {
         assert_eq!(vetoes.len(), 2, "{vetoes:?}");
         assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
         assert!(matches!(vetoes[1], PythonAliasVeto::R4), "{vetoes:?}");
+    }
+
+    /// Comprehension-element use: one never reaches module capture — the
+    /// loop target owns it first, so the veto is UseSite even with a
+    /// `global` declaration in the body. Without the sibling scan it vetoes
+    /// through the counter instead.
+    #[test]
+    fn fe_global_comp_logs_usesite() {
+        let source = "class Widget:\n    pass\nAlias = Widget\ndef g():\n    global Alias\n    return [Alias() for Alias in xs]\ndef f():\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::UseSite), "{vetoes:?}");
     }
 
     /// Except-suite clean: without the late write the gated header vetoes nothing

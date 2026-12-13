@@ -8226,11 +8226,12 @@ fn module_class_shadow() {
     );
 }
 
-/// S1b F3g: a comprehension target over-counted by the write
-/// counter. M40 (the counter ignores comprehension targets)
-/// files the false C1 triple. Green under M37, M1, M2.
-/// M40 leaves the F3d trio and
-/// `s1a3b_shadowed_genexp_element_stays_bare` green.
+/// A comprehension target over-counted by the write
+/// counter. No single weakening reds it: the comprehension-element UseSite scan and
+/// the counter's comprehension-target arm both keep it bare. The witnesses for ignoring
+/// comprehension targets are fe_same_scope_overveto and the f row of
+/// fe_global_comp_stability. It stays bare without the ancestor walk, with the suite
+/// rejection bypassed, or with headers skipped.
 #[test]
 fn comp_target() {
     let tail = "def f(xs):\n    Alias = Widget\n    ys = [Alias() for Alias in xs]\n";
@@ -9301,4 +9302,254 @@ fn fc_global_scope_controls() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Comprehension-element rows: a call in a comprehension's element reads
+/// that comprehension's own loop variable, never an outer alias.
+/// Without the sibling scan every row files triple.
+#[test]
+fn fe_comp_element_rows() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, want) in [
+        (
+            "lambda-comp",
+            "Alias = Widget\ndef f():\n    return lambda: [Alias() for Alias in xs]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "comp-in-g",
+            "Alias = Widget\ndef g():\n    return [Alias() for Alias in xs]\ndef f():\n    Alias()\n",
+            "g",
+            vec![plain("Alias")],
+        ),
+        (
+            "comp-in-f",
+            "Alias = Widget\ndef f():\n    return [Alias() for Alias in xs]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "second-clause",
+            "Alias = Widget\ndef f():\n    return [Alias() for x in xs for Alias in ys]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "dict-comp",
+            "Alias = Widget\ndef f():\n    return {k: Alias() for Alias in xs}\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "set-comp",
+            "Alias = Widget\ndef f():\n    return {Alias() for Alias in xs}\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "genexp",
+            "Alias = Widget\ndef f():\n    return list(Alias() for Alias in xs)\n",
+            "f",
+            vec![plain("Alias"), plain("list")],
+        ),
+        (
+            "if-clause",
+            "Alias = Widget\ndef f():\n    return [x for Alias in xs if Alias()]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "inner-nested",
+            "Alias = Widget\ndef f():\n    return [[Alias() for Alias in ys] for x in xs]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "second-use-iter",
+            "Alias = Widget\ndef f():\n    return [x for Alias in xs for x in Alias()]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "lambda-in-comp",
+            "Alias = Widget\ndef f():\n    return [lambda: Alias() for Alias in xs]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "lambda-default-comp",
+            "Alias = Widget\ndef f():\n    return lambda x=[Alias() for Alias in xs]: x\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+        (
+            "default-comp",
+            "Alias = Widget\ndef g(x=[Alias() for Alias in xs]):\n    pass\n",
+            "g",
+            vec![plain("Alias")],
+        ),
+        (
+            "late-iterable",
+            "Alias = Widget\ndef f():\n    return [x for x in xs for y in (Alias() if x else (None,)) for Alias in zs]\n",
+            "f",
+            vec![plain("Alias")],
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != want.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Comprehension nested-outer: the inner iterable reads the outer loop
+/// variable, bound before the inner comprehension runs. With the leftmost
+/// `continue` turned into `return false`, it files triple.
+#[test]
+fn fe_nested_outer() {
+    expect_calls(
+        &alias_src(
+            "Alias = Widget\ndef g():\n    return [[y for y in Alias()] for Alias in xs]\ndef f():\n    Alias()\n",
+        ),
+        "g",
+        &[plain("Alias")],
+    );
+}
+
+/// Global-comprehension stability: the comprehension use never reaches
+/// module capture, so both callers stay bare for every element shape. Without the
+/// global-declaration term the f row files triple; g stays bare
+/// through the UseSite veto.
+#[test]
+fn fe_global_comp_stability() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        (
+            "g",
+            "Alias = Widget\ndef g():\n    global Alias\n    return [Alias() for Alias in xs]\ndef f():\n    Alias()\n",
+            "g",
+        ),
+        (
+            "f",
+            "Alias = Widget\ndef g():\n    global Alias\n    return [Alias() for Alias in xs]\ndef f():\n    Alias()\n",
+            "f",
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Same-scope over-veto: the counter counts a comprehension
+/// target that stays local, so the alias files bare. Deferred
+/// like own-iter. With the counter ignoring comprehension targets, the true triple files.
+#[test]
+fn fe_same_scope_overveto() {
+    expect_calls(
+        &alias_src("def f(xs):\n    Alias = Widget\n    ys = [x for Alias in xs]\n    Alias()\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Own-iterable over-veto: the ancestor own-clause hit keeps the
+/// leftmost-iterable use bare. Deferred; the F-e scan skips that
+/// iterable too. Without the ancestor walk the triple files.
+#[test]
+fn fe_own_iter_overveto() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef f():\n    return [None for Alias in Alias()]\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Comprehension-element controls: first-iterable uses read the alias, attribute
+/// and subscript targets bind nothing, the per-level leftmost
+/// skip reapplies outward, and the default-position element use
+/// reads the alias. Stay triple. Without the leftmost guard, second-iter and
+/// nested-leftmost file bare; with the target_binds fallback, attr-target and
+/// sub-target file bare; with the guard on the innermost comprehension only,
+/// nested-leftmost alone files bare.
+#[test]
+fn fe_comp_controls() {
+    let triple = [plain("Alias"), plain("Widget"), init("test.Widget")];
+    let mut failed = Vec::new();
+    for (label, tail, caller, want) in [
+        (
+            "first-iter",
+            "Alias = Widget\ndef f():\n    return [Alias() for x in xs]\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "dict",
+            "Alias = Widget\ndef f():\n    return {k: Alias() for x in xs}\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "lambda-iter",
+            "Alias = Widget\ndef f():\n    return lambda: [x for x in Alias()]\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "second-iter",
+            "Alias = Widget\ndef f():\n    return [x for x in Alias() for Alias in ys]\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "attr-target",
+            "Alias = Widget\ndef f():\n    return [Alias() for obj.Alias in xs]\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "sub-target",
+            "Alias = Widget\ndef f():\n    return [Alias() for obj[Alias] in xs]\n",
+            "f",
+            triple.as_slice(),
+        ),
+        (
+            "default-comp-ctl",
+            "Alias = Widget\ndef g(x=[Alias() for y in xs]):\n    pass\n",
+            "g",
+            triple.as_slice(),
+        ),
+        (
+            "nested-leftmost",
+            "Alias = Widget\ndef f():\n    return [x for x in [y for y in Alias()] for Alias in zs]\n",
+            "f",
+            triple.as_slice(),
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != want {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Subscript-index over-veto: the ancestor walk counts a use
+/// inside a subscript target, but CPython calls the alias there.
+/// Deferred with own-iter (same parameter walk). Without the ancestor walk the true
+/// triple files.
+#[test]
+fn fe_obj_subscript_overveto() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef f():\n    return [0 for obj[Alias()] in xs]\n"),
+        "f",
+        &[plain("Alias")],
+    );
 }
