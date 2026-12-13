@@ -6771,7 +6771,9 @@ fn nonascii_function_scope_stay_green() {
 /// Non-ASCII fail-closed same-on-base residuals, deferred to a follow-up non-ASCII round: the `self.m()`
 /// floor stays textual, the ASCII closure-class bypass and the
 /// unmodelled ASCII type alias keep today's behavior, and module
-/// namespace writes never reach function bodies.
+/// namespace writes never reach function bodies. The two `with` rows
+/// whose target rebinds `x` (a tuple leaf, a starred leaf) file no tag
+/// since with-tuple leaves stamp: only uses keep their tags.
 #[test]
 fn nonascii_deferred_residuals_match_base() {
     for (label, source, caller, member, owners) in [
@@ -6801,7 +6803,7 @@ fn nonascii_deferred_residuals_match_base() {
             "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx):\n    x = Foo()\n    with ctx as (other, *x):\n        pass\n    x.m()\n",
             "f",
             "m",
-            vec!["test.Foo"],
+            vec![],
         ),
         (
             "with-star-attr",
@@ -6836,7 +6838,7 @@ fn nonascii_deferred_residuals_match_base() {
             "class Foo:\n    def m(self):\n        pass\ndef f(x: Foo, ctx):\n    x = Foo()\n    with ctx as (other, x):\n        pass\n    x.m()\n",
             "f",
             "m",
-            vec!["test.Foo"],
+            vec![],
         ),
         (
             "module-namespace",
@@ -9551,5 +9553,75 @@ fn fe_obj_subscript_overveto() {
         &alias_src("Alias = Widget\ndef f():\n    return [0 for obj[Alias()] in xs]\n"),
         "f",
         &[plain("Alias")],
+    );
+}
+
+/// A `with ... as (x, y)` tuple rebinds its leaves: the call before
+/// the statement keeps its tag, the one after files none, exactly like
+/// the plain form.
+#[test]
+fn with_tuple_target_poisons_binding() {
+    let functions = functions_of_py(&alias_src(
+        "def f(x: Widget, cm):\n    x.m()\n    with cm as (x, y):\n        pass\n    x.n()\n",
+    ));
+    let calls = calls_of(&functions, "f");
+    assert_eq!(tagged(calls, "m"), vec!["test.Widget".to_string()]);
+    assert!(tagged(calls, "n").is_empty());
+}
+
+/// A `with ... as [x, y]` list rebinds its leaves the same way.
+#[test]
+fn with_list_target_poisons_binding() {
+    let functions = functions_of_py(&alias_src(
+        "def f(x: Widget, cm):\n    x.m()\n    with cm as [x, y]:\n        pass\n    x.n()\n",
+    ));
+    let calls = calls_of(&functions, "f");
+    assert_eq!(tagged(calls, "m"), vec!["test.Widget".to_string()]);
+    assert!(tagged(calls, "n").is_empty());
+}
+
+/// A module-level `with ... as (x, y)` rebinds the module name: a later
+/// function cannot trust the declared type.
+#[test]
+fn with_tuple_target_poisons_module_binding() {
+    let functions = functions_of_py(&alias_src(
+        "x: Widget = make()\nwith cm as (x, y):\n    pass\ndef f():\n    x.m()\n",
+    ));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A module-level `with ... as [x, y]` rebinds the module name too.
+#[test]
+fn with_list_target_poisons_module_binding() {
+    let functions = functions_of_py(&alias_src(
+        "x: Widget = make()\nwith cm as [x, y]:\n    pass\ndef f():\n    x.m()\n",
+    ));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+}
+
+/// A `with ... as xs[x]` subscript stores through its head: the index
+/// is a use, so the tag survives on both sides of the statement.
+#[test]
+fn with_subscript_target_keeps_tag() {
+    let functions = functions_of_py(&alias_src(
+        "def f(x: Widget, cm, xs):\n    x.m()\n    with cm as xs[x]:\n        pass\n    x.n()\n",
+    ));
+    let calls = calls_of(&functions, "f");
+    assert_eq!(tagged(calls, "m"), vec!["test.Widget".to_string()]);
+    assert_eq!(tagged(calls, "n"), vec!["test.Widget".to_string()]);
+}
+
+/// A plain `with ... as x` at module scope rebinds only `x`, and an
+/// untouched module name keeps its tag.
+#[test]
+fn with_module_controls() {
+    let functions = functions_of_py(&alias_src(
+        "x: Widget = make()\nwith cm as x:\n    pass\ndef f():\n    x.m()\n",
+    ));
+    assert!(tagged(calls_of(&functions, "f"), "m").is_empty());
+    let functions = functions_of_py(&alias_src("x: Widget = make()\ndef f():\n    x.m()\n"));
+    assert_eq!(
+        tagged(calls_of(&functions, "f"), "m"),
+        vec!["test.Widget".to_string()]
     );
 }

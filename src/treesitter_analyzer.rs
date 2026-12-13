@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 19;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 20;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -13779,14 +13779,16 @@ impl TreeSitterAnalyzer {
                     true
                 }
                 "as_pattern_target" => {
-                    let mut cursor = node.walk();
-                    for child in node.children(&mut cursor) {
-                        if child.kind() == "identifier" {
-                            Self::poison_declared(
-                                globals,
-                                source[child.byte_range()].trim().to_string(),
-                            );
-                        }
+                    // A parenthesized target rebinds its leaves, the
+                    // way a `for` target does: collect them with
+                    // `left_binds` under the neighbouring for-arm flag
+                    // so tuple and list leaves poison too. Over-wide
+                    // is the safe direction here: a poisoned name
+                    // files no tag at all.
+                    let mut bound = Vec::new();
+                    Self::python_left_binds(node, source, &mut bound, false);
+                    for name in bound {
+                        Self::poison_declared(globals, name);
                     }
                     false
                 }
@@ -17804,21 +17806,23 @@ impl TreeSitterAnalyzer {
                 true
             }
             "as_pattern_target" => {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "identifier" {
-                        let name = source[child.byte_range()].trim().to_string();
-                        if !read.skip.contains(&name) && !in_loop {
-                            Self::python_stamp_binding(
-                                node.start_byte(),
-                                name,
-                                None,
-                                conditional,
-                                None,
-                                write.bindings,
-                                &mut *write.events,
-                            );
-                        }
+                // A parenthesized target binds its leaves, the way a
+                // `for` target does: collect them with `left_binds`
+                // so tuple and list leaves stamp too. Subscript parts
+                // are uses, never binds.
+                let mut bound = Vec::new();
+                Self::python_left_binds(node, source, &mut bound, true);
+                for name in bound {
+                    if !read.skip.contains(&name) && !in_loop {
+                        Self::python_stamp_binding(
+                            node.start_byte(),
+                            name,
+                            None,
+                            conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
                     }
                 }
                 false
