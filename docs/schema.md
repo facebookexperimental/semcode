@@ -193,7 +193,10 @@ extractor_version   (Utf8, nullable)     - Version of the language that read the
 - `extractor_version` decides whether the file has to be read again: unchanged
   content is skipped only when the extractor that read it is the one running
   now. It names the language that read the file, so a tree-sitter bump
-  re-reads only its language; a header names the language it was read as.
+  re-reads only its language. A `.h` file, whose text picks C or C++, names
+  both grammars and the revision of that rule (`...+h.N`), so a bump to
+  either grammar or to the rule re-reads every header; when an index reads
+  every header as C++, a header names C++.
   Absent on rows written before the column existed, which is why such a
   table is recreated rather than migrated in place
 

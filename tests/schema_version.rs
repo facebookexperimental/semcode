@@ -4,8 +4,8 @@
 // extracts. It has to say so, or every later run trusts it and skips the
 // files that would have produced the missing rows.
 use semcode::{
-    extractor_version, DatabaseManager, Language, ProcessedFileRecord, EXTRACTOR_VERSION,
-    SCHEMA_VERSION,
+    extractor_version, header_extractor_version, DatabaseManager, Language, ProcessedFileRecord,
+    EXTRACTOR_VERSION, SCHEMA_VERSION,
 };
 use std::sync::Arc;
 
@@ -692,9 +692,10 @@ async fn a_grammar_bump_re_reads_only_its_language() {
 
 #[tokio::test]
 async fn flipping_the_header_routing_rescans_the_headers() {
-    // A header read as C is stale once the index routes headers as C++,
-    // while a C file beside it is untouched: the header recorded the
-    // version of the language that read it, not the file's extension.
+    // A header read as C by its path alone, as every header was before its
+    // text picked the language, is stale, while a C file beside it is
+    // untouched: a header records the rule that read it, not the file's
+    // extension.
     let dir = tempfile::tempdir().unwrap();
     let db = manager(dir.path()).await;
 
@@ -717,22 +718,37 @@ async fn flipping_the_header_routing_rescans_the_headers() {
     db.record_index_build(&["c".to_string(), "h".to_string()], false, false)
         .await
         .unwrap();
+    let header_is_stale_and_c_is_not = |skippable: std::collections::HashSet<(String, String)>| {
+        assert!(
+            !skippable.contains(&("cafe1234".to_string(), "include/box.h".to_string())),
+            "{skippable:?}"
+        );
+        assert!(
+            skippable.contains(&("cafe9999".to_string(), "src/get.c".to_string())),
+            "{skippable:?}"
+        );
+    };
+    assert!(db.index_predates_reader().await.unwrap());
+    header_is_stale_and_c_is_not(db.processed_by_this_extractor().await.unwrap());
+
+    // Read again by its text, and the index is current.
+    db.mark_files_processed(vec![semcode::ProcessedFileRecord {
+        file: "include/box.h".to_string(),
+        git_sha: None,
+        git_file_sha: "cafe1234".to_string(),
+        extractor_version: Some(header_extractor_version()),
+    }])
+    .await
+    .unwrap();
     assert!(!db.index_predates_reader().await.unwrap());
 
-    // The same rows under the other routing: only the header is stale.
+    // The same rows when every header is read as C++: only the header is
+    // stale.
     db.record_index_build(&["c".to_string(), "h".to_string()], false, true)
         .await
         .unwrap();
     assert!(db.index_predates_reader().await.unwrap());
-    let skippable = db.processed_by_this_extractor().await.unwrap();
-    assert!(
-        !skippable.contains(&("cafe1234".to_string(), "include/box.h".to_string())),
-        "{skippable:?}"
-    );
-    assert!(
-        skippable.contains(&("cafe9999".to_string(), "src/get.c".to_string())),
-        "{skippable:?}"
-    );
+    header_is_stale_and_c_is_not(db.processed_by_this_extractor().await.unwrap());
 
     // Read again as C++, and the index is current under the new routing.
     db.mark_files_processed(vec![semcode::ProcessedFileRecord {

@@ -74,10 +74,12 @@ pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
 pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
 pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
 
-/// The extractor version that reads a language: shared logic plus the
-/// grammar that language parses through, plus that language's
-/// data-access revision.
-pub fn extractor_version(language: Language) -> String {
+/// Revision of the rule that reads a `.h` file as C or C++ by its text
+/// (`header_language`). A bump re-reads headers and nothing else.
+pub const HEADER_RULE_REVISION: u32 = 1;
+
+/// The grammar a language parses through, and its data-access revision.
+fn grammar_version(language: Language) -> String {
     let grammar = match language {
         Language::C => format!("tree-sitter-c-{TREE_SITTER_C_VERSION}"),
         Language::Cpp => format!("tree-sitter-cpp-{TREE_SITTER_CPP_VERSION}"),
@@ -92,7 +94,27 @@ pub fn extractor_version(language: Language) -> String {
         Language::Rust => DATA_ACCESS_REVISION_RUST,
         Language::Zig => DATA_ACCESS_REVISION_ZIG,
     };
-    format!("{EXTRACTOR_VERSION}+{grammar}+da.{data_access}")
+    format!("{grammar}+da.{data_access}")
+}
+
+/// The extractor version that reads a language: shared logic plus the
+/// grammar that language parses through, plus that language's
+/// data-access revision.
+pub fn extractor_version(language: Language) -> String {
+    format!("{EXTRACTOR_VERSION}+{}", grammar_version(language))
+}
+
+/// The version a `.h` file records while its text picks its language: both
+/// grammars that may read it, and the rule that picks. The staleness checks
+/// know a file by its path, not its text, so a header records the pair
+/// rather than the one that read it, and a bump to either grammar, or to
+/// the rule, re-reads every header.
+pub fn header_extractor_version() -> String {
+    format!(
+        "{EXTRACTOR_VERSION}+{}+{}+h.{HEADER_RULE_REVISION}",
+        grammar_version(Language::C),
+        grammar_version(Language::Cpp)
+    )
 }
 
 /// Every language's version, so a tree-sitter bump re-reads only its
@@ -112,15 +134,20 @@ pub fn extractor_versions() -> std::collections::HashMap<Language, String> {
 }
 
 /// The version a file records: the version of the language that reads it.
-/// A header records C++'s when headers route there, so flipping the routing
-/// makes every header stale on its own account. An extension no language
-/// reads records the shared version alone: no grammar is involved, so a
-/// grammar bump must not re-read it while a shared bump must.
+/// A `.h` file records [`header_extractor_version`] while its text picks its
+/// language, and C++'s when the index reads every header as C++, so
+/// switching between the two makes every header stale on its own account.
+/// An extension no language reads records the shared version alone: no
+/// grammar is involved, so a grammar bump must not re-read it while a shared
+/// bump must.
 pub fn extractor_version_for_file(path: &std::path::Path, headers_as_cpp: bool) -> String {
     if crate::asm::is_asm_path(path) {
         // The scanner versions alone: a scanner fix re-reads only `.S`
         // (which records `N+asm-M`), never the grammars' rows.
         return format!("{EXTRACTOR_VERSION}+asm-{}", crate::asm::ASM_VERSION);
+    }
+    if !headers_as_cpp && is_h_path(path) {
+        return header_extractor_version();
     }
     match Language::from_path_with_headers(path, headers_as_cpp) {
         Some(language) => extractor_version(language),
@@ -128,13 +155,32 @@ pub fn extractor_version_for_file(path: &std::path::Path, headers_as_cpp: bool) 
     }
 }
 
+/// A `.h` file: a header of either language.
+fn is_h_path(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("h")
+}
+
 impl Language {
-    /// Detect language from file extension. A `.h` file defaults to C; the
-    /// per-index decision to read headers as C++ lives in
-    /// [`Self::from_path_with_headers`] and is recorded in `schema_meta`,
-    /// not guessed here.
+    /// Detect language from file extension. A `.h` file is C by its path
+    /// alone: [`Self::from_source`] reads its text to choose, and the
+    /// per-index decision to read every header as C++ lives in
+    /// [`Self::from_path_with_headers`] and is recorded in `schema_meta`.
     pub fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_with_headers(path, false)
+    }
+
+    /// The language a file is read as, given its text: by extension, and a
+    /// `.h` file as C++ when its code uses C++ (see `header_language`),
+    /// unless the index reads every header as C++.
+    pub fn from_source(path: &Path, source: &str, headers_as_cpp: bool) -> Option<Self> {
+        match Self::from_path_with_headers(path, headers_as_cpp) {
+            Some(Language::C)
+                if is_h_path(path) && crate::header_language::reads_as_cpp(source) =>
+            {
+                Some(Language::Cpp)
+            }
+            language => language,
+        }
     }
 
     /// Detect language from file extension, reading `.h` as C++ when the
@@ -625,9 +671,9 @@ pub struct TreeSitterAnalyzer {
     rust_queries: &'static LanguageQueries,
     python_queries: &'static LanguageQueries,
     zig_queries: &'static LanguageQueries,
-    /// Read `.h` files as C++ instead of the default C. Per-index state,
-    /// recorded in `schema_meta` when the index is built; off everywhere
-    /// else, including every test.
+    /// Read every `.h` file as C++, rather than choosing by its text.
+    /// Per-index state, recorded in `schema_meta` when the index is built;
+    /// off everywhere else, including every test.
     headers_as_cpp: bool,
 }
 
@@ -700,24 +746,21 @@ impl TreeSitterAnalyzer {
         })
     }
 
-    /// Read `.h` files as C++ for this analyzer. The index records the
-    /// choice in `schema_meta` when it is built; the default is C.
+    /// Read every `.h` file as C++ for this analyzer. The index records the
+    /// choice in `schema_meta` when it is built; the default chooses by text.
     pub fn set_headers_as_cpp(&mut self, headers_as_cpp: bool) {
         self.headers_as_cpp = headers_as_cpp;
     }
 
-    /// Whether this analyzer reads `.h` headers as C++, recorded per index.
+    /// Whether this analyzer reads every `.h` header as C++, recorded per
+    /// index.
     pub fn headers_as_cpp(&self) -> bool {
         self.headers_as_cpp
     }
 
-    /// The language a path is read as by this analyzer.
-    fn language_for(&self, file_path: &Path) -> Option<Language> {
-        if self.headers_as_cpp {
-            Language::from_path_with_headers(file_path, true)
-        } else {
-            Language::from_path(file_path)
-        }
+    /// The language a file is read as by this analyzer.
+    fn language_for(&self, file_path: &Path, source: &str) -> Option<Language> {
+        Language::from_source(file_path, source, self.headers_as_cpp)
     }
 
     /// Compiled queries for one language, built on first use and shared by
@@ -1851,9 +1894,9 @@ impl TreeSitterAnalyzer {
             return Ok((functions, Vec::new(), Vec::new()));
         }
 
-        // Detect language from file extension
+        // Detect language from file extension, and a header's from its text
         let language = self
-            .language_for(file_path)
+            .language_for(file_path, &source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
 
         let parser = self.get_parser(language);
@@ -1983,9 +2026,9 @@ impl TreeSitterAnalyzer {
             });
         }
 
-        // Detect language from file extension
+        // Detect language from file extension, and a header's from its text
         let language = self
-            .language_for(file_path)
+            .language_for(file_path, source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
 
         let parser = self.get_parser(language);
@@ -2063,7 +2106,7 @@ impl TreeSitterAnalyzer {
         // Field reads/writes need their own walk (C, C++, Rust, and Zig):
         // the call-query extraction visits only call contexts, never
         // assignments.
-        // Headers read as C++ under `headers_as_cpp` take the C++ path.
+        // Headers read as C++ take the C++ path.
         let data_accesses = if language == Language::C
             || language == Language::Cpp
             || language == Language::Rust
@@ -11819,6 +11862,63 @@ mod tests {
         let c = extractor_version_for_file(Path::new("kernel/fork.c"), false);
         assert!(!c.contains("+asm-"), "{c}");
         assert!(c.starts_with(&format!("{EXTRACTOR_VERSION}+")), "{c}");
+    }
+
+    #[test]
+    fn a_header_records_both_grammars_and_the_rule() {
+        // Its text picks the grammar, and the staleness checks do not read
+        // text: a `.h` records both, so either bump re-reads it.
+        let h = extractor_version_for_file(Path::new("include/box.h"), false);
+        assert_eq!(h, header_extractor_version());
+        assert!(h.starts_with(&format!("{EXTRACTOR_VERSION}+")), "{h}");
+        for part in [
+            format!("tree-sitter-c-{TREE_SITTER_C_VERSION}+"),
+            format!("tree-sitter-cpp-{TREE_SITTER_CPP_VERSION}+"),
+        ] {
+            assert!(h.contains(&part), "{h} lacks {part}");
+        }
+        assert!(h.ends_with(&format!("+h.{HEADER_RULE_REVISION}")), "{h}");
+        // Every header read as C++ records C++'s, as other headers do.
+        let cpp = extractor_version(Language::Cpp);
+        assert_eq!(extractor_version_for_file(Path::new("box.h"), true), cpp);
+        assert_eq!(extractor_version_for_file(Path::new("box.hpp"), false), cpp);
+        let c = extractor_version(Language::C);
+        assert_eq!(extractor_version_for_file(Path::new("box.c"), false), c);
+    }
+
+    #[test]
+    fn a_header_is_read_by_its_text() {
+        // The shape that was missed: a namespace, a const reference and a
+        // default argument in a `.h`. Read as C, none of it parses.
+        let source = "#pragma once\n\
+                      namespace rad::arch {\n\
+                      inline const char *type_of(const Encoding &e, long *block = nullptr) {\n\
+                      \treturn nullptr;\n\
+                      }\n\
+                      }\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("arch/rad_ggml.h"), "hash", None)
+            .unwrap();
+        let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"type_of"), "{names:?}");
+
+        // A C header whose names are C++ keywords stays C, typedefs and all.
+        let source = "typedef struct node { struct node *new; } node_t;\n\
+                      static inline node_t *next(node_t *this) { return this->new; }\n";
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("list.h"), "hash", None)
+            .unwrap();
+        let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"next"), "{names:?}");
+        assert!(
+            analysis
+                .types
+                .iter()
+                .any(|t| t.name == "node_t" && t.kind == "typedef"),
+            "{:?}",
+            analysis.types
+        );
     }
 
     fn fields_of(source: &str, type_name: &str) -> Vec<(String, String)> {

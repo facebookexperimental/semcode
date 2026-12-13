@@ -1595,11 +1595,11 @@ pub async fn process_git_tree(
 
     // The index now holds what this version writes, for the extensions it was
     // told to read. Recorded last: an interrupted run leaves the older version
-    // in place and is re-read next time. Header routing is not configurable
-    // yet: the analyzer always reads `.h` as C (headers_as_cpp defaults to
-    // false and nothing sets it), so the record pins false, the same value
-    // the row versions consult. When the option is wired, plumb that value
-    // to both the analyzer and this record.
+    // in place and is re-read next time. Reading every header as C++ is not
+    // configurable yet: the analyzer reads each `.h` as C or C++ by its text
+    // (headers_as_cpp defaults to false and nothing sets it), so the record
+    // pins false, the same value the row versions consult. When the option
+    // is wired, plumb that value to both the analyzer and this record.
     let headers_as_cpp = false;
     db_manager
         .record_index_build(extensions, no_macros, headers_as_cpp)
