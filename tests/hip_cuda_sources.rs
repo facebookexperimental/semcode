@@ -67,6 +67,54 @@ fn write_fixture(repo: &Path) {
          }\n",
     )
     .unwrap();
+    // A kernel launched by name and through pointers: a local, a
+    // namespace-scope variable and a static member, all initialised with
+    // the kernel, and a host function that shares the last name of the
+    // two qualified ones.
+    std::fs::write(
+        repo.join("step.hip"),
+        "__global__ void step_kernel(float *y)\n\
+         {\n\
+         \ty[threadIdx.x] += 1.0f;\n\
+         }\n\
+         namespace ns {\n\
+         void (*step)(float *) = step_kernel;\n\
+         }\n\
+         struct Steps {\n\
+         \tstatic void (*step)(float *);\n\
+         };\n\
+         void (*Steps::step)(float *) = step_kernel;\n\
+         void step(float *y)\n\
+         {\n\
+         \ty[0] = 0.0f;\n\
+         }\n\
+         void launch_step(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(step_kernel, dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void launch_step_local(float *y)\n\
+         {\n\
+         \tvoid (*kp)(float *) = step_kernel;\n\
+         \thipLaunchKernelGGL(kp, dim3(1), dim3(64), 0, 0, y);\n\
+         }\n\
+         void chevron_step_local(float *y)\n\
+         {\n\
+         \tvoid (*kern_ptr)(float *) = step_kernel;\n\
+         \tkern_ptr<<<1, 32>>>(y);\n\
+         }\n\
+         void launch_step_auto(float *y)\n\
+         {\n\
+         \tauto kp = &step_kernel;\n\
+         \thipLaunchKernelGGL(kp, dim3(1), dim3(64), 0, 0, y);\n\
+         \tkp<<<1, 32>>>(y);\n\
+         }\n\
+         void launch_step_scoped(float *y)\n\
+         {\n\
+         \thipLaunchKernelGGL(ns::step, dim3(1), dim3(64), 0, 0, y);\n\
+         \tSteps::step<<<1, 32>>>(y);\n\
+         }\n",
+    )
+    .unwrap();
 }
 
 async fn index_fixture(extensions: &[&str]) -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
@@ -155,6 +203,50 @@ async fn callers_of_a_kernel_name_the_functions_that_launch_it() {
         .unwrap();
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("fill_kernel"), "{text}");
+}
+
+// A launch through a pointer names the pointer, not the kernel, so only
+// the launch that names the kernel is a direct caller. A local declared
+// as a function pointer and initialised with the kernel is followed as a
+// call through it is, and lists its launches (`hipLaunchKernelGGL` and
+// `<<<...>>>`) as callers through a pointer. An `auto` local and a
+// qualified pointer are not followed. A qualified pointer is not taken
+// for a function that shares its last name: before, `callers step` listed
+// the `hipLaunchKernelGGL(ns::step, ...)` launch as a handover of `step`.
+#[tokio::test]
+async fn callers_of_a_kernel_launched_through_a_pointer() {
+    let (_dir, db, sha) = index_fixture(&["hip", "cu", "cuh"]).await;
+    let callers = db
+        .get_function_callers_git_aware("step_kernel", &sha)
+        .await
+        .unwrap();
+    assert_eq!(callers, ["launch_step"]);
+
+    let mut out = Vec::new();
+    semcode::callchain::show_callers_to_writer(&db, "step_kernel", &mut out, false, &sha)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    for through_pointer in ["launch_step_local", "chevron_step_local"] {
+        assert!(text.contains(through_pointer), "{through_pointer}: {text}");
+    }
+    for not_followed in ["launch_step_auto", "launch_step_scoped"] {
+        assert!(!text.contains(not_followed), "{not_followed}: {text}");
+    }
+    assert!(!text.contains("Handed"), "{text}");
+
+    let callers = db
+        .get_function_callers_git_aware("step", &sha)
+        .await
+        .unwrap();
+    assert!(callers.is_empty(), "{callers:?}");
+    let mut out = Vec::new();
+    semcode::callchain::show_callers_to_writer(&db, "step", &mut out, false, &sha)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("launch_step_scoped"), "{text}");
+    assert!(!text.contains("Handed"), "{text}");
 }
 
 #[test]
