@@ -4903,12 +4903,15 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()?;
         let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_types_regex(pattern));
+            self.search_workdir(git_sha, |w| w.types_matching(&regex));
 
         let mut db_results = self
             .search_manager
-            .search_types_regex_git_aware(pattern, git_sha)
+            .search_types_regex_git_aware(&regex, git_sha)
             .await?;
 
         // Filter out DB results from dirty/deleted files, then prepend workdir matches
@@ -4942,8 +4945,11 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()?;
         self.search_manager
-            .search_typedefs_regex_git_aware(pattern, git_sha)
+            .search_typedefs_regex_git_aware(&regex, git_sha)
             .await
     }
 
@@ -5006,12 +5012,15 @@ impl DatabaseManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
+        let regex = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()?;
         let (workdir_matches, overlaid) =
-            self.search_workdir(git_sha, |w| w.find_functions_regex(pattern));
+            self.search_workdir(git_sha, |w| w.functions_matching(&regex));
 
         let mut db_results = self
             .search_manager
-            .search_functions_regex_git_aware(pattern, git_sha)
+            .search_functions_regex_git_aware(&regex, git_sha)
             .await?;
 
         db_results.retain(|f| !overlaid.contains(&f.file_path));
@@ -12075,6 +12084,44 @@ mod tests {
                 assert_eq!(rows[0].file_path, path);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_name_patterns_are_errors_not_absences() {
+        let (_dir, db, head, _) = overlay_checkout_fixture().await;
+        let errors = [
+            db.search_functions_regex_git_aware("[", &head)
+                .await
+                .unwrap_err(),
+            db.search_types_regex_git_aware("[", &head)
+                .await
+                .unwrap_err(),
+            db.search_typedefs_regex_git_aware("[", &head)
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let message = format!("{error:#}").to_lowercase();
+            assert!(
+                message.contains('[') || message.contains("regex") || message.contains("pattern"),
+                "missing pattern diagnostic: {message}"
+            );
+        }
+        assert!(db
+            .search_functions_regex_git_aware("^missing$", &head)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .search_types_regex_git_aware("^missing$", &head)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .search_typedefs_regex_git_aware("^missing$", &head)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

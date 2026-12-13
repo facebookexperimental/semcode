@@ -462,6 +462,10 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
+        self.functions_matching(&re)
+    }
+
+    pub(crate) fn functions_matching(&self, re: &Regex) -> Vec<&FunctionInfo> {
         let mut results = Vec::new();
         for (name, funcs) in &self.functions {
             if re.is_match(name) {
@@ -496,6 +500,10 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
+        self.types_matching(&re)
+    }
+
+    pub(crate) fn types_matching(&self, re: &Regex) -> Vec<&TypeInfo> {
         let mut results = Vec::new();
         for (name, tys) in &self.types {
             if re.is_match(name) {
