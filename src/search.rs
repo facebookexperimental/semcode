@@ -1463,13 +1463,15 @@ pub async fn query_type_or_typedef_to_writer(
     );
     writeln!(writer, "{search_msg}")?;
 
-    // First find all type definitions at the specific git SHA.
-    let type_results = db.find_types_git_aware(clean_name, git_sha).await?;
-    // Then try to find a typedef at the specific git SHA
-    let typedef_result = db.find_typedef_git_aware(clean_name, git_sha).await?;
+    let crate::TypeMatches {
+        types: type_results,
+        typedefs,
+    } = db
+        .find_types_and_typedefs_git_aware(clean_name, git_sha)
+        .await?;
 
-    if !type_results.is_empty() || typedef_result.is_some() {
-        if !type_results.is_empty() && typedef_result.is_some() {
+    if !type_results.is_empty() || !typedefs.is_empty() {
+        if !type_results.is_empty() && !typedefs.is_empty() {
             let note = format!(
                 "\n{} Found both a type and a typedef with this name at git SHA {}!",
                 "Note:".yellow(),
@@ -1489,8 +1491,8 @@ pub async fn query_type_or_typedef_to_writer(
         for type_info in &type_results {
             display_type_to_writer(type_info, writer)?;
         }
-        if let Some(typedef_info) = typedef_result {
-            display_typedef_to_writer(&typedef_info, writer)?;
+        for typedef_info in &typedefs {
+            display_typedef_to_writer(typedef_info, writer)?;
         }
     } else {
         // No exact match found, try regex search
