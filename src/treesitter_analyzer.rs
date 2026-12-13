@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 17;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 18;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -15576,8 +15576,10 @@ impl TreeSitterAnalyzer {
             return (vetoes, None);
         }
         // Exactly one write of the name in the capture scope,
-        // counting nested nonlocal writes (they bind here). S17 draws
-        // Counter beside R5; each fact stands on its own check.
+        // counting nested nonlocal writes (they bind here) and, at
+        // module scope, writes in scopes declaring the name global.
+        // A conditional alias can fail the write-count and the straight-line
+        // checks together; each fact stands on its own check.
         if Self::python_alias_writes(scope_body, source, is_module, name) != 1 {
             vetoes.push(PythonAliasVeto::Counter);
         }
@@ -15708,19 +15710,65 @@ impl TreeSitterAnalyzer {
 
     /// How many times the capture scope writes one name: the plain
     /// assignment, expression walruses, imports, nested nonlocal
-    /// writes (they bind here) and nested def/class names. Exactly
-    /// one proves; anything else is the Counter veto.
+    /// writes (they bind here), nested def/class names, and, at
+    /// module scope, writes in scopes declaring the name global.
+    /// Exactly one proves; anything else is the Counter veto.
     fn python_alias_writes(
         scope_body: tree_sitter::Node,
         source: &str,
         is_module: bool,
         name: &str,
     ) -> usize {
-        Self::python_count_writes(scope_body, source, name, is_module, PythonCountMode::Alias)
+        let mut count =
+            Self::python_count_writes(scope_body, source, name, is_module, PythonCountMode::Alias);
+        if is_module {
+            count += Self::python_global_scope_writes(scope_body, source, name);
+        }
+        count
+    }
+
+    /// Writes binding the module through `global` declarations: for
+    /// every nested scope whose own body declares the name global,
+    /// the writes that body holds, deeper scopes kept opaque (each
+    /// declaring scope counts once, through its own listing). Class
+    /// suites count like function bodies; lambdas never declare.
+    fn python_global_scope_writes(
+        scope_body: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> usize {
+        let mut count = 0;
+        let mut stack = vec![scope_body];
+        while let Some(current) = stack.pop() {
+            if matches!(current.kind(), "function_definition" | "class_definition")
+                && current.id() != scope_body.id()
+            {
+                if let Some(body) = current.child_by_field_name("body") {
+                    if Self::python_declares(current, source, name, "global_statement") {
+                        count += Self::python_count_writes(
+                            body,
+                            source,
+                            name,
+                            true,
+                            PythonCountMode::Alias,
+                        );
+                    }
+                }
+            }
+            if current.kind() == "lambda" && current.id() != scope_body.id() {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
     }
 
     /// Recursive write counter behind `python_alias_writes`. `nested`
-    /// marks module scope, where every nested definition is opaque.
+    /// makes every nested definition opaque: module scope, and
+    /// declaring bodies counted for the module.
     /// `mode` separates the alias proof (which a `del` ends) from
     /// right-hand-side readers (where a `del` takes nothing away).
     fn python_count_writes(
@@ -15759,7 +15807,7 @@ impl TreeSitterAnalyzer {
                     }
                     continue;
                 }
-                if nested || !Self::python_declares_nonlocal(current, source, name) {
+                if nested || !Self::python_declares(current, source, name, "nonlocal_statement") {
                     // Headers still bind: count their walrus targets
                     // here; the fallthrough path counts them by descent.
                     count += Self::python_header_walruses(current, source, name).len();
@@ -16024,12 +16072,16 @@ impl TreeSitterAnalyzer {
         count
     }
 
-    /// Whether one nested definition declares the name nonlocal: its
-    /// writes bind the capture scope.
-    fn python_declares_nonlocal(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+    /// Whether one scope declares the name with the given statement
+    /// kind in its own body: nested definitions prune the way they
+    /// do everywhere else, so a declaration inside a deeper scope
+    /// never qualifies its enclosing scopes. A nonlocal declaration
+    /// sends writes to the capture scope; a global one sends them
+    /// to the module.
+    fn python_declares(node: tree_sitter::Node, source: &str, name: &str, stmt_kind: &str) -> bool {
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
-            if current.kind() == "nonlocal_statement" {
+            if current.kind() == stmt_kind {
                 let mut cursor = current.walk();
                 for child in current.children(&mut cursor) {
                     if child.kind() == "identifier" && source[child.byte_range()].trim() == name {

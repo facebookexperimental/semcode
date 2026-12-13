@@ -9174,3 +9174,131 @@ fn fd_nested_outward_first_stays_bare() {
         &[plain("Alias")],
     );
 }
+
+/// Global-writer rows: a function or class that declares `global Alias`
+/// and writes Alias counts as a module write, called or not — the alias
+/// no longer proves the module. Without the global-declaration term every row
+/// files triple.
+#[test]
+fn fc_global_writer_rows() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, bare) in [
+        ("h-writer", "Alias = Widget\ndef h():\n    global Alias\n    Alias = Gadget\ndef f():\n    Alias()\n", "f", vec![plain("Alias")]),
+        ("f-writer", "Alias = Widget\ndef f():\n    global Alias\n    Alias = Gadget\n    Alias()\n", "f", vec![plain("Alias")]),
+        ("f-for", "Alias = Widget\ndef f(xs):\n    global Alias\n    for Alias in xs:\n        pass\n    Alias()\n", "f", vec![plain("Alias")]),
+        ("nested-h", "Alias = Widget\ndef f():\n    def h():\n        global Alias\n        Alias = Gadget\n    h()\n    Alias()\n", "f", vec![plain("Alias"), plain("h")]),
+        ("comp-walrus", "Alias = Widget\ndef h():\n    global Alias\n    ys = [(Alias := Gadget) for _ in xs]\nh()\ndef f():\n    Alias()\n", "f", vec![plain("Alias")]),
+        ("global-del", "Alias = Widget\ndef h():\n    global Alias\n    del Alias\nh()\ndef f():\n    Alias()\n", "f", vec![plain("Alias")]),
+        ("read-only-beside-writer", "Alias = Widget\ndef f():\n    global Alias\n    Alias()\ndef h():\n    global Alias\n    Alias = Gadget\n    h()\n", "f", vec![plain("Alias")]),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != bare.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Global-writer class rows: a class scope that declares `global Alias`
+/// counts like a function scope, and so does each method
+/// individually. Without the global-declaration term both rows file triple;
+/// with classes never declaring, only the suite row files triple.
+#[test]
+fn fc_class_writer_rows() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("suite", "Alias = Widget\nclass K:\n    global Alias\n    Alias = Gadget\ndef f():\n    Alias()\n", "f"),
+        ("method", "Alias = Widget\nclass K:\n    def m(self):\n        global Alias\n        Alias = Gadget\nK().m()\ndef f():\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias")] {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Global-writer controls: reads under `global` bind nothing, a local write
+/// beside a declaring nested scope stays local, a nested `def Alias`
+/// binds its own function, and a class without a declaration binds
+/// its own namespace. Stay triple. With a bare declaration counting, the first
+/// three triple rows file bare; with the declares-test unpruned, the prune and
+/// pass-through rows file bare.
+#[test]
+fn fc_global_controls() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("read-only", "Alias = Widget\ndef f():\n    global Alias\n    Alias()\n", "f"),
+        ("prune", "Alias = Widget\ndef f():\n    Alias = 1\n    def h():\n        global Alias\ndef k():\n    Alias()\n", "k"),
+        ("pass-through", "Alias = Widget\ndef f():\n    def Alias():\n        pass\n    def h():\n        global Alias\ndef k():\n    Alias()\n", "k"),
+        ("class-local", "Alias = Widget\nclass K:\n    Alias = Gadget\ndef f():\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Global-writer cost: a provably dead write through `global` still counts —
+/// flow-insensitive counting cannot see `if False`. Files bare as
+/// a declared loss. Without the global-declaration term it files triple.
+#[test]
+fn fc_dead_code_cost() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef h():\n    global Alias\n    if False:\n        Alias = Gadget\n    h()\ndef f():\n    Alias()\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Global-writer cost: an attribute store through `global` counts, inheriting
+/// the module counter's conservatism (the same store at module
+/// scope already files bare). Files bare as a declared loss, and a
+/// later target_binds fix flips it visibly. Without the global-declaration term it
+/// files triple.
+#[test]
+fn fc_attr_store_cost() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef h():\n    global Alias\n    Alias.x = 1\n    h()\ndef f():\n    Alias()\n"),
+        "f",
+        &[plain("Alias")],
+    );
+}
+
+/// Global-writer scope controls: the global-writers term fires only for a
+/// module capture, and each declaring scope counts only its own
+/// body with deeper scopes opaque. A nested writer under a
+/// function capture, and a write inside a deeper scope of a
+/// declaring body, never reach the module counter. Stay triple.
+/// A term without the module gate turns the
+/// first row bare; declaring bodies counted with the nested flag off
+/// turn the fourth row bare, where the
+/// method declares nonlocal into an enclosing function local
+/// and only the relaxed flag descends into it. The second and
+/// third rows pin the same prune for plain deeper scopes,
+/// which neither flag setting descends into.
+/// Del ends the alias proof but takes nothing from readers, so without the delegate
+/// counting right-hand-side readers only the global-del row turns; the writer rows
+/// cover that.
+#[test]
+fn fc_global_scope_controls() {
+    let mut failed = Vec::new();
+    for (label, tail, caller) in [
+        ("fn-capture", "def f():\n    Alias = Widget\n    def h():\n        global Alias\n        Alias = Gadget\n    Alias()\n", "f"),
+        ("deeper-local", "Alias = Widget\ndef h():\n    global Alias\n    def k():\n        Alias = Gadget\ndef f():\n    Alias()\n", "f"),
+        ("class-deeper", "Alias = Widget\nclass K:\n    global Alias\n    def m(self):\n        Alias = Gadget\ndef f():\n    Alias()\n", "f"),
+        ("class-nonlocal", "Alias = Widget\ndef g():\n    Alias = 0\n    class K:\n        global Alias\n        def m(self):\n            nonlocal Alias\n            Alias = Gadget\n    K().m()\n    return K\ng()\ndef f():\n    Alias()\n", "f"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != [plain("Alias"), plain("Widget"), init("test.Widget")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
