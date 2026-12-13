@@ -2858,6 +2858,11 @@ async fn grep_function_bodies(
             "Info:".yellow(),
             pattern
         );
+        anstream::println!("{}", semcode::coverage::BODY_GREP_SCOPE.bright_black());
+        let note = semcode::coverage::absence_note(db, git_sha).await;
+        if !note.is_empty() {
+            anstream::println!("{}", note.bright_black());
+        }
         return Ok(());
     }
 

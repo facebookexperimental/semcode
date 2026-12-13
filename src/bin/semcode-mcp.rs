@@ -63,6 +63,17 @@ fn truncate_output(output: String) -> String {
 }
 
 // MCP-specific query functions that return strings instead of printing
+/// The coverage line for an answer that found nothing, on a line of its own,
+/// or nothing where the coverage cannot be read. See `semcode::coverage`.
+async fn absence_suffix(db: &DatabaseManager, git_sha: &str) -> String {
+    let note = semcode::coverage::absence_note(db, git_sha).await;
+    if note.is_empty() {
+        note
+    } else {
+        format!("\n{note}")
+    }
+}
+
 async fn mcp_query_function_or_macro(
     db: &DatabaseManager,
     name: &str,
@@ -111,7 +122,10 @@ async fn mcp_query_function_or_macro(
 
             result
         } else {
-            format!("Function '{name}' not found at git SHA {git_sha}")
+            format!(
+                "Function '{name}' not found at git SHA {git_sha}{}",
+                absence_suffix(db, git_sha).await
+            )
         }
     } else if definitions.len() == 1 {
         // Single definition found
@@ -264,7 +278,8 @@ async fn mcp_query_type_or_typedef(
 
     if type_results.is_empty() && typedef_result.is_none() {
         return Ok(format!(
-            "Type or typedef '{name}' not found at git SHA {git_sha}"
+            "Type or typedef '{name}' not found at git SHA {git_sha}{}",
+            absence_suffix(db, git_sha).await
         ));
     }
 
@@ -503,8 +518,9 @@ async fn mcp_show_callers(
                 // unless the line says which build it counted.
                 writeln!(
                     buffer,
-                    "Info: No functions call {entity_type} '{function_name}'{}",
-                    scope_suffix(subject_context)
+                    "Info: No functions call {entity_type} '{function_name}'{}{}",
+                    scope_suffix(subject_context),
+                    absence_suffix(db, git_sha).await
                 )?;
             } else if callers.len() > 1000 {
                 // Just show count when there are too many
@@ -578,7 +594,8 @@ async fn mcp_show_callers(
         Resolution::NotFound => {
             writeln!(
                 buffer,
-                "Error: Function or macro '{function_name}' not found in database"
+                "Error: Function or macro '{function_name}' not found in database{}",
+                absence_suffix(db, git_sha).await
             )?;
         }
     }
@@ -914,7 +931,8 @@ async fn mcp_show_calls(
         Resolution::NotFound => {
             writeln!(
                 buffer,
-                "Error: Function or macro '{function_name}' not found in database"
+                "Error: Function or macro '{function_name}' not found in database{}",
+                absence_suffix(db, git_sha).await
             )?;
         }
     }
@@ -2260,7 +2278,8 @@ async fn mcp_show_callchain_with_limits(
         Resolution::NotFound => {
             writeln!(
                 buffer,
-                "Error: Function '{function_name}' not found in database at git SHA {git_sha}"
+                "Error: Function '{function_name}' not found in database at git SHA {git_sha}{}",
+                absence_suffix(db, git_sha).await
             )?;
             None
         }
@@ -4122,7 +4141,9 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
             Ok(found) => {
                 let mut text = format!("Where {name} is installed\n");
                 if found.is_empty() {
-                    text.push_str("Info: it is not installed in any struct member\n");
+                    text.push_str("Info: it is not installed in any struct member");
+                    text.push_str(&absence_suffix(&self.db, &git_sha).await);
+                    text.push('\n');
                 }
                 for (i, registration) in found.iter().enumerate() {
                     text.push_str(&format!(
@@ -5219,7 +5240,9 @@ async fn mcp_grep_function_bodies(
     if matching_functions.is_empty() {
         writeln!(
             buffer,
-            "Info: No functions found matching pattern '{pattern}'"
+            "Info: No functions found matching pattern '{pattern}'\n{}{}",
+            semcode::coverage::BODY_GREP_SCOPE,
+            absence_suffix(db, git_sha).await
         )?;
         return Ok(String::from_utf8_lossy(&buffer).to_string());
     }
