@@ -52,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 14;
+pub const EXTRACTOR_VERSION: u32 = 15;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -19428,6 +19428,45 @@ mod kernel_launch_tests {
         let analysis = analyze(
             "void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n",
             "launch.c",
+        );
+        assert_eq!(callees(&analysis, "plain"), ["dim3", "hipLaunchKernelGGL"]);
+        assert!(
+            analysis
+                .argument_functions
+                .iter()
+                .any(|row| row.callee == "hipLaunchKernelGGL" && row.target == "k_plain"),
+            "{:?}",
+            analysis.argument_functions
+        );
+    }
+
+    #[test]
+    fn a_launch_in_a_cpp_header_calls_the_kernel() {
+        // A `.h` whose code uses C++ is read as C++, so its launches are
+        // calls, as in a `.hip` file. A `.h` that stays C keeps the
+        // handover, as a `.c` file does.
+        let analysis = analyze(
+            "#pragma once\n\
+             namespace rad {\n\
+             template <int N> void chevron(float *y) { k_chevron<N><<<1, 32>>>(y); }\n\
+             inline void hip(float *y) { hipLaunchKernelGGL(k_hip, dim3(1), dim3(64), 0, 0, y); }\n\
+             }\n",
+            "launch.h",
+        );
+        assert_eq!(callees(&analysis, "chevron"), ["k_chevron"]);
+        assert_eq!(
+            callees(&analysis, "hip"),
+            ["dim3", "hipLaunchKernelGGL", "k_hip"]
+        );
+        assert!(
+            analysis.argument_functions.is_empty(),
+            "{:?}",
+            analysis.argument_functions
+        );
+
+        let analysis = analyze(
+            "static inline void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n",
+            "launch.h",
         );
         assert_eq!(callees(&analysis, "plain"), ["dim3", "hipLaunchKernelGGL"]);
         assert!(
