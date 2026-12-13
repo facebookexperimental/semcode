@@ -703,32 +703,17 @@ impl TypeStore {
         Ok(result)
     }
 
-    /// Helper function to find types by git_file_hashes with optional filters
-    pub async fn find_by_git_hashes(
+    pub async fn find_by_file_versions(
         &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
-        kind_filter: Option<&str>,
+        name: &str,
+        files: &[(String, String)],
     ) -> Result<Vec<TypeInfo>> {
         let table = self.connection.open_table("types").execute().await?;
         let mut types = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = hash_conditions.join(" OR ");
-
-            if let Some(name) = name_filter {
-                filter = format!("({}) AND name = '{}'", filter, name.replace("'", "''"));
-            }
-
-            if let Some(kind) = kind_filter {
-                filter = format!("({}) AND kind = '{}'", filter, kind.replace("'", "''"));
-            }
-
+        let name = name.replace("'", "''");
+        for chunk in files.chunks(100) {
+            let versions = super::file_versions_filter(chunk);
+            let filter = format!("{versions} AND name = '{name}'");
             let results = table
                 .query()
                 .only_if(filter)
@@ -1021,27 +1006,17 @@ impl TypedefStore {
         Ok(result)
     }
 
-    /// Helper function to find typedefs by git_file_hashes with optional name filter
-    pub async fn find_by_git_hashes(
+    pub async fn find_by_file_versions(
         &self,
-        git_hashes: &[String],
-        name_filter: Option<&str>,
+        name: &str,
+        files: &[(String, String)],
     ) -> Result<Vec<TypedefInfo>> {
         let table = self.connection.open_table("types").execute().await?;
         let mut typedefs = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in git_hashes.chunks(100) {
-            let hash_conditions: Vec<String> = chunk
-                .iter()
-                .map(|hash| format!("git_file_hash = '{hash}'"))
-                .collect();
-            let mut filter = format!("({}) AND kind = 'typedef'", hash_conditions.join(" OR "));
-
-            if let Some(name) = name_filter {
-                filter = format!("{} AND name = '{}'", filter, name.replace("'", "''"));
-            }
-
+        let name = name.replace("'", "''");
+        for chunk in files.chunks(100) {
+            let versions = super::file_versions_filter(chunk);
+            let filter = format!("{versions} AND name = '{name}' AND kind = 'typedef'");
             let results = table
                 .query()
                 .only_if(filter)
