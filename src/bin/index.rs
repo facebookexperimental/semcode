@@ -2197,8 +2197,9 @@ async fn run_pipeline(args: Args) -> Result<()> {
         // record: it resolves under the build's options, the same
         // policy the branch path follows. An inherited run records
         // nothing. Coverage stays where it was (no tree SHA is recorded
-        // here). Header routing is not configurable yet: `.h` always
-        // reads as C, the same value the row versions consult.
+        // here). Reading every header as C++ is not configurable yet: each
+        // `.h` reads as C or C++ by its text, the same rule the row
+        // versions consult.
         if args.clear
             || db_manager.recorded_index_options().await?.is_none()
             || (args.git.is_none() && (args.extensions.is_some() || args.no_macros))

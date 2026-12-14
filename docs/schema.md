@@ -112,7 +112,8 @@ name                (Utf8, NOT NULL)     - Type name
 file_path           (Utf8, NOT NULL)     - Source file path
 git_file_hash       (Utf8, NOT NULL)     - SHA-1 hash of file content as hex string
 line                (Int64, NOT NULL)    - Line number where type is defined
-kind                (Utf8, NOT NULL)     - Type kind: "struct", "union", "enum", "typedef"
+kind                (Utf8, NOT NULL)     - Type kind: "struct", "union", "enum", "typedef" (a C++
+                                           `using X = ...;` alias is a "typedef" too)
 size                (Int64, nullable)    - Size in bytes (if available)
 fields              (Utf8, NOT NULL)     - JSON string of field/member information
 definition_hash     (Utf8, nullable)     - Blake3 hash referencing content table as hex string (nullable for empty definitions)
@@ -193,7 +194,10 @@ extractor_version   (Utf8, nullable)     - Version of the language that read the
 - `extractor_version` decides whether the file has to be read again: unchanged
   content is skipped only when the extractor that read it is the one running
   now. It names the language that read the file, so a tree-sitter bump
-  re-reads only its language; a header names the language it was read as.
+  re-reads only its language. A `.h` file, whose text picks C or C++, names
+  both grammars and the revision of that rule (`...+h.N`), so a bump to
+  either grammar or to the rule re-reads every header; when an index reads
+  every header as C++, a header names C++.
   Absent on rows written before the column existed, which is why such a
   table is recreated rather than migrated in place
 

@@ -52,7 +52,7 @@ pub enum Language {
 /// rules. A bump re-reads every language, so this rides along in each
 /// version below. A tree-sitter core bump changes what every grammar
 /// parses through, so it bumps this too.
-pub const EXTRACTOR_VERSION: u32 = 14;
+pub const EXTRACTOR_VERSION: u32 = 15;
 
 /// Grammar versions, pinned to Cargo.lock by `grammar_versions_match_the_lockfile`.
 /// A bump re-reads only its language: each file records the version of
@@ -74,10 +74,12 @@ pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
 pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
 pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
 
-/// The extractor version that reads a language: shared logic plus the
-/// grammar that language parses through, plus that language's
-/// data-access revision.
-pub fn extractor_version(language: Language) -> String {
+/// Revision of the rule that reads a `.h` file as C or C++ by its text
+/// (`header_language`). A bump re-reads headers and nothing else.
+pub const HEADER_RULE_REVISION: u32 = 2;
+
+/// The grammar a language parses through, and its data-access revision.
+fn grammar_version(language: Language) -> String {
     let grammar = match language {
         Language::C => format!("tree-sitter-c-{TREE_SITTER_C_VERSION}"),
         Language::Cpp => format!("tree-sitter-cpp-{TREE_SITTER_CPP_VERSION}"),
@@ -92,7 +94,27 @@ pub fn extractor_version(language: Language) -> String {
         Language::Rust => DATA_ACCESS_REVISION_RUST,
         Language::Zig => DATA_ACCESS_REVISION_ZIG,
     };
-    format!("{EXTRACTOR_VERSION}+{grammar}+da.{data_access}")
+    format!("{grammar}+da.{data_access}")
+}
+
+/// The extractor version that reads a language: shared logic plus the
+/// grammar that language parses through, plus that language's
+/// data-access revision.
+pub fn extractor_version(language: Language) -> String {
+    format!("{EXTRACTOR_VERSION}+{}", grammar_version(language))
+}
+
+/// The version a `.h` file records while its text picks its language: both
+/// grammars that may read it, and the rule that picks. The staleness checks
+/// know a file by its path, not its text, so a header records the pair
+/// rather than the one that read it, and a bump to either grammar, or to
+/// the rule, re-reads every header.
+pub fn header_extractor_version() -> String {
+    format!(
+        "{EXTRACTOR_VERSION}+{}+{}+h.{HEADER_RULE_REVISION}",
+        grammar_version(Language::C),
+        grammar_version(Language::Cpp)
+    )
 }
 
 /// Every language's version, so a tree-sitter bump re-reads only its
@@ -112,15 +134,20 @@ pub fn extractor_versions() -> std::collections::HashMap<Language, String> {
 }
 
 /// The version a file records: the version of the language that reads it.
-/// A header records C++'s when headers route there, so flipping the routing
-/// makes every header stale on its own account. An extension no language
-/// reads records the shared version alone: no grammar is involved, so a
-/// grammar bump must not re-read it while a shared bump must.
+/// A `.h` file records [`header_extractor_version`] while its text picks its
+/// language, and C++'s when the index reads every header as C++, so
+/// switching between the two makes every header stale on its own account.
+/// An extension no language reads records the shared version alone: no
+/// grammar is involved, so a grammar bump must not re-read it while a shared
+/// bump must.
 pub fn extractor_version_for_file(path: &std::path::Path, headers_as_cpp: bool) -> String {
     if crate::asm::is_asm_path(path) {
         // The scanner versions alone: a scanner fix re-reads only `.S`
         // (which records `N+asm-M`), never the grammars' rows.
         return format!("{EXTRACTOR_VERSION}+asm-{}", crate::asm::ASM_VERSION);
+    }
+    if !headers_as_cpp && is_h_path(path) {
+        return header_extractor_version();
     }
     match Language::from_path_with_headers(path, headers_as_cpp) {
         Some(language) => extractor_version(language),
@@ -128,13 +155,32 @@ pub fn extractor_version_for_file(path: &std::path::Path, headers_as_cpp: bool) 
     }
 }
 
+/// A `.h` file: a header of either language.
+fn is_h_path(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()) == Some("h")
+}
+
 impl Language {
-    /// Detect language from file extension. A `.h` file defaults to C; the
-    /// per-index decision to read headers as C++ lives in
-    /// [`Self::from_path_with_headers`] and is recorded in `schema_meta`,
-    /// not guessed here.
+    /// Detect language from file extension. A `.h` file is C by its path
+    /// alone: [`Self::from_source`] reads its text to choose, and the
+    /// per-index decision to read every header as C++ lives in
+    /// [`Self::from_path_with_headers`] and is recorded in `schema_meta`.
     pub fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_with_headers(path, false)
+    }
+
+    /// The language a file is read as, given its text: by extension, and a
+    /// `.h` file as C++ when its code uses C++ (see `header_language`),
+    /// unless the index reads every header as C++.
+    pub fn from_source(path: &Path, source: &str, headers_as_cpp: bool) -> Option<Self> {
+        match Self::from_path_with_headers(path, headers_as_cpp) {
+            Some(Language::C)
+                if is_h_path(path) && crate::header_language::reads_as_cpp(source) =>
+            {
+                Some(Language::Cpp)
+            }
+            language => language,
+        }
     }
 
     /// Detect language from file extension, reading `.h` as C++ when the
@@ -175,6 +221,26 @@ pub struct ExtractionContext<'a> {
     pub source_root: Option<&'a Path>,
     pub language: Language,
 }
+
+/// The typedefs C and C++ write alike: a name for a type, and a name for a
+/// pointer to a function. Compiled once per grammar: a query belongs to the
+/// grammar it was built for.
+const TYPEDEF_PATTERNS: &str = r#"
+            (type_definition
+                type: (_) @underlying_type
+                declarator: (type_identifier) @typedef_name
+            ) @typedef
+
+            (type_definition
+                type: (_) @underlying_type
+                declarator: (function_declarator
+                    declarator: (parenthesized_declarator
+                        (pointer_declarator declarator: (type_identifier) @typedef_name)
+                    )
+                    parameters: (parameter_list) @pointer_params
+                )
+            ) @typedef
+        "#;
 
 struct LanguageQueries {
     function_query: Query,
@@ -625,9 +691,9 @@ pub struct TreeSitterAnalyzer {
     rust_queries: &'static LanguageQueries,
     python_queries: &'static LanguageQueries,
     zig_queries: &'static LanguageQueries,
-    /// Read `.h` files as C++ instead of the default C. Per-index state,
-    /// recorded in `schema_meta` when the index is built; off everywhere
-    /// else, including every test.
+    /// Read every `.h` file as C++, rather than choosing by its text.
+    /// Per-index state, recorded in `schema_meta` when the index is built;
+    /// off everywhere else, including every test.
     headers_as_cpp: bool,
 }
 
@@ -700,24 +766,21 @@ impl TreeSitterAnalyzer {
         })
     }
 
-    /// Read `.h` files as C++ for this analyzer. The index records the
-    /// choice in `schema_meta` when it is built; the default is C.
+    /// Read every `.h` file as C++ for this analyzer. The index records the
+    /// choice in `schema_meta` when it is built; the default chooses by text.
     pub fn set_headers_as_cpp(&mut self, headers_as_cpp: bool) {
         self.headers_as_cpp = headers_as_cpp;
     }
 
-    /// Whether this analyzer reads `.h` headers as C++, recorded per index.
+    /// Whether this analyzer reads every `.h` header as C++, recorded per
+    /// index.
     pub fn headers_as_cpp(&self) -> bool {
         self.headers_as_cpp
     }
 
-    /// The language a path is read as by this analyzer.
-    fn language_for(&self, file_path: &Path) -> Option<Language> {
-        if self.headers_as_cpp {
-            Language::from_path_with_headers(file_path, true)
-        } else {
-            Language::from_path(file_path)
-        }
+    /// The language a file is read as by this analyzer.
+    fn language_for(&self, file_path: &Path, source: &str) -> Option<Language> {
+        Language::from_source(file_path, source, self.headers_as_cpp)
     }
 
     /// Compiled queries for one language, built on first use and shared by
@@ -871,25 +934,7 @@ impl TreeSitterAnalyzer {
         )?;
 
         // Query for typedef definitions
-        let typedef_query = Query::new(
-            language,
-            r#"
-            (type_definition
-                type: (_) @underlying_type
-                declarator: (type_identifier) @typedef_name
-            ) @typedef
-
-            (type_definition
-                type: (_) @underlying_type
-                declarator: (function_declarator
-                    declarator: (parenthesized_declarator
-                        (pointer_declarator declarator: (type_identifier) @typedef_name)
-                    )
-                    parameters: (parameter_list) @pointer_params
-                )
-            ) @typedef
-        "#,
-        )?;
+        let typedef_query = Query::new(language, TYPEDEF_PATTERNS)?;
 
         // Query for macro definitions
         let macro_query = Query::new(
@@ -1513,11 +1558,27 @@ impl TreeSitterAnalyzer {
         "#,
         )?;
 
+        // Typedefs as C writes them, and `using X = ...;`, which names a
+        // type the same way (`template <class T> using X = ...;` too: the
+        // alias sits inside the template declaration).
+        let typedef_query = Query::new(
+            language,
+            &format!(
+                "{TYPEDEF_PATTERNS}{}",
+                r#"
+            (alias_declaration
+                name: (type_identifier) @typedef_name
+                type: (type_descriptor) @underlying_type
+            ) @typedef
+        "#
+            ),
+        )?;
+
         Ok(LanguageQueries {
             function_query,
             comment_query,
             type_query,
-            typedef_query: None,
+            typedef_query: Some(typedef_query),
             macro_query,
             call_query,
         })
@@ -1871,9 +1932,9 @@ impl TreeSitterAnalyzer {
             return Ok((functions, Vec::new(), Vec::new()));
         }
 
-        // Detect language from file extension
+        // Detect language from file extension, and a header's from its text
         let language = self
-            .language_for(file_path)
+            .language_for(file_path, &source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
 
         let parser = self.get_parser(language);
@@ -1897,14 +1958,16 @@ impl TreeSitterAnalyzer {
         let mut raw_types = self.extract_types(&ctx, &comments)?;
         let mut raw_macros = Vec::new();
 
-        // Extract typedefs as TypeInfo with kind="typedef" and add to types (C only)
-        if language == Language::C {
+        // Extract typedefs (and C++'s `using` aliases) as TypeInfo with
+        // kind="typedef" and add to types
+        if matches!(language, Language::C | Language::Cpp) {
             raw_types.extend(self.extract_typedefs_as_typeinfo(
                 &tree,
                 &source_code,
                 file_path,
                 &git_hash,
                 source_root,
+                language,
             )?);
         }
 
@@ -2003,9 +2066,9 @@ impl TreeSitterAnalyzer {
             });
         }
 
-        // Detect language from file extension
+        // Detect language from file extension, and a header's from its text
         let language = self
-            .language_for(file_path)
+            .language_for(file_path, source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
 
         let parser = self.get_parser(language);
@@ -2042,14 +2105,16 @@ impl TreeSitterAnalyzer {
             language,
         )?;
 
-        // Extract typedefs as TypeInfo with kind="typedef" and add to types (C only)
-        if language == Language::C {
+        // Extract typedefs (and C++'s `using` aliases) as TypeInfo with
+        // kind="typedef" and add to types
+        if matches!(language, Language::C | Language::Cpp) {
             raw_types.extend(self.extract_typedefs_as_typeinfo(
                 &tree,
                 source_code,
                 file_path,
                 git_hash,
                 source_root,
+                language,
             )?);
         }
 
@@ -2083,7 +2148,7 @@ impl TreeSitterAnalyzer {
         // Field reads/writes need their own walk (C, C++, Rust, and Zig):
         // the call-query extraction visits only call contexts, never
         // assignments.
-        // Headers read as C++ under `headers_as_cpp` take the C++ path.
+        // Headers read as C++ take the C++ path.
         let data_accesses = if language == Language::C
             || language == Language::Cpp
             || language == Language::Rust
@@ -8229,13 +8294,14 @@ impl TreeSitterAnalyzer {
         file_path: &Path,
         git_hash: &str,
         source_root: Option<&Path>,
+        language: Language,
     ) -> Result<Vec<TypeInfo>> {
-        // This is C-specific, so always use C queries
-        let queries = &self.c_queries;
-        let typedef_query = queries
+        let typedef_query = self
+            .get_queries(language)
             .typedef_query
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No typedef query available for this language"))?;
+        let relative_path = self.make_relative_path(file_path, source_root);
 
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(typedef_query, tree.root_node(), source.as_bytes());
@@ -8247,6 +8313,7 @@ impl TreeSitterAnalyzer {
             let mut line_start = 0;
             let mut typedef_start_byte = 0;
             let mut typedef_end_byte = 0;
+            let mut typedef_node = None;
             let mut pointer_params: Option<String> = None;
 
             for capture in m.captures() {
@@ -8269,6 +8336,7 @@ impl TreeSitterAnalyzer {
                         pointer_params = Some(collapse_whitespace(text));
                     }
                     "typedef" => {
+                        typedef_node = Some(node);
                         typedef_start_byte = node.start_byte();
                         typedef_end_byte = node.end_byte();
                         if line_start == 0 {
@@ -8318,7 +8386,7 @@ impl TreeSitterAnalyzer {
 
                 let type_info = TypeInfo {
                     name,
-                    file_path: self.make_relative_path(file_path, source_root),
+                    file_path: relative_path.clone(),
                     git_file_hash: git_hash.to_string(),
                     line_start,
                     kind: "typedef".to_string(),
@@ -8330,8 +8398,14 @@ impl TreeSitterAnalyzer {
                     } else {
                         Some(referenced_types)
                     },
-                    // Typedefs are C-only, and C has no owners.
-                    qualifier: None,
+                    // C has no owners; a C++ alias is named where it sits,
+                    // as a class is (`rad::arch`, `Box` for a member alias).
+                    qualifier: Self::owner_qualifier(
+                        language,
+                        typedef_node,
+                        source,
+                        &relative_path,
+                    ),
                 };
                 typedef_types.push(type_info);
             }
@@ -11941,6 +12015,127 @@ mod tests {
         let c = extractor_version_for_file(Path::new("kernel/fork.c"), false);
         assert!(!c.contains("+asm-"), "{c}");
         assert!(c.starts_with(&format!("{EXTRACTOR_VERSION}+")), "{c}");
+    }
+
+    #[test]
+    fn a_header_records_both_grammars_and_the_rule() {
+        // Its text picks the grammar, and the staleness checks do not read
+        // text: a `.h` records both, so either bump re-reads it.
+        let h = extractor_version_for_file(Path::new("include/box.h"), false);
+        assert_eq!(h, header_extractor_version());
+        assert!(h.starts_with(&format!("{EXTRACTOR_VERSION}+")), "{h}");
+        for part in [
+            format!("tree-sitter-c-{TREE_SITTER_C_VERSION}+"),
+            format!("tree-sitter-cpp-{TREE_SITTER_CPP_VERSION}+"),
+        ] {
+            assert!(h.contains(&part), "{h} lacks {part}");
+        }
+        assert!(h.ends_with(&format!("+h.{HEADER_RULE_REVISION}")), "{h}");
+        // Every header read as C++ records C++'s, as other headers do.
+        let cpp = extractor_version(Language::Cpp);
+        assert_eq!(extractor_version_for_file(Path::new("box.h"), true), cpp);
+        assert_eq!(extractor_version_for_file(Path::new("box.hpp"), false), cpp);
+        let c = extractor_version(Language::C);
+        assert_eq!(extractor_version_for_file(Path::new("box.c"), false), c);
+    }
+
+    #[test]
+    fn a_header_is_read_by_its_text() {
+        // The shape that was missed: a namespace, a const reference and a
+        // default argument in a `.h`. Read as C, none of it parses.
+        let source = "#pragma once\n\
+                      namespace rad::arch {\n\
+                      inline const char *type_of(const Encoding &e, long *block = nullptr) {\n\
+                      \treturn nullptr;\n\
+                      }\n\
+                      }\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("arch/rad_ggml.h"), "hash", None)
+            .unwrap();
+        let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"type_of"), "{names:?}");
+
+        // A `#pragma` between an include guard's `#ifndef` and its `#define`
+        // leaves it a guard, and the namespace in it unconditional.
+        let source = "#ifndef GP_H\n\
+                      #pragma once\n\
+                      #define GP_H\n\
+                      namespace gp { inline int f_gp(void) { return 1; } }\n\
+                      #endif\n";
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("gp.h"), "hash", None)
+            .unwrap();
+        assert!(
+            analysis
+                .functions
+                .iter()
+                .any(|f| f.name == "f_gp" && f.qualifier.as_deref() == Some("gp")),
+            "{:?}",
+            analysis
+                .functions
+                .iter()
+                .map(|f| (&f.name, &f.qualifier))
+                .collect::<Vec<_>>()
+        );
+
+        // A C header whose names are C++ keywords stays C, typedefs and all.
+        let source = "typedef struct node { struct node *new; } node_t;\n\
+                      static inline node_t *next(node_t *this) { return this->new; }\n";
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("list.h"), "hash", None)
+            .unwrap();
+        let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"next"), "{names:?}");
+        assert!(
+            analysis
+                .types
+                .iter()
+                .any(|t| t.name == "node_t" && t.kind == "typedef" && t.qualifier.is_none()),
+            "{:?}",
+            analysis.types
+        );
+    }
+
+    #[test]
+    fn cpp_typedefs_and_aliases_are_types() {
+        // C++ names a type with `typedef`, as C does, and with `using`: each
+        // is a typedef row, owned where it sits, as a class is.
+        let source = "namespace geom {\n\
+                      struct Box { using Coord = int; int w, h; };\n\
+                      typedef int (*AreaFn)(const Box &b);\n\
+                      typedef unsigned long Size;\n\
+                      using Scale = int;\n\
+                      template <class T> using Ptr = T *;\n\
+                      }\n";
+        let mut analyzer = TreeSitterAnalyzer::new().unwrap();
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("geom.hpp"), "hash", None)
+            .unwrap();
+        let mut typedefs: Vec<(&str, Option<&str>)> = analysis
+            .types
+            .iter()
+            .filter(|t| t.kind == "typedef")
+            .map(|t| (t.name.as_str(), t.qualifier.as_deref()))
+            .collect();
+        typedefs.sort();
+        assert_eq!(
+            typedefs,
+            [
+                ("AreaFn", Some("geom")),
+                ("Coord", Some("geom::Box")),
+                ("Ptr", Some("geom")),
+                ("Scale", Some("geom")),
+                ("Size", Some("geom")),
+            ]
+        );
+        // A function-pointer alias spells what it points at, as in C.
+        let area = analysis.types.iter().find(|t| t.name == "AreaFn").unwrap();
+        assert!(
+            area.definition.contains("(*)(const Box &b)"),
+            "{}",
+            area.definition
+        );
     }
 
     fn fields_of(source: &str, type_name: &str) -> Vec<(String, String)> {
@@ -19256,6 +19451,45 @@ mod kernel_launch_tests {
         let analysis = analyze(
             "void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n",
             "launch.c",
+        );
+        assert_eq!(callees(&analysis, "plain"), ["dim3", "hipLaunchKernelGGL"]);
+        assert!(
+            analysis
+                .argument_functions
+                .iter()
+                .any(|row| row.callee == "hipLaunchKernelGGL" && row.target == "k_plain"),
+            "{:?}",
+            analysis.argument_functions
+        );
+    }
+
+    #[test]
+    fn a_launch_in_a_cpp_header_calls_the_kernel() {
+        // A `.h` whose code uses C++ is read as C++, so its launches are
+        // calls, as in a `.hip` file. A `.h` that stays C keeps the
+        // handover, as a `.c` file does.
+        let analysis = analyze(
+            "#pragma once\n\
+             namespace rad {\n\
+             template <int N> void chevron(float *y) { k_chevron<N><<<1, 32>>>(y); }\n\
+             inline void hip(float *y) { hipLaunchKernelGGL(k_hip, dim3(1), dim3(64), 0, 0, y); }\n\
+             }\n",
+            "launch.h",
+        );
+        assert_eq!(callees(&analysis, "chevron"), ["k_chevron"]);
+        assert_eq!(
+            callees(&analysis, "hip"),
+            ["dim3", "hipLaunchKernelGGL", "k_hip"]
+        );
+        assert!(
+            analysis.argument_functions.is_empty(),
+            "{:?}",
+            analysis.argument_functions
+        );
+
+        let analysis = analyze(
+            "static inline void plain(float *y) { hipLaunchKernelGGL(k_plain, dim3(1), dim3(64), 0, 0, y); }\n",
+            "launch.h",
         );
         assert_eq!(callees(&analysis, "plain"), ["dim3", "hipLaunchKernelGGL"]);
         assert!(

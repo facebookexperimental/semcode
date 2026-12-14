@@ -40,8 +40,9 @@ pub struct Coverage {
     pub not_indexed: Vec<(String, usize)>,
     /// Tracked C++ files (by extension), whatever the index was built for.
     pub cpp_files: usize,
-    /// Whether `.h` was indexed and read as C, as the index records.
-    pub headers_read_as_c: bool,
+    /// Whether `.h` was indexed with each header read as C unless its code
+    /// uses C++, rather than every header as C++, as the index records.
+    pub headers_by_text: bool,
 }
 
 impl Coverage {
@@ -78,26 +79,27 @@ impl Coverage {
             with_indexed_extension,
             not_indexed,
             cpp_files,
-            headers_read_as_c: false,
+            headers_by_text: false,
         }
     }
 
     /// Record how `.h` was read: `headers_as_cpp` as the index recorded it.
-    /// Only a recorded `false` sets the flag; an index that does not say gets
-    /// no claim about it.
+    /// Only a recorded `false` (each header by its text) sets the flag; an
+    /// index that does not say gets no claim about it.
     pub fn with_header_routing(mut self, headers_as_cpp: Option<bool>) -> Self {
-        self.headers_read_as_c =
+        self.headers_by_text =
             headers_as_cpp == Some(false) && self.extensions.iter().any(|e| e == "h");
         self
     }
 
     /// The parser limit the record shows, as a sentence, or "".
     fn header_limit(&self) -> String {
-        if self.headers_read_as_c && self.cpp_files > 0 {
+        if self.headers_by_text && self.cpp_files > 0 {
             format!(
-                " `.h` headers were read as C, and this tree has {} C++ files: a header function \
-                 with C++ syntax (references, default arguments, templates) does not parse and \
-                 is not in the index.",
+                " `.h` headers were read as C unless code outside `#if` blocks (include guards \
+                 aside) has C++-only syntax such as a namespace, a template or `::`, and this \
+                 tree has {} C++ files: C++ in a header read as C, such as code under `#ifdef \
+                 __cplusplus`, does not parse and is not in the index.",
                 self.cpp_files
             )
         } else {
@@ -277,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn headers_read_as_c_are_named_only_beside_cpp_and_only_when_recorded() {
+    fn headers_read_by_text_are_named_only_beside_cpp_and_only_when_recorded() {
         let mixed = ["a.c", "r.h", "k.cpp", "k.hpp"];
         let c = Coverage::from_paths(mixed, &exts(&["c", "h", "cpp", "hpp"]));
         assert_eq!(c.cpp_files, 2);
@@ -286,12 +288,12 @@ mod tests {
             "not recorded: no claim"
         );
         let c = c.with_header_routing(Some(false));
+        let note = c.note("abc");
         assert!(
-            c.note("abc")
-                .contains("`.h` headers were read as C, and this tree has 2 C++ files"),
-            "{}",
-            c.note("abc")
+            note.contains("`.h` headers were read as C unless code outside `#if` blocks"),
+            "{note}"
         );
+        assert!(note.contains("this tree has 2 C++ files"), "{note}");
         let c = c.with_header_routing(Some(true));
         assert!(!c.note("abc").contains("read as C"));
         // A C tree: headers read as C is simply right.
