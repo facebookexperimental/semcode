@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use anyhow::Result;
-use arrow::array::{Array, Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray, UInt64Array};
 use futures::TryStreamExt;
 use lancedb::connection::Connection;
 use lancedb::index::scalar::FullTextSearchQuery;
@@ -14,7 +14,7 @@ use crate::database::get_column;
 use crate::database::lore_date::LoreDateFilter;
 use crate::types::{FieldInfo, FunctionInfo, TypeInfo, TypedefInfo};
 use crate::vectorizer::CodeVectorizer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Filter patterns for lore email vector searches
 #[derive(Debug, Clone, Default)]
@@ -34,10 +34,75 @@ pub struct FunctionMatch {
     pub similarity_score: f32, // Higher is more similar (1.0 = identical, 0.0 = orthogonal)
 }
 
+pub(crate) const FUZZY_LIMIT: usize = 100;
+
+#[derive(Clone, Copy)]
+pub(super) enum NameMatch<'a> {
+    Exact(&'a str),
+    Partial(&'a str),
+}
+
+impl NameMatch<'_> {
+    pub(super) fn local<'row, Row>(
+        self,
+        rows: impl Iterator<Item = &'row Row>,
+        name: impl Fn(&Row) -> &str,
+    ) -> Result<Vec<&'row Row>> {
+        match self {
+            Self::Exact(pattern) => Ok(rows
+                .filter(|row| name(row) == pattern)
+                .take(FUZZY_LIMIT)
+                .collect()),
+            Self::Partial(pattern) => {
+                let rows: Vec<_> = rows.collect();
+                let names = StringArray::from_iter_values(rows.iter().map(|row| name(row)));
+                let like = StringArray::new_scalar(format!("%{pattern}%"));
+                let mask = arrow::compute::kernels::comparison::like(&names, &like)?;
+                Ok(rows
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| mask.value(*index))
+                    .take(FUZZY_LIMIT)
+                    .map(|(_, row)| row)
+                    .collect())
+            }
+        }
+    }
+
+    fn filter(self) -> String {
+        match self {
+            Self::Exact(pattern) => format!("name = '{}'", pattern.replace("'", "''")),
+            Self::Partial(pattern) => format!("name LIKE '%{}%'", pattern.replace("'", "''")),
+        }
+    }
+}
+
+pub(super) struct FuzzyQuery<'a> {
+    pub name: NameMatch<'a>,
+    pub revision: &'a str,
+    pub overlaid: HashSet<String>,
+    pub limit: usize,
+}
+
 pub(crate) struct FunctionLocation {
     pub name: String,
     pub file_path: String,
     pub line_start: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TypeSelection {
+    Types,
+    Typedefs,
+}
+
+impl TypeSelection {
+    pub(super) fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::Types => kind != "typedef",
+            Self::Typedefs => kind == "typedef",
+        }
+    }
 }
 
 pub struct SearchManager {
@@ -195,94 +260,96 @@ impl SearchManager {
             .collect())
     }
 
-    async fn fuzzy_files(
+    async fn fuzzy_batches(
         &self,
         table: &Table,
-        escaped_pattern: &str,
+        query: FuzzyQuery<'_>,
         kind_filter: &str,
-        git_sha: &str,
-    ) -> Result<Vec<(String, String)>> {
-        let paths = table.query().limit(1000);
-        let exact = paths
-            .clone()
-            .only_if(format!("name = '{escaped_pattern}'{kind_filter}"));
-        let fuzzy = paths.only_if(format!("name LIKE '%{escaped_pattern}%'{kind_filter}"));
-        self.candidate_files(exact, Some(fuzzy), git_sha).await
-    }
-
-    fn fuzzy_at_revision(
-        table: &Table,
-        files: &[(String, String)],
-        escaped_pattern: &str,
-        kind_filter: &str,
-    ) -> Query {
-        let filter = super::file_versions_filter(files);
-        table
+        columns: Select,
+    ) -> Result<Vec<arrow::array::RecordBatch>> {
+        let Ok(repo) = gix::discover(&self.git_repo_path) else {
+            return Ok(Vec::new());
+        };
+        let Ok(commit) = crate::git::resolve_to_commit(&repo, query.revision) else {
+            return Ok(Vec::new());
+        };
+        let tree = commit.tree()?;
+        // Pin both the metadata scan and the row fetch to the same snapshot.
+        table.checkout(table.version().await?).await?;
+        let condition = format!("{}{kind_filter}", query.name.filter());
+        let mut candidates = table
             .query()
-            .only_if(format!(
-                "{filter} AND name LIKE '%{escaped_pattern}%'{kind_filter}"
-            ))
-            .limit(100)
-    }
-
-    pub(crate) async fn list_function_locations(
-        &self,
-        pattern: &str,
-        git_sha: &str,
-    ) -> Result<Vec<FunctionLocation>> {
-        let table = self.connection.open_table("functions").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-        let files = self
-            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
+            .only_if(condition)
+            .select(Select::columns(&["file_path", "git_file_hash"]))
+            .with_row_id()
+            .execute()
             .await?;
-        let mut locations = Vec::new();
-
-        for chunk in files.chunks(100) {
-            let mut batches = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
-                .select(Select::columns(&["name", "file_path", "line_start"]))
-                .execute()
-                .await?;
-
-            while let Some(batch) = batches.try_next().await? {
-                let names = get_column::<StringArray>(&batch, "name")?;
-                let paths = get_column::<StringArray>(&batch, "file_path")?;
-                let lines = get_column::<Int64Array>(&batch, "line_start")?;
-                for row in 0..batch.num_rows() {
-                    locations.push(FunctionLocation {
-                        name: names.value(row).to_string(),
-                        file_path: paths.value(row).to_string(),
-                        line_start: lines.value(row) as u32,
-                    });
+        let mut versions = HashMap::new();
+        let mut selected = Vec::with_capacity(query.limit);
+        'scan: while let Some(batch) = candidates.try_next().await? {
+            let paths = get_column::<StringArray>(&batch, "file_path")?;
+            let hashes = get_column::<StringArray>(&batch, "git_file_hash")?;
+            let row_ids = get_column::<UInt64Array>(&batch, "_rowid")?;
+            for row in 0..batch.num_rows() {
+                let path = paths.value(row);
+                if query.overlaid.contains(path) {
+                    continue;
+                }
+                let hash = versions.entry(path.to_owned()).or_insert_with(|| {
+                    tree.lookup_entry_by_path(path)
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.object_id().to_string())
+                });
+                if hash.as_deref() == Some(hashes.value(row)) {
+                    selected.push(row_ids.value(row));
+                    if selected.len() == query.limit {
+                        break 'scan;
+                    }
                 }
             }
         }
+        drop(candidates);
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(table
+            .take_row_ids(selected)
+            .select(columns)
+            .execute()
+            .await?
+            .try_collect()
+            .await?)
+    }
 
+    pub(super) async fn list_function_locations(
+        &self,
+        query: FuzzyQuery<'_>,
+    ) -> Result<Vec<FunctionLocation>> {
+        let table = self.connection.open_table("functions").execute().await?;
+        let columns = Select::columns(&["name", "file_path", "line_start"]);
+        let batches = self.fuzzy_batches(&table, query, "", columns).await?;
+        let mut locations = Vec::new();
+        for batch in batches {
+            let names = get_column::<StringArray>(&batch, "name")?;
+            let paths = get_column::<StringArray>(&batch, "file_path")?;
+            let lines = get_column::<Int64Array>(&batch, "line_start")?;
+            for row in 0..batch.num_rows() {
+                locations.push(FunctionLocation {
+                    name: names.value(row).to_owned(),
+                    file_path: paths.value(row).to_owned(),
+                    line_start: lines.value(row) as u32,
+                });
+            }
+        }
         Ok(locations)
     }
 
-    /// Search for functions at the revision and load their bodies.
-    pub async fn search_functions_fuzzy_git_aware(
-        &self,
-        pattern: &str,
-        git_sha: &str,
-    ) -> Result<Vec<FunctionInfo>> {
+    pub(super) async fn fuzzy_functions(&self, query: FuzzyQuery<'_>) -> Result<Vec<FunctionInfo>> {
         let table = self.connection.open_table("functions").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-        let files = self
-            .fuzzy_files(&table, &escaped_pattern, "", git_sha)
-            .await?;
+        let batches = self.fuzzy_batches(&table, query, "", Select::All).await?;
         let mut metadata = Vec::new();
-
-        // Process in chunks to avoid query size limits
-        for chunk in files.chunks(100) {
-            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, "")
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            self.collect_functions(&results, None, &mut metadata)?;
-        }
+        self.collect_functions(&batches, None, &mut metadata)?;
         self.function_store.load_function_bodies(metadata).await
     }
 
@@ -386,95 +453,29 @@ impl SearchManager {
         Ok(types)
     }
 
-    /// Git-aware types search: two-phase resolution with exact match priority
-    pub async fn search_types_fuzzy_git_aware(
+    pub(super) async fn fuzzy_types(
         &self,
-        pattern: &str,
-        git_sha: &str,
+        query: FuzzyQuery<'_>,
+        selection: TypeSelection,
     ) -> Result<Vec<TypeInfo>> {
         let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-        let kind_filter = "";
-        let files = self
-            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
+        let kind_filter = match selection {
+            TypeSelection::Types => " AND kind != 'typedef'",
+            TypeSelection::Typedefs => " AND kind = 'typedef'",
+        };
+        let batches = self
+            .fuzzy_batches(&table, query, kind_filter, Select::All)
             .await?;
+        let store = super::types::TypeStore::new(self.connection.clone());
         let mut types = Vec::new();
-        for chunk in files.chunks(100) {
-            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let kind_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let size_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let fields_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let definition_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-
-                for i in 0..batch.num_rows() {
-                    let fields: Vec<FieldInfo> = serde_json::from_str(fields_array.value(i))?;
-                    let size = if size_array.is_null(i) {
-                        None
-                    } else {
-                        Some(size_array.value(i) as u64)
-                    };
-
-                    // Resolve definition hash to actual content
-                    let definition = self.resolve_definition(definition_hash_array, i).await?;
-
-                    types.push(TypeInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_array.value(i) as u32,
-                        kind: kind_array.value(i).to_string(),
-                        size,
-                        members: fields,
-                        definition,
-                        types: None, // Not populated in search results
-                        qualifier: crate::database::optional_string_column(batch, i, "qualifier"),
-                    });
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                if let Some(mut ty) = store.extract_type_from_batch(&batch, row).await? {
+                    ty.types = None;
+                    types.push(ty);
                 }
             }
         }
-
         Ok(types)
     }
 
@@ -660,88 +661,6 @@ impl SearchManager {
                     underlying_type,
                     definition: actual_definition,
                 });
-            }
-        }
-
-        Ok(typedefs)
-    }
-
-    /// Git-aware typedef search: two-phase resolution with exact match priority
-    pub async fn search_typedefs_fuzzy_git_aware(
-        &self,
-        pattern: &str,
-        git_sha: &str,
-    ) -> Result<Vec<TypedefInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-        let kind_filter = " AND kind = 'typedef'";
-        let files = self
-            .fuzzy_files(&table, &escaped_pattern, kind_filter, git_sha)
-            .await?;
-        let mut typedefs = Vec::new();
-        for chunk in files.chunks(100) {
-            let results = Self::fuzzy_at_revision(&table, chunk, &escaped_pattern, kind_filter)
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let definition_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap(); // definition_hash is column 7
-
-                for i in 0..batch.num_rows() {
-                    // Resolve definition hash to actual content
-                    let definition = self.resolve_definition(definition_hash_array, i).await?;
-
-                    // Extract underlying type from definition field
-                    let (underlying_type, actual_definition) =
-                        if definition.starts_with("// Underlying type: ") {
-                            if let Some(newline_pos) = definition.find('\n') {
-                                let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                                let actual_def = &definition[newline_pos + 1..];
-                                (underlying_line.to_string(), actual_def.to_string())
-                            } else {
-                                // Fallback if format is unexpected
-                                ("unknown".to_string(), definition.to_string())
-                            }
-                        } else {
-                            // No underlying type info embedded, use definition as-is
-                            ("unknown".to_string(), definition.to_string())
-                        };
-
-                    typedefs.push(TypedefInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_array.value(i) as u32,
-                        underlying_type,
-                        definition: actual_definition,
-                    });
-                }
             }
         }
 

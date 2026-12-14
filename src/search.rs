@@ -1388,7 +1388,7 @@ async fn query_function_or_macro_to_writer_with_options(
                         writeln!(writer, "{}", note.bright_black())?;
                     }
 
-                    let func_suggestions = db.list_function_locations(name, git_sha).await?;
+                    let func_suggestions = db.suggest_function_locations(name, git_sha).await?;
 
                     if !func_suggestions.is_empty() {
                         writeln!(writer, "\nDid you mean:")?;
@@ -1546,11 +1546,8 @@ pub async fn query_type_or_typedef_to_writer(
                 );
                 writeln!(writer, "{error_msg}")?;
 
-                // Try git-aware fuzzy search for suggestions
-                let type_suggestions = db.search_types_fuzzy_git_aware(clean_name, git_sha).await?;
-                let typedef_suggestions = db
-                    .search_typedefs_fuzzy_git_aware(clean_name, git_sha)
-                    .await?;
+                let (type_suggestions, typedef_suggestions) =
+                    db.suggest_types_and_typedefs(clean_name, git_sha).await?;
 
                 if !type_suggestions.is_empty() || !typedef_suggestions.is_empty() {
                     writeln!(writer, "\nDid you mean:")?;
@@ -1629,6 +1626,13 @@ pub async fn list_functions_and_macros_to_writer(
         )?;
     }
 
+    if functions.len() == crate::database::FUZZY_LIMIT {
+        writeln!(
+            writer,
+            "Result limit reached. Refine the search to narrow the listing."
+        )?;
+    }
+
     Ok(())
 }
 
@@ -1696,6 +1700,14 @@ pub async fn list_types_and_typedefs_to_writer(
             types.len(),
             typedefs.len(),
             git_sha.yellow()
+        )?;
+    }
+
+    if types.len() == crate::database::FUZZY_LIMIT || typedefs.len() == crate::database::FUZZY_LIMIT
+    {
+        writeln!(
+            writer,
+            "Result limit reached. Refine the search to narrow the listing."
         )?;
     }
 
