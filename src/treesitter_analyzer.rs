@@ -76,7 +76,7 @@ pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
 /// (`header_language`). A bump re-reads headers and nothing else.
-pub const HEADER_RULE_REVISION: u32 = 1;
+pub const HEADER_RULE_REVISION: u32 = 2;
 
 /// The grammar a language parses through, and its data-access revision.
 fn grammar_version(language: Language) -> String {
@@ -12055,6 +12055,29 @@ mod tests {
             .unwrap();
         let names: Vec<&str> = analysis.functions.iter().map(|f| f.name.as_str()).collect();
         assert!(names.contains(&"type_of"), "{names:?}");
+
+        // A `#pragma` between an include guard's `#ifndef` and its `#define`
+        // leaves it a guard, and the namespace in it unconditional.
+        let source = "#ifndef GP_H\n\
+                      #pragma once\n\
+                      #define GP_H\n\
+                      namespace gp { inline int f_gp(void) { return 1; } }\n\
+                      #endif\n";
+        let analysis = analyzer
+            .analyze_source_with_metadata(source, Path::new("gp.h"), "hash", None)
+            .unwrap();
+        assert!(
+            analysis
+                .functions
+                .iter()
+                .any(|f| f.name == "f_gp" && f.qualifier.as_deref() == Some("gp")),
+            "{:?}",
+            analysis
+                .functions
+                .iter()
+                .map(|f| (&f.name, &f.qualifier))
+                .collect::<Vec<_>>()
+        );
 
         // A C header whose names are C++ keywords stays C, typedefs and all.
         let source = "typedef struct node { struct node *new; } node_t;\n\

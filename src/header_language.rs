@@ -22,8 +22,9 @@
 //! Only code that every configuration compiles counts. C++ under `#ifdef
 //! __cplusplus`, `#ifdef __CUDACC__` or any other conditional belongs to a
 //! header written for both languages (ggml.h, with a CUDA-only template), and
-//! such a header stays C. An include guard (`#ifndef X` directly followed by
-//! `#define X`) is not that kind of conditional: its body is the whole file.
+//! such a header stays C. An include guard (an `#ifndef X` before any code,
+//! whose group opens with `#define X`, with only comments and `#pragma` lines
+//! between) is not that kind of conditional: its body is the whole file.
 //!
 //! Over the 24,682 `.h` files of Linux 6.8 this reads two as C++, both
 //! written in C++ (`scripts/gcc-plugins/gcc-common.h` and
@@ -176,21 +177,37 @@ fn guard_name(keyword: &str, rest: &str) -> Option<String> {
     (!name.is_empty() && name.bytes().all(is_word_byte)).then(|| name.to_string())
 }
 
+/// The name a `#define` defines.
+fn defined_name(rest: &str) -> &str {
+    let rest = rest.trim_start();
+    let len = rest
+        .bytes()
+        .position(|b| !is_word_byte(b))
+        .unwrap_or(rest.len());
+    &rest[..len]
+}
+
 /// The tokens of the code every configuration compiles: outside comments,
 /// directives and conditional groups. The body of an include guard counts.
+///
+/// The include guard is an `#ifndef X` or `#if !defined(X)` outside any
+/// other conditional and before any code, whose group opens with `#define
+/// X`: only comments, blank lines and `#pragma` lines may sit between the
+/// two. Anything else there, a `#define` of another name included, makes the
+/// `#ifndef` a real condition.
 fn unconditional_tokens(source: &str) -> Vec<Token<'_>> {
     let b = source.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
     let mut line_start = true;
-    // Conditional nesting, the depth whose group is being skipped, and an
-    // `#ifndef X` that a `#define X` right after it would make a guard.
+    // Conditional nesting, and the depth whose group is being skipped.
     let mut depth = 0usize;
     let mut skipping_from: Option<usize> = None;
-    let mut guard: Option<(usize, String, usize)> = None;
-    // Every token lexed, kept or skipped: nothing may sit between a guard's
-    // `#ifndef` and its `#define`.
-    let mut lexed = 0usize;
+    // Whether code has been read, and the name a guard-shaped `#ifndef`
+    // before it tests, until the next directive or code says whether it is
+    // the guard.
+    let mut code_seen = false;
+    let mut guard: Option<String> = None;
     // Where the last identifier ended, for a raw string's prefix.
     let mut word_end: Option<(usize, &str)> = None;
 
@@ -226,48 +243,42 @@ fn unconditional_tokens(source: &str) -> Vec<Token<'_>> {
                 .position(|b| !b.is_ascii_lowercase())
                 .unwrap_or(text.len());
             let (keyword, rest) = text.split_at(keyword_len);
+            if keyword == "pragma" {
+                continue;
+            }
+            if let Some(name) = guard.take() {
+                if keyword == "define" && defined_name(rest) == name {
+                    skipping_from = None;
+                    continue;
+                }
+            }
             match keyword {
                 "if" | "ifdef" | "ifndef" => {
                     depth += 1;
                     if skipping_from.is_none() {
                         skipping_from = Some(depth);
-                        guard = guard_name(keyword, rest).map(|name| (depth, name, lexed));
+                        if depth == 1 && !code_seen {
+                            guard = guard_name(keyword, rest);
+                        }
                     }
                 }
                 "elif" | "elifdef" | "elifndef" | "else" => {
                     // In unconditional code this is a guard's other branch.
                     skipping_from.get_or_insert(depth);
-                    guard = None;
                 }
                 "endif" => {
                     if skipping_from == Some(depth) {
                         skipping_from = None;
                     }
                     depth = depth.saturating_sub(1);
-                    guard = None;
                 }
-                "define" => {
-                    let name_len = rest
-                        .trim_start()
-                        .bytes()
-                        .position(|b| !is_word_byte(b))
-                        .unwrap_or(rest.trim_start().len());
-                    let name = &rest.trim_start()[..name_len];
-                    if let Some((at_depth, guarded, at)) = guard.take() {
-                        if at_depth == depth
-                            && skipping_from == Some(depth)
-                            && at == lexed
-                            && guarded == name
-                        {
-                            skipping_from = None;
-                        }
-                    }
-                }
-                _ => guard = None,
+                _ => {}
             }
             continue;
         }
         line_start = false;
+        code_seen = true;
+        guard = None;
 
         let start = i;
         let token = if c == b'"' {
@@ -342,7 +353,6 @@ fn unconditional_tokens(source: &str) -> Vec<Token<'_>> {
             i += len;
             Token::Punct(&source[start..i])
         };
-        lexed += 1;
         if skipping_from.is_none() {
             tokens.push(token);
         }
@@ -743,6 +753,49 @@ mod tests {
         // Directives are not code, even when spliced over lines.
         let directive = "#define WRAP(x) \\\n  namespace x { }\nint f(void);\n";
         assert_eq!(construct(directive), None);
+    }
+
+    #[test]
+    fn an_include_guard_comes_before_code_and_first_defines_its_name() {
+        // Comments, blank lines and `#pragma` lines may sit between the
+        // `#ifndef` and its `#define`. Directives may come before the
+        // `#ifndef` (Qt includes qglobal.h first), code may not.
+        for source in [
+            "#ifndef GP_H\n#pragma once\n#define GP_H\n\
+             namespace gp { inline int f_gp(void) { return 1; } }\n#endif\n",
+            "#ifndef GP_H\n\n// the guard\n/* of gp.h */\n\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#if !defined(GP_H)\n#pragma GCC system_header\n#define GP_H 1\nnamespace gp {}\n#endif\n",
+            "#if !defined GP_H\n#pragma once\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "/* gp.h */\n#pragma once\n#ifndef GP_H\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#include <gp_global.h>\n#ifndef GP_H\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#ifndef __cplusplus\n#error gp.h is C++\n#endif\n\
+             #ifndef GP_H\n#define GP_H\nnamespace gp {}\n#endif\n",
+        ] {
+            assert_eq!(construct(source), Some(Namespace), "{source}");
+        }
+
+        // Anything else before the `#define X` makes the `#ifndef X` a real
+        // condition: a `#define` of another name, at its level or deeper (a
+        // `#define X` after it does not make it a guard again), an
+        // `#include`, code. So does the same pair nested in the guard, or
+        // after code.
+        for source in [
+            "#ifndef GP_H\n#define GP_API\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#define GP_API\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#ifdef _WIN32\n#define GP_API\n#endif\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#if GP_STRICT\n#define GP_H\n#endif\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#include \"gp_config.h\"\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\nint gp_c(void);\n#define GP_H\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#define GP_H\n\
+             #ifndef GP_CXX\n#define GP_CXX\nnamespace gp {}\n#endif\n#endif\n",
+            "int gp_c(void);\n#ifndef GP_CXX\n#define GP_CXX\nnamespace gp {}\n#endif\n",
+            "#ifndef GP_H\n#define GP_H\nint gp_c(void);\n#endif\n\
+             #ifndef GP_CXX\n#define GP_CXX\nnamespace gp {}\n#endif\n",
+            // `#pragma once` makes no conditional a guard.
+            "#pragma once\n#ifdef __cplusplus\nnamespace gp {}\n#endif\n",
+        ] {
+            assert_eq!(construct(source), None, "{source}");
+        }
     }
 
     #[test]
