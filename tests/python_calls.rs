@@ -8831,15 +8831,16 @@ fn def_type_param_shadows() {
     );
 }
 
-/// F-b global-skip cost: the skip lands on f's rebinding instead
-/// of the module, so h files bare. Declared cost of the shadow
-/// check running before the module fallthrough.
+/// A `global` use jumps past a function-local rebinding straight
+/// to the module binding, which the rebinding never touches, so the
+/// true triple files. With the skip flag never set, this files bare
+/// here again.
 #[test]
-fn fb_global_skip_cost() {
+fn global_skip_past_with_rebinding() {
     expect_calls(
         &alias_src("Alias = Widget\ndef f(cm):\n    with cm as Alias:\n        pass\n    def h():\n        global Alias\n        Alias()\n"),
         "h",
-        &[plain("Alias")],
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
     );
 }
 
@@ -9623,5 +9624,121 @@ fn with_module_controls() {
     assert_eq!(
         tagged(calls_of(&functions, "f"), "m"),
         vec!["test.Widget".to_string()]
+    );
+}
+
+/// Global-skip correction: a `global` use jumps straight to the
+/// module, so the enclosing function's rebinding never meets it.
+#[test]
+fn global_skip_jumps_to_module() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    Alias = Gadget\n    def f():\n        global Alias\n        return Alias()\n    return f()\n"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Global-skip middle declaration: a `global` in the middle function sends a
+/// deeper use to the module past the enclosing rebinding.
+#[test]
+fn global_skip_middle_declaration() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    Alias = Gadget\n    def middle():\n        global Alias\n        def f():\n            return Alias()\n        return f()\n    return middle()\n"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Global-skip no-declaration control: without a `global` anywhere on the
+/// path, the use sees the enclosing rebinding.
+#[test]
+fn global_skip_no_declaration_control() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    Alias = Gadget\n    def middle():\n        def f():\n            return Alias()\n        return f()\n    return middle()\n"),
+        "f",
+        &[plain("Alias"), plain("Gadget"), init("test.Gadget")],
+    );
+}
+
+/// Global-skip nearer-rebinding control: a `global` in the outer function
+/// does not skip a nearer rebinding; the use sees middle's `Gadget`.
+/// With any declarer skipping every body, this files Widget.
+#[test]
+fn global_skip_nearer_rebinding() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    global Alias\n    def middle():\n        Alias = Gadget\n        def f():\n            return Alias()\n        return f()\n    return middle()\n"),
+        "f",
+        &[plain("Alias"), plain("Gadget"), init("test.Gadget")],
+    );
+}
+
+/// Global-skip class-suite control: a `global` in a class suite never
+/// counts, so the method sees the enclosing rebinding's `Gadget`.
+/// With the search descending into classes, this files Widget.
+#[test]
+fn global_skip_class_suite_global() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    Alias = Gadget\n    class K:\n        global Alias\n        def g(self):\n            Alias()\n"),
+        "g",
+        &[plain("Alias"), plain("Gadget"), init("test.Gadget")],
+    );
+}
+
+/// Global-skip class guard: a nearer class type parameter binds the use
+/// before the module jump, so the generic-class method files bare.
+/// With the guard vetoing nothing, this files the triple.
+#[test]
+fn global_skip_class_guard() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer(Alias):\n    def middle():\n        global Alias\n        class Box[Alias]:\n            def qm(self):\n                Alias()\n            y = 1\n        return Box\n    return middle\n"),
+        "qm",
+        &[plain("Alias")],
+    );
+}
+
+/// Global-skip class-guard control: the method's own `global` wins over the
+/// class binding, so the module triple files.
+#[test]
+fn global_skip_class_guard_control() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer(Alias):\n    def middle():\n        global Alias\n        class Box[Alias]:\n            def qm(self):\n                global Alias\n                Alias()\n            y = 1\n        return Box\n    return middle\n"),
+        "qm",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Global-skip over-veto control: the class sits outside the declaring
+/// function, so the lookup reaches the `global` first and the
+/// module triple files. With the unbounded walk, this files bare here.
+#[test]
+fn global_skip_class_outside_declarer() {
+    expect_calls(
+        &alias_src("Alias = Widget\nclass Box[Alias]:\n    def dm(self):\n        global Alias\n        def f():\n            Alias()\n        return f()\n"),
+        "f",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Global-skip over-veto control through a lambda: the `global` in the
+/// enclosing function wins over the outer class binding.
+/// With the unbounded walk, this files bare here.
+#[test]
+fn global_skip_lambda_under_declarer() {
+    expect_calls(
+        &alias_src("Alias = Widget\nclass Box[Alias]:\n    def ql(self):\n        global Alias\n        return (lambda: Alias())()\n"),
+        "ql",
+        &[plain("Alias"), plain("Widget"), init("test.Widget")],
+    );
+}
+
+/// Global-skip nested-class pin: the walk looks past a plain inner class
+/// to the outer generic's binding, so the method files bare.
+/// Stopping at the first class files Widget.
+#[test]
+fn global_skip_nested_inner_class() {
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    global Alias\n    class Box[Alias]:\n        class Inner:\n            def qn(self):\n                Alias()\n            y = 1\n        return Inner\n    return Box\n"),
+        "qn",
+        &[plain("Alias")],
     );
 }

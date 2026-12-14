@@ -78,7 +78,7 @@ pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 pub const EXTRACTION_REVISION_C: u32 = 0;
 pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
-pub const EXTRACTION_REVISION_PYTHON: u32 = 20;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 21;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
@@ -15327,6 +15327,34 @@ impl TreeSitterAnalyzer {
         false
     }
 
+    /// Whether a class type parameter binds the name between the use
+    /// and the declaring function: `class Box[A]` owns every `A`
+    /// under its suite, so a `global` farther out never reaches
+    /// those uses. Classes outside the declarer don't count: the
+    /// lookup reaches the `global` before them.
+    fn python_class_tparam_between(
+        node: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.id() == stop.id() {
+                break;
+            }
+            if parent.kind() == "class_definition"
+                && parent
+                    .child_by_field_name("type_parameters")
+                    .is_some_and(|tps| Self::python_type_params_bind(tps, source, name))
+            {
+                return true;
+            }
+            current = parent.parent();
+        }
+        false
+    }
+
     /// Whether the owner's type parameters declare the name: the
     /// first identifier of each top-level `type` item (`[A]`,
     /// `[A: bound]`, `[T, A]`, `[*A]`). Bounds follow their item's
@@ -15538,6 +15566,7 @@ impl TreeSitterAnalyzer {
             return Err(PythonAliasVeto::UseSite);
         }
         let mut bodies = Vec::new();
+        let mut global_seen = false;
         let mut current = Some(node);
         while let Some(parent) = current {
             if parent.kind() == "function_definition" {
@@ -15566,7 +15595,9 @@ impl TreeSitterAnalyzer {
             let is_module = body.id() == root.id();
             if !is_module {
                 // A `global` declaration sends the name past this
-                // function to the module.
+                // function straight to the module: once seen, no
+                // enclosing function body can bind this use, so every
+                // outer body is skipped with it.
                 let func = body.parent().filter(|p| {
                     p.kind() == "function_definition"
                         || (p.kind() == "lambda" && body.kind() == "lambda")
@@ -15601,7 +15632,19 @@ impl TreeSitterAnalyzer {
                     }
                     found
                 });
-                if skipped {
+                if skipped && !global_seen {
+                    // The first declarer wins the jump, but a class
+                    // type parameter between the use and the declarer
+                    // binds first: veto instead of filing the module
+                    // edge.
+                    if func.is_some_and(|holder| {
+                        Self::python_class_tparam_between(node, holder, source, name)
+                    }) {
+                        return Err(PythonAliasVeto::UseSite);
+                    }
+                    global_seen = true;
+                }
+                if global_seen {
                     continue;
                 }
             }
