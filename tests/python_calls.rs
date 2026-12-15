@@ -9742,3 +9742,334 @@ fn global_skip_nested_inner_class() {
         &[plain("Alias")],
     );
 }
+
+/// Deep-nonlocal-owner flips: a `nonlocal` write more than one level down
+/// counts at the function owning the name, so the outer proof
+/// vetoes. Each row filed Widget under the committed code; runtimes give Gadget. The rdm
+/// row pins the reading walk: its capture sits in a
+/// nonlocal-declaring scope, so the owner comes from outward,
+/// not the scope body (the reading-scope-identity variant files it Widget).
+/// Without the router every row files Widget.
+#[test]
+fn deep_flips() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, expected) in [
+        ("p1", "def outer():\n    Alias = Widget\n    def middle():\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n        inner()\n    middle()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("middle")]),
+        ("chain", "def outer():\n    Alias = Widget\n    def m1():\n        def m2():\n            nonlocal Alias\n            def m3():\n                nonlocal Alias\n                Alias = Gadget\n            m3()\n        m2()\n    m1()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("m1")]),
+        ("gap", "def outer():\n    Alias = Widget\n    def m2():\n        nonlocal Alias\n        def x():\n            def m3():\n                nonlocal Alias\n                Alias = Gadget\n            m3()\n        x()\n    m2()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("m2")]),
+        ("class-between", "def outer():\n    Alias = Widget\n    class K:\n        Alias = 5\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n    K.inner()\n    return Alias()\n", "outer", vec![plain("Alias"), recv("inner", "test.outer.<locals>.K")]),
+        ("class-declarer", "def outer():\n    Alias = Widget\n    def middle():\n        class K:\n            nonlocal Alias\n            Alias = Gadget\n    middle()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("middle")]),
+        ("class-global", "def outer():\n    Alias = Widget\n    class K:\n        global Alias\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n    K.inner()\n    return Alias()\n", "outer", vec![plain("Alias"), recv("inner", "test.outer.<locals>.K")]),
+        ("nested-declarer", "def outer():\n    Alias = Widget\n    class K:\n        class J:\n            nonlocal Alias\n            Alias = Gadget\n    return Alias()\n", "outer", vec![plain("Alias")]),
+        ("class-at-depth", "def outer():\n    Alias = Widget\n    def middle():\n        class K:\n            Alias = 5\n            def inner():\n                nonlocal Alias\n                Alias = Gadget\n        K.inner()\n    middle()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("middle")]),
+        ("comp-r1", "def outer():\n    Alias = Widget\n    def middle():\n        [Alias for Alias in range(3)]\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("comp-r2", "def outer():\n    Alias = Widget\n    def middle():\n        [0 for Alias in range(3)]\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n        inner()\n    middle()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("middle")]),
+        ("lambda-walrus", "def outer():\n    Alias = Widget\n    def middle():\n        f = lambda: (Alias := 5)\n        def m2():\n            def inner():\n                nonlocal Alias\n                Alias = Gadget\n            inner()\n        m2()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("header-h5s", "def outer():\n    Alias = Widget\n    def x():\n        def m2():\n            nonlocal Alias\n            def g(y=(Alias := Gadget)):\n                pass\n        m2()\n    def sib():\n        return Alias()\n    x()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("from-bare", "def outer():\n    Alias = Widget\n    def middle():\n        from Alias import x\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("import-as", "def outer():\n    Alias = Widget\n    def middle():\n        import Alias.b as Z\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("rdm", "class K:\n    def outer():\n        _K__A = Gadget\n        def middle():\n            nonlocal __A\n            _K__A = Widget\n            def inner():\n                def deep():\n                    nonlocal __A\n                    __A = Gadget\n                deep()\n            inner()\n            return _K__A()\n        return middle()\n", "middle", vec![plain("_K__A"), plain("inner")]),
+        ("rdm-shadow", "def outer():\n    _K__A = Gadget\n    class K:\n        _K__A = 0\n        def middle():\n            nonlocal __A\n            _K__A = Widget\n            def inner():\n                def deep():\n                    nonlocal __A\n                    __A = Gadget\n                deep()\n            inner()\n            return _K__A()\n    return K.middle()\n", "middle", vec![plain("_K__A"), plain("inner")]),
+        ("import-spaced", "def outer():\n    Alias = Widget\n    def middle():\n        def deep():\n            nonlocal Alias\n            import Alias .b\n        deep()\n    middle()\n    def sib(): return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("sib-order-before", "def outer():\n    _K__A = Widget\n    class K: pass\n    def mid():\n        def deep():\n            nonlocal _K__A\n            __A = Gadget\n        deep()\n    mid()\n    def sib(): return _K__A()\n    return sib()\n", "sib", vec![plain("Widget"), plain("_K__A"), init("test.Widget")]),
+        ("lamhdr-deep", "def outer():\n    Alias = Widget\n    def m1():\n        def m2():\n            nonlocal Alias\n            f = lambda y=(Alias := Gadget): y\n        m2()\n    m1()\n    def sib(): return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("lamhdr-suite", "def outer():\n    Alias = Widget\n    def m1():\n        class Q:\n            nonlocal Alias\n            f = lambda y=(Alias := Gadget): y\n    m1()\n    def sib(): return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("lamhdr-nested", "def outer():\n    Alias = Widget\n    def m1():\n        def m2():\n            nonlocal Alias\n            f = lambda y=(lambda z=(Alias := Gadget): z): y\n        m2()\n    m1()\n    def sib(): return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("deep-default", "def outer():\n    Alias = Widget\n    def middle():\n        def deep():\n            nonlocal Alias\n            f = lambda y=(Alias := Gadget): y\n        deep()\n    middle()\n    def sib(): return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("sib-order-after", "def outer():\n    _K__A = Widget\n    def mid():\n        def deep():\n            nonlocal _K__A\n            __A = Gadget\n        deep()\n    class K: pass\n    mid()\n    def sib(): return _K__A()\n    return sib()\n", "sib", vec![plain("Widget"), plain("_K__A"), init("test.Widget")]),
+        ("attr-store", "def outer():\n    Alias = Widget\n    def middle():\n        Alias.x = 1\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n", "sib", vec![plain("Alias")]),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != expected.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Deep-nonlocal-owner middle uses: the imported-base twin files bare (soundness fix, runtime Widget);
+/// The value-ignoring counter files bare as signed accepted cost (runtime Gadget, but the
+/// counter ignores values; a direct double write vetoes the
+/// same way). The third row repeats the value-ignoring counter through a nested reader.
+/// All three filed Gadget under the committed code. Keeping only the outermost binder
+/// false-proofs the first row Gadget, so the nearest owner is pinned.
+#[test]
+fn middle_uses() {
+    for (tail, caller) in [
+        ("def outer():\n    Alias = Widget\n    def middle():\n        Alias = Gadget\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Widget\n            deep()\n        inner()\n        return Alias()\n    return middle()\n", "middle"),
+        ("def outer():\n    Alias = Widget\n    def middle():\n        Alias = Gadget\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n        return Alias()\n    return middle()\n", "middle"),
+        ("def outer():\n    Alias = Widget\n    def middle():\n        Alias = Gadget\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        def g():\n            return Alias()\n        inner()\n        return g()\n    return middle()\n", "g"),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        assert!(!got.contains(&plain("Widget")) && !got.contains(&plain("Gadget")), "{tail:?}: {got:?}");
+    }
+}
+
+/// Deep-nonlocal-owner binder look-alike flips: each middle form looks like a
+/// binding but binds nothing, so the deep write routes outward.
+/// All filed Widget under the committed code; runtimes give Gadget (starred shapes are
+/// dead at runtime and pin fail-closed bare). Without the genexp binder arm or
+/// descending into nested binder arms, flip rows file Widget.
+#[test]
+fn twin_flips() {
+    let deep = |bind: &str| {
+        let indented: Vec<String> = bind.lines().map(|l| format!("        {l}")).collect();
+        format!(
+            "def outer():\n    Alias = Widget\n    def middle():\n{}\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n",
+            indented.join("\n")
+        )
+    };
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("type-param", deep("type T[Alias] = int")),
+        ("tuple-attr", deep("(Alias.x, b) = (1, 2)")),
+        ("subscr-index", deep("q = {}\nq[Alias] = 1")),
+        ("subscr-store", deep("Alias[0] = 1")),
+        (
+            "match-class",
+            deep("match 1:\n    case Alias():\n        pass"),
+        ),
+        (
+            "match-value",
+            deep("match 1:\n    case Alias.B:\n        pass"),
+        ),
+        (
+            "match-kw",
+            deep("match 1:\n    case K(Alias=1):\n        pass"),
+        ),
+        ("import-xA", deep("import os.Alias")),
+        ("del-attr", deep("del Alias.x")),
+        ("for-attr", deep("for Alias.x in []:\n    pass")),
+        ("with-read", deep("with Alias:\n    pass")),
+        (
+            "except-read",
+            deep("try:\n    pass\nexcept Alias:\n    pass"),
+        ),
+        ("lambda-param", deep("f = lambda Alias: Alias")),
+        ("genexp-target", deep("list(Alias for Alias in range(3))")),
+        ("class-body-assign", deep("class K:\n    Alias = 5")),
+        ("aug-attr", deep("Alias.x += 1")),
+        ("nested-def-param", deep("def g(Alias):\n    pass")),
+        ("def-type-param", deep("def g[Alias]:\n    pass")),
+        ("class-type-param", deep("class K[Alias]:\n    pass")),
+        (
+            "defname-in-class",
+            deep("class K:\n    def Alias():\n        pass"),
+        ),
+        (
+            "defname-in-def",
+            deep("def x():\n    def Alias():\n        pass"),
+        ),
+    ] {
+        let functions = functions_of_py(&alias_src(&tail));
+        let got = calls_of(&functions, "sib");
+        if got != [plain("Alias")].as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Deep-nonlocal-owner def-name rows: a same-name def in the middle must not own
+/// (raw-name matching would false-proof the class case), and a
+/// declarer named Alias with the write nested in a class stays
+/// Vetoed by the committed code through the nested-name count: the row locks that
+/// behavior instead.
+#[test]
+fn defname_twins() {
+    expect_calls(
+        &alias_src("def outer():\n    Alias = Widget\n    class K:\n        def Alias():\n            nonlocal Alias\n            Alias = Gadget\n    return Alias()\n"),
+        "outer",
+        &[plain("Alias")],
+    );
+    expect_calls(
+        &alias_src("def outer():\n    Alias = Widget\n    def Alias():\n        class J:\n            nonlocal Alias\n            Alias = Gadget\n    return Alias()\n"),
+        "outer",
+        &[plain("Alias")],
+    );
+}
+
+/// Deep-nonlocal-owner mangling rows: the owner walk mangles each side in its
+/// own class context and vetoes on mismatch. The `class _`
+/// shape, its reverse twin, the routed-spelling pin, the `___A`
+/// pin, the `K__L` pins below and above, the class-above pins,
+/// and the one-level twin pair file bare (runtimes Gadget, and the committed code
+/// keeps Widget on both twins); the `class K` twin keeps Widget through
+/// mangled matching (def-only matching files it bare). The Kelvin pair
+/// files bare on shared-spelling matching (runtimes Gadget); only the
+/// NFKC pair needs cross-spelling normalization (without it exactly those
+/// two file Widget).
+/// Def-only matching, dropped triple exclusion, dropped normalization, raw
+/// effective identity, and owner-class matching file their rows Widget.
+#[test]
+fn mangling() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, expected) in [
+        ("mangle-under", "def outer():\n    __A = Widget\n    class K:\n        def middle():\n            def __A(): pass\n            class _:\n                nonlocal __A\n                __A = Gadget\n        middle()\n    def sib(): return __A()\n    return sib()\n",
+         "sib", vec![plain("__A")]),
+        ("revtwin", "def outer():\n    _K__A = Widget\n    class K:\n        def inner():\n            nonlocal __A\n            _K__A = Gadget\n        inner()\n    def sib(): return _K__A()\n    return sib()\n",
+         "sib", vec![plain("_K__A")]),
+        ("v11route", "def outer():\n    _K__A = Widget\n    class K:\n        def inner():\n            nonlocal _K__A\n            __A = Gadget\n        inner()\n    def sib(): return _K__A()\n    return sib()\n",
+         "sib", vec![plain("_K__A")]),
+        ("classK-twin-keep", "def outer():\n    __A = Widget\n    class K:\n        def middle():\n            def __A(): pass\n            class K:\n                nonlocal __A\n                __A = Gadget\n        middle()\n    def sib(): return __A()\n    return sib()\n",
+         "sib", vec![plain("Widget"), plain("__A"), init("test.Widget")]),
+        ("t3", "def outer():\n    ___A = Widget\n    class K:\n        def middle():\n            def ___A(): pass\n            class _:\n                nonlocal ___A\n                ___A = Gadget\n        middle()\n    def sib(): return ___A()\n    return sib()\n",
+         "sib", vec![plain("___A")]),
+        ("k__l-below", "def outer():\n    _K__L__A = Widget\n    class K__L:\n        def inner():\n            nonlocal _K__L__A\n            __A = Gadget\n        inner()\n    def sib(): return _K__L__A()\n    return sib()\n",
+         "sib", vec![plain("_K__L__A")]),
+        ("lvl1-mangle", "def outer():\n    _K__A = Widget\n    class K:\n        def inner():\n            nonlocal __A\n            __A = Gadget\n        inner()\n    return _K__A()\n",
+         "outer", vec![plain("_K__A"), plain("inner")]),
+        ("k-above", "class K:\n    def outer():\n        __A = Widget\n        def middle():\n            def deep():\n                nonlocal __A\n                __A = Gadget\n            deep()\n        middle()\n        def sib():\n            return __A()\n        return sib()\n",
+         "sib", vec![plain("__A")]),
+        ("kl-above", "class K__L:\n    def outer():\n        _K__L__A = Widget\n        def middle():\n            def deep():\n                nonlocal __A\n                __A = Gadget\n            deep()\n        middle()\n        def sib():\n            return _K__L__A()\n        return sib()\n",
+         "sib", vec![plain("_K__L__A")]),
+        ("twin1", "class K:\n    def outer():\n        _K__A = Widget\n        def inner():\n            nonlocal _K__A\n            __A = Gadget\n        inner()\n        return _K__A()\n",
+         "outer", vec![plain("_K__A"), plain("inner")]),
+        ("twinrev", "class K:\n    def outer():\n        __A = Widget\n        def inner():\n            nonlocal __A\n            _K__A = Gadget\n        inner()\n        return __A()\n",
+         "outer", vec![plain("__A"), plain("inner")]),
+        ("kelvin", "def outer():\n    _K__A = Widget\n    class K:\n        def inner():\n            nonlocal _K__A\n            __A = Gadget\n        inner()\n    def sib(): return _K__A()\n    return sib()\n",
+         "sib", vec![plain("_K__A")]),
+        ("raw-cross", "def outer():\n    __A = Widget\n    _K__A = 0\n    class K:\n        def m():\n            def d():\n                nonlocal __A\n                __A = Gadget\n            d()\n    def sib(): return __A()\n    return sib()\n",
+         "sib", vec![plain("Widget"), plain("__A"), init("test.Widget")]),
+        ("spell-nondunder", "class K:\n    def outer():\n        _Kfoo = Widget\n        def m():\n            def d():\n                nonlocal _Kfoo\n                foo = 1\n            d()\n        m()\n        def sib(): return _Kfoo()\n        return sib()\n",
+         "sib", vec![plain("Widget"), plain("_Kfoo"), init("test.Widget")]),
+        ("nfkc-write", "def outer():\n    K = Widget\n    def middle():\n        def deep():\n            nonlocal K\n            K = Gadget\n        deep()\n    middle()\n    def sib(): return K()\n    return sib()\n",
+         "sib", vec![plain("K")]),
+        ("nfkc-decl-write", "def outer():\n    K = Widget\n    def middle():\n        def deep():\n            nonlocal K\n            K = Gadget\n        deep()\n    middle()\n    def sib(): return K()\n    return sib()\n",
+         "sib", vec![plain("K")]),
+        ("kelvin-above", "class K:\n    def outer():\n        _K__A = Widget\n        def middle():\n            def deep():\n                nonlocal __A\n                __A = Gadget\n            deep()\n        middle()\n        def sib():\n            return _K__A()\n        return sib()\n",
+         "sib", vec![plain("_K__A")]),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != expected.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Deep-nonlocal-owner binder keeps: each middle form truly binds, so the deep
+/// write stays local and the outer proof stands. A declaration-only relay files
+/// the planned-narrowing rows bare.
+#[test]
+fn binder_keeps() {
+    let triple = vec![plain("Alias"), plain("Widget"), init("test.Widget")];
+    let deep = |bind: &str| {
+        let indented: Vec<String> = bind.lines().map(|l| format!("        {l}")).collect();
+        format!(
+            "def outer():\n    Alias = Widget\n    def middle():\n{}\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n",
+            indented.join("\n")
+        )
+    };
+    let mut failed = Vec::new();
+    for (label, tail) in [
+        ("near", deep("Alias = Gadget")),
+        ("for", deep("for Alias in range(3):\n    pass")),
+        ("near-import", deep("import collections as Alias")),
+        ("from-as", deep("from os import path as Alias")),
+        ("del", deep("def inner2():\n    def deep2():\n        nonlocal Alias\n        Alias = Gadget\n    deep2()\ninner2()\ndel Alias")),
+        ("comp-walrus", deep("[(Alias := 5) for _ in range(1)]")),
+        ("lambda-default-walrus", deep("f = lambda y=(Alias := 5): y")),
+        ("default-walrus", deep("def g(x=(Alias := int)):\n    pass")),
+        ("type-alias", deep("type Alias = int")),
+        ("ann-only", deep("Alias: int")),
+        ("augassign", deep("Alias += 1")),
+        ("match-capture", deep("match 1:\n    case [Alias]:\n        pass")),
+        ("with-as", deep("with q as Alias:\n    pass")),
+        ("except-as", deep("try:\n    pass\nexcept E as Alias:\n    pass")),
+        ("destructure", deep("Alias, b = 1, 2")),
+        ("import-dotted", deep("import Alias.b")),
+        ("from-name", deep("from os import Alias")),
+        ("nested-def", deep("def Alias():\n    pass")),
+        ("class-kw-walrus", deep("class K(metaclass=(Alias := type)):\n    pass")),
+        ("params", "def outer():\n    Alias = Widget\n    def middle(Alias=Widget):\n        def inner():\n            def deep():\n                nonlocal Alias\n                Alias = Gadget\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n".to_string()),
+        ("x-owns", "def outer():\n    Alias = Widget\n    def x():\n        def m3(y=(Alias := 5)):\n            nonlocal Alias\n            Alias = Gadget\n        m3()\n    def sib():\n        return Alias()\n    x()\n    return sib()\n".to_string()),
+        ("suite-no-nonlocal", "def outer():\n    Alias = Widget\n    def middle():\n        def inner():\n            def deep():\n                nonlocal Alias\n                class K:\n                    Alias = 5\n            deep()\n        inner()\n    def sib():\n        return Alias()\n    middle()\n    return sib()\n".to_string()),
+        ("declonly-class-suite", "def outer():\n    Alias = Widget\n    class K:\n        nonlocal Alias\n    def sib():\n        return Alias()\n    return sib()\n".to_string()),
+        ("f5s", "def outer():\n    Alias = Widget\n    def m2():\n        nonlocal Alias\n        print(Alias)\n    def sib():\n        return Alias()\n    m2()\n    return sib()\n".to_string()),
+    ] {
+        let functions = functions_of_py(&alias_src(&tail));
+        let got = calls_of(&functions, "sib");
+        if got != triple.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    expect_calls(
+        &alias_src("Alias = Widget\ndef outer():\n    Alias = Gadget\n    def middle():\n        def inner():\n            nonlocal Alias\n            Alias = Gadget\n        inner()\n    middle()\ndef g():\n    return Alias()\n"),
+        "g",
+        &triple,
+    );
+    expect_calls(
+        &alias_src("def outer():\n    _K__A = Widget\n    class K:\n        def middle():\n            class J(metaclass=(__A := type)):\n                pass\n            def inner():\n                def deep():\n                    nonlocal __A\n                    __A = Gadget\n                deep()\n            inner()\n        middle()\n    def sib(): return _K__A()\n    return sib()\n"),
+        "sib",
+        &[plain("Widget"), plain("_K__A"), init("test.Widget")],
+    );
+}
+
+/// Deep-nonlocal-owner header keeps: one-level declarer headers route nowhere
+/// new, so H1s/H2s/H6s and the exact lambda-header shape stay
+/// bare, and plain one-level relays keep their verdicts. The
+/// opaque-forcing variant files only the comphead row Widget: a
+/// comprehension target in a declarer header counts through
+/// the fallthrough the variant removes, and the router rightly
+/// recounts nothing there (targets never write nonlocal
+/// cells). The row's bare mirrors the committed code; the runtime keeps Widget,
+/// a pre-existing over-count outside this change. The
+/// lambda-header row stays bare through flow facts and locks
+/// that no-change. The spaced-import row files bare like its
+/// unspaced twin: dotted heads read the first identifier, never
+/// a text split (without import-text splitting it files Widget).
+#[test]
+fn header_rows() {
+    let mut failed = Vec::new();
+    for (label, tail, caller, expected) in [
+        ("h1s", "def outer():\n    Alias = Widget\n    def m2():\n        nonlocal Alias\n        def g(x=(Alias := Gadget)):\n            pass\n    def sib():\n        return Alias()\n    m2()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("h2s", "def outer():\n    Alias = Widget\n    def m2():\n        nonlocal Alias\n        def Alias():\n            pass\n    def sib():\n        return Alias()\n    m2()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("h6s", "def outer():\n    Alias = Widget\n    def m2():\n        nonlocal Alias\n        f = lambda y=(Alias := Gadget): y\n    def sib():\n        return Alias()\n    m2()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("lambda-header", "def outer():\n    Alias = Widget\n    def inner(y=lambda: (Alias := Gadget)):\n        nonlocal Alias\n        print(Alias)\n    inner()\n    return Alias()\n", "outer", vec![plain("Alias"), plain("inner")]),
+        ("import-direct-spaced", "def outer():\n    Alias = Widget\n    def deep():\n        nonlocal Alias\n        import Alias .b\n    deep()\n    def sib():\n        return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+        ("comphead", "def outer():\n    Alias = Widget\n    y = [1]\n    def m2(x=[Alias for Alias in y]):\n        nonlocal Alias\n        return x\n    m2()\n    def sib():\n        return Alias()\n    return sib()\n", "sib", vec![plain("Alias")]),
+    ] {
+        let functions = functions_of_py(&alias_src(tail));
+        let got = calls_of(&functions, caller);
+        if got != expected.as_slice() {
+            failed.push((label, format!("{got:?}")));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    expect_calls(
+        &alias_src("def outer():\n    Alias = Widget\n    def inner():\n        nonlocal Alias\n        Alias = Gadget\n    inner()\n    return Alias()\n"),
+        "outer",
+        &[plain("Alias"), plain("inner")],
+    );
+    expect_calls(
+        &alias_src("def outer():\n    Alias = Widget\n    def inner():\n        nonlocal Alias\n        list(0 for Alias in [Gadget])\n    inner()\n    return Alias()\n"),
+        "outer",
+        &[plain("Alias"), plain("inner")],
+    );
+    expect_calls(
+        &alias_src("def outer():\n    Alias = Widget\n    Alias = Widget\n    return Alias()\n"),
+        "outer",
+        &[plain("Alias")],
+    );
+}
+
+/// Deep-nonlocal-owner over-count witnesses: deep declarer bodies holding a
+/// comprehension target or lambda-body walrus file bare although
+/// runtimes give Widget. The full Alias routed count keeps them
+/// (fail closed); the family is the documented precision loss.
+/// Dropping any count arm files its row Widget.
+#[test]
+fn overcount_witnesses() {
+    for tail in [
+        "def outer():\n    Alias = Widget\n    def middle():\n        def m3():\n            nonlocal Alias\n            [0 for Alias in range(1)]\n        m3()\n    middle()\n    return Alias()\n",
+        "def outer():\n    Alias = Widget\n    def middle():\n        def m3():\n            nonlocal Alias\n            list(0 for Alias in [Gadget])\n        m3()\n    middle()\n    return Alias()\n",
+        "def outer():\n    Alias = Widget\n    def middle():\n        def m3():\n            nonlocal Alias\n            f = lambda: (Alias := Gadget)\n        m3()\n    middle()\n    return Alias()\n",
+    ] {
+        expect_calls(&alias_src(tail), "outer", &[plain("Alias"), plain("middle")]);
+    }
+}
