@@ -101,6 +101,74 @@ pub fn qualified_name(name: &str, qualifier: Option<&str>) -> String {
     qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}::{name}"))
 }
 
+/// Split a dotted Python owner into its head and leaf: the last `.`
+/// outside any `[...]`, so `pkg.mod.C[T]` splits to (`pkg.mod`, `C[T]`),
+/// not (`pkg`, `mod.C[T]`). Returns `None` for a bare name (no dot:
+/// never a known class) and for unbalanced brackets.
+pub fn split_python_owner(owner: &str) -> Option<(&str, &str)> {
+    let bytes = owner.as_bytes();
+    let mut depth = 0usize;
+    let mut found = None;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b'.' if depth == 0 => found = Some(at),
+            _ => {}
+        }
+    }
+    // Unbalanced brackets of either kind reject: the leaf strip
+    // below would otherwise trust a corrupt spelling.
+    if owner.bytes().filter(|b| *b == b']').count() != owner.bytes().filter(|b| *b == b'[').count()
+    {
+        return None;
+    }
+    let at = found?;
+    let (head, leaf) = (&owner[..at], &owner[at + 1..]);
+    if head.is_empty() || leaf.is_empty() {
+        return None;
+    }
+    Some((head, leaf))
+}
+
+/// Strip trailing `[...]` groups from a spelled base: `Base[T]` reads
+/// `Base`, `mod.Base[T]` reads `mod.Base`, `C[A[B]]` reads `C`. A
+/// spelling whose brackets never balance reads `None`: it maps to
+/// nothing (unexpanded) rather than to a wrong class. A spelling with
+/// no trailing group reads back as-is (a later miss still stops the
+/// walk, it just stops as absent rather than unexpanded).
+pub fn strip_subscript_head(spelling: &str) -> Option<&str> {
+    let rest = spelling.trim_end();
+    if !rest.ends_with(']') {
+        return Some(rest);
+    }
+    // The `[` matching the final `]`: `C[A[B]]` matches the first
+    // `[`, so nested arguments strip together. Exactly one group
+    // goes: `C[A][B]` keeps its inner group, still a subscript, so
+    // the walk reads it absent rather than as a bare `C`.
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut open = None;
+    for (at, byte) in bytes.iter().enumerate().rev() {
+        match byte {
+            b']' => depth += 1,
+            b'[' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(at);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let head = rest[..open?].trim_end();
+    if head.is_empty() {
+        return None;
+    }
+    Some(head)
+}
+
 /// Split a stored callee edge into the name to look up and the owner path
 /// addressing it. Arguments are optional on an edge: `f<int>` looks up
 /// `f`, while a spelled owner path keeps its arguments for the exact
@@ -293,6 +361,34 @@ pub fn target_owner_matches(target: &str, receiver: &str) -> bool {
     };
     let (owner_last, receiver_last) = (last_segment(owner), last_segment(receiver));
     !owner_last.is_empty() && !receiver_last.is_empty() && owner_last == receiver_last
+}
+
+/// Whether a dot-spelled owner path addresses a stored Python
+/// qualifier: an annotation spells the class as written (`Helper`,
+/// `mod.Foo`), while the definition files under its module
+/// (`pkg.mod.Helper`). Either side matches the other where it ends with it on
+/// a dot boundary, so a short spelling reaches its definition but a
+/// different module's same-named class never answers for it. Empty
+/// segments match nothing: `..` is a misread, not a path.
+pub fn python_qualifier_matches_path(qualifier: &str, path: &str) -> bool {
+    if qualifier.is_empty() || path.is_empty() {
+        return false;
+    }
+    if qualifier == path {
+        return true;
+    }
+    // Degenerate dot spellings never match, whichever side is longer.
+    if qualifier.split('.').any(str::is_empty) || path.split('.').any(str::is_empty) {
+        return false;
+    }
+    dotted_suffix_match(qualifier, path) || dotted_suffix_match(path, qualifier)
+}
+
+/// Whether `path` names `name` on a dot boundary: equal, or ending in
+/// `.name`. One direction; callers that match both ways compose two
+/// calls. Shared with the container filter in callchain.rs.
+pub(crate) fn dotted_suffix_match(name: &str, path: &str) -> bool {
+    !name.is_empty() && (path == name || path.ends_with(format!(".{name}").as_str()))
 }
 
 /// Whether a stored qualifier is what a spelled owner path addresses.
@@ -1520,6 +1616,10 @@ pub enum DispatchKind {
     PointerLocal,
     /// `fp(...)` where `fp` is a function-pointer parameter
     PointerParam,
+    /// A call by bare name at Python file scope (`main()`), whose head
+    /// the file-scope rule (S5) resolved at index time. Dotted heads
+    /// keep `member_arrow`; only bare heads file this kind.
+    ModuleBare,
     /// A candidate the source itself names, as the kernel's INDIRECT_CALL_n
     /// macros do to help the branch predictor.
     MacroDeclared,
@@ -1546,6 +1646,7 @@ impl DispatchKind {
             DispatchKind::PointerDeref => "pointer_deref",
             DispatchKind::PointerLocal => "pointer_local",
             DispatchKind::PointerParam => "pointer_param",
+            DispatchKind::ModuleBare => "module_bare",
             DispatchKind::MacroDeclared => "macro_declared",
             DispatchKind::ArrayElement => "array_element",
             DispatchKind::StaticCall => "static_call",
@@ -1564,6 +1665,7 @@ impl DispatchKind {
             "pointer_deref" => Some(DispatchKind::PointerDeref),
             "pointer_local" => Some(DispatchKind::PointerLocal),
             "pointer_param" => Some(DispatchKind::PointerParam),
+            "module_bare" => Some(DispatchKind::ModuleBare),
             "macro_declared" => Some(DispatchKind::MacroDeclared),
             "array_element" => Some(DispatchKind::ArrayElement),
             "static_call" => Some(DispatchKind::StaticCall),
@@ -1647,6 +1749,56 @@ pub struct BaseClass {
     pub child: String,
     /// The base as written in the base clause.
     pub base: String,
+    /// Position in the base clause, 0-based. `None` for rows written
+    /// before ordinals existed; the walk treats those as unordered.
+    pub ordinal: Option<i64>,
+    pub file_path: String,
+    pub git_file_hash: String,
+}
+
+/// One package re-export: an `__init__.py` binding a name to a
+/// submodule's member through a relative from-import, as in
+/// `from .case import TestCase` inside `unittest/__init__.py`.
+/// Only what the file proves: relative from-imports only (an
+/// absolute `from other import N` never chases — the spelled
+/// module resolves normally), one row per bound name, and only
+/// when every binding of the name in the file names the same
+/// source (a try/except pair naming two sources records nothing
+/// for that name; other names are unaffected). Star imports and
+/// `from . import sub` (a module binding, not a member) record
+/// nothing. The walk chases these one hop, exact-named, unique
+/// target only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonReexport {
+    /// Dotted module of the `__init__.py` (e.g. `unittest`).
+    pub module: String,
+    /// The bound local name (the alias when `as` renames).
+    pub name: String,
+    /// The submodule the name comes from (e.g.
+    /// `unittest.case`).
+    pub source_module: String,
+    /// The name inside the source module (e.g. `TestCase`).
+    pub source_name: String,
+    pub file_path: String,
+    pub git_file_hash: String,
+}
+
+/// One class-body name bound by assignment rather than `def`:
+/// `encode = codecs.charmap_encode` inside
+/// `encodings.charmap.Codec`. At runtime the assignment wins over
+/// any inherited `def`, so the functions-only definer scan must
+/// stop opaque at such a class instead of walking past it. Only
+/// bare-name targets at class depth count (`self.x = ...` binds
+/// the instance, not the class); bare annotations without a value
+/// bind nothing. Recording is inclusive (conditional bindings
+/// count): an extra name only ever turns a resolution honest-
+/// Unresolved, never misproved.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonClassAttr {
+    /// The class in its qualified spelling.
+    pub class_dotted: String,
+    /// The assigned name.
+    pub name: String,
     pub file_path: String,
     pub git_file_hash: String,
 }
@@ -2441,5 +2593,30 @@ mod ambiguity_note_tests {
         };
         let note = chosen.ambiguity_note(Surface::Repl).unwrap();
         assert!(!note.contains("one definition per architecture"), "{note}");
+    }
+}
+
+#[cfg(test)]
+mod python_qualifier_tests {
+    use super::python_qualifier_matches_path as matches;
+
+    #[test]
+    fn dotted_suffix_matches_both_ways() {
+        assert!(matches("test.Helper", "Helper"));
+        assert!(matches("pkg.mod.Foo", "mod.Foo"));
+        assert!(matches("mod.Foo", "pkg.mod.Foo"));
+        assert!(matches("test.Box", "test.Box"));
+    }
+
+    #[test]
+    fn dotted_mismatch_matches_nothing() {
+        assert!(!matches("other.Helper", "pkg.mod.Helper"));
+        assert!(!matches("pkg.mod.Helper", "other.Helper"));
+        assert!(!matches("xHelper", "Helper"));
+        assert!(!matches("Helper", "Help"));
+        assert!(!matches("", "Helper"));
+        assert!(!matches("test.Helper", ""));
+        assert!(!matches("a..b", "b"));
+        assert!(!matches(".Helper", "Helper"));
     }
 }

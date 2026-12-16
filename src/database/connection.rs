@@ -279,6 +279,8 @@ pub struct DatabaseManager {
     dispatch_site_store: crate::database::dispatch_sites::DispatchSiteStore,
     data_access_store: crate::database::data_accesses::DataAccessStore,
     base_class_store: crate::database::base_classes::BaseClassStore,
+    python_reexport_store: crate::database::python_reexports::PythonReexportStore,
+    python_class_attr_store: crate::database::python_class_attrs::PythonClassAttrStore,
     registration_store: crate::database::registrations::RegistrationStore,
     argument_function_store: crate::database::argument_functions::ArgumentFunctionStore,
     unresolved_edge_store: crate::database::unresolved_edges::UnresolvedEdgeStore,
@@ -355,6 +357,67 @@ fn local_uri(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// Scopes every Python hierarchy ends in: `object` and the
+/// enumerated builtins subclass nothing further, so a base naming
+/// one stops both the merge and the scan.
+const PYTHON_MRO_ROOTS: &[&str] = &[
+    "object",
+    "int",
+    "str",
+    "list",
+    "dict",
+    "tuple",
+    "set",
+    "frozenset",
+    "Exception",
+    "BaseException",
+];
+
+/// The engagement the MRO walk runs under: the owner class and the
+/// file defining it. Decided upfront from gate facts, before any
+/// attempt runs; the attempts list is truncated on it.
+struct PythonMroEngagement {
+    owner: String,
+    owner_file: String,
+}
+
+/// The per-walk working state for the MRO walk: the revision
+/// inputs plus the memoization the walk threads through. Bundles
+/// the walk's parameters (arity) so no function takes eight.
+struct PythonMroWalk<'s, 'c> {
+    git_sha: &'s str,
+    state: &'s crate::database::callee_resolution::PythonMroState,
+    type_cache: HashMap<String, Vec<TypeInfo>>,
+    memo: HashMap<String, Vec<crate::database::callee_resolution::PythonMroEntry>>,
+    visiting: Vec<String>,
+    candidates: &'c mut HashMap<String, Vec<FunctionInfo>>,
+}
+
+/// One spelled base, mapped to what it names: a class with its
+/// defining file, or a marker. `Expanded` was looked up and
+/// classified (absent, dynamic, a root): transparent in the merge,
+/// stopping in the scan. `Unexpanded` failed even that (a gate
+/// refused, or the spelling is corrupt): it blocks the merge past
+/// itself.
+/// Inputs to mapping one spelled base: the spelling plus the
+/// child context it resolves against, the revision caches, and
+/// the package re-export map.
+struct PythonBaseQuery<'a> {
+    spelling: &'a str,
+    child_file: &'a str,
+    child_head: &'a str,
+    module: &'a str,
+    git_sha: &'a str,
+    type_cache: &'a mut HashMap<String, Vec<TypeInfo>>,
+    reexports: &'a HashMap<(String, String), (String, String, String)>,
+}
+
+enum PythonBaseMapping {
+    Known { dotted: String, file: String },
+    Expanded,
+    Unexpanded,
+}
+
 impl DatabaseManager {
     pub async fn new(db_path: &str, git_repo_path: String) -> Result<Self> {
         let database_options = ListingDatabaseOptions::builder()
@@ -383,6 +446,12 @@ impl DatabaseManager {
                 connection.clone(),
             ),
             base_class_store: crate::database::base_classes::BaseClassStore::new(
+                connection.clone(),
+            ),
+            python_reexport_store: crate::database::python_reexports::PythonReexportStore::new(
+                connection.clone(),
+            ),
+            python_class_attr_store: crate::database::python_class_attrs::PythonClassAttrStore::new(
                 connection.clone(),
             ),
             registration_store: crate::database::registrations::RegistrationStore::new(
@@ -1386,6 +1455,22 @@ impl DatabaseManager {
     /// Record direct base-class edges.
     pub async fn insert_base_classes(&self, rows: Vec<crate::types::BaseClass>) -> Result<()> {
         self.base_class_store.insert_batch(rows).await
+    }
+
+    /// Record package re-export bindings.
+    pub async fn insert_python_reexports(
+        &self,
+        rows: Vec<crate::types::PythonReexport>,
+    ) -> Result<()> {
+        self.python_reexport_store.insert_batch(rows).await
+    }
+
+    /// Record class-body assignment names.
+    pub async fn insert_python_class_attrs(
+        &self,
+        rows: Vec<crate::types::PythonClassAttr>,
+    ) -> Result<()> {
+        self.python_class_attr_store.insert_batch(rows).await
     }
 
     /// Record functions installed in struct members.
@@ -2515,7 +2600,7 @@ impl DatabaseManager {
             // Compare each override against the overload the call would
             // statically reach: pick that reference from the definitions
             // the query is not about.
-            let mut matching: Vec<_> = Self::prefer_overload(
+            let matching: Vec<_> = Self::prefer_overload(
                 addressed
                     .iter()
                     .filter(|func| {
@@ -2527,6 +2612,52 @@ impl DatabaseManager {
                 site.arity,
                 site.arg_types.as_deref(),
             );
+            // A file-scope Python row proves its receiver at index
+            // time, but the receiver may name a module and a class
+            // sharing one dotted path (`pkg.K` is both module
+            // pkg/K.py and a class K), and the row carries nothing
+            // to break the tie. Where the join matches definitions
+            // in more than one file, fail closed rather than
+            // attribute the call to the wrong one. The strip opened
+            // the same collision for member rows, so they share the
+            // rule: those receivers are new answers, not predated
+            // ones.
+            let file_scope_py = site.caller_name.is_empty() && site.file_path.ends_with(".py");
+            if file_scope_py
+                && matching
+                    .iter()
+                    .map(|func| func.file_path.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 1
+            {
+                continue;
+            }
+            // A constructor row names a class, never a module: the
+            // row carries its proof kind, so only `file:class` rows
+            // take this rule — a from-imported or module-read
+            // `__init__` answers the free function it names. Keep only matches
+            // in the class's own file, since a free function
+            // elsewhere can share the spelling but never runs for a
+            // construction. Where the class itself is not indexed,
+            // the rule cannot locate it and stays out of the way.
+            let mut matching = matching;
+            if file_scope_py && site.target.as_deref() == Some("file:class") {
+                if let Some((parent, leaf)) = receiver_type.rsplit_once('.') {
+                    let mut class_files = std::collections::HashSet::new();
+                    for class in self.find_types_git_aware(leaf, git_sha).await? {
+                        if class.qualifier.as_deref() == Some(parent) {
+                            class_files.insert(class.file_path);
+                        }
+                    }
+                    if !class_files.is_empty() {
+                        matching.retain(|func| class_files.contains(func.file_path.as_str()));
+                        if matching.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+            }
             if matching.is_empty() && site.receiver_form != Some(ReceiverForm::Indirect) {
                 continue;
             }
@@ -3948,6 +4079,8 @@ impl DatabaseManager {
                     for func in remaining {
                         if func.qualifier.as_deref().is_some_and(|qualifier| {
                             crate::types::qualifier_matches_path(qualifier, rest)
+                                || (func.file_path.ends_with(".py")
+                                    && crate::types::python_qualifier_matches_path(qualifier, rest))
                         }) {
                             hit.push(func);
                         } else {
@@ -5818,6 +5951,565 @@ impl DatabaseManager {
         proven
     }
 
+    /// Load the revision-scoped MRO inputs once per revision: the
+    /// direct-base rows at the manifest (Python files only), and
+    /// the files the current extractor read.
+    async fn load_python_mro_state(
+        &self,
+        manifest: &crate::database::resolution::RevisionPaths,
+        cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    ) -> Result<()> {
+        use crate::database::callee_resolution::PythonMroState;
+        if cache.python_mro_state.is_some() {
+            return Ok(());
+        }
+        let bases = crate::database::resolution::at_revision(
+            self.base_class_store.get_all().await?,
+            manifest,
+            |row| (row.file_path.as_str(), row.git_file_hash.as_str()),
+        )
+        .into_iter()
+        .filter(|row| row.file_path.ends_with(".py"))
+        .collect();
+        let current_files: std::collections::HashSet<String> = self
+            .processed_by_this_extractor()
+            .await?
+            .into_iter()
+            .map(|(_, file)| file)
+            .collect();
+        // Stale rows never load: a file the current extractor did
+        // not read proves nothing, whatever its content hashes to.
+        // (Base rows keep loading stale and gate per use instead --
+        // the linearizer's stale arm depends on seeing them.)
+        let reexports = crate::database::resolution::at_revision(
+            self.python_reexport_store.get_all().await?,
+            manifest,
+            |row| (row.file_path.as_str(), row.git_file_hash.as_str()),
+        )
+        .into_iter()
+        .filter(|row| {
+            row.file_path.ends_with(".py") && current_files.contains(row.file_path.as_str())
+        })
+        .map(|row| {
+            (
+                (row.module.clone(), row.name.clone()),
+                (
+                    row.source_module.clone(),
+                    row.source_name.clone(),
+                    row.file_path.clone(),
+                ),
+            )
+        })
+        .collect();
+        let mut class_attrs: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
+        for row in crate::database::resolution::at_revision(
+            self.python_class_attr_store.get_all().await?,
+            manifest,
+            |row| (row.file_path.as_str(), row.git_file_hash.as_str()),
+        )
+        .into_iter()
+        .filter(|row| {
+            row.file_path.ends_with(".py") && current_files.contains(row.file_path.as_str())
+        }) {
+            class_attrs
+                .entry((row.class_dotted.clone(), row.name.clone()))
+                .or_default()
+                .push(row.file_path.clone());
+        }
+        cache.python_mro_state = Some(PythonMroState {
+            bases,
+            current_files,
+            reexports,
+            class_attrs,
+        });
+        Ok(())
+    }
+
+    /// Decide whether the MRO walk engages for this edge. All three
+    /// must hold, else `None` (NOT-APPLICABLE fall-through, the
+    /// attempts run as at base): (1) a tagged edge from a `.py`
+    /// caller; (2) the owner is a known class — the types table
+    /// spells it, or the base rows name it as a child; (3) every
+    /// file proving the owner was re-read by this build, so no
+    /// bare answer vanishes on a stale index. A bare owner never
+    /// engages: no child row spells it, and no qualifier joins to
+    /// it.
+    async fn python_mro_engagement(
+        &self,
+        edge: &crate::types::CallEdge,
+        caller: &crate::database::callee_resolution::CallerContext,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        cache: &mut crate::database::callee_resolution::ForwardResolutionCache,
+    ) -> Result<Option<PythonMroEngagement>> {
+        let crate::types::CallEdge::Tagged { owner, .. } = edge else {
+            return Ok(None);
+        };
+        if !caller.caller_file.ends_with(".py") {
+            return Ok(None);
+        }
+        self.load_python_mro_state(manifest, cache).await?;
+        // A subscripted owner strips first: `pkg.mod.C[T]` engages
+        // as `pkg.mod.C`, looked up by its leaf.
+        let Some(stripped) = crate::types::strip_subscript_head(owner) else {
+            return Ok(None);
+        };
+        let Some((_, leaf)) = crate::types::split_python_owner(stripped) else {
+            return Ok(None);
+        };
+        let state = cache.python_mro_state.as_ref().expect("loaded above");
+        let mut type_files = Vec::new();
+        for typed in self.find_types_git_aware(leaf, git_sha).await? {
+            if !typed.file_path.ends_with(".py") {
+                continue;
+            }
+            let spells_owner = typed
+                .qualifier
+                .as_deref()
+                .is_some_and(|qualifier| format!("{qualifier}.{}", typed.name) == stripped);
+            if spells_owner {
+                if !state.current_files.contains(&typed.file_path) {
+                    return Ok(None);
+                }
+                type_files.push(typed.file_path);
+            }
+        }
+        let mut row_files = Vec::new();
+        for row in state.bases.iter().filter(|row| row.child == stripped) {
+            if !state.current_files.contains(&row.file_path) {
+                return Ok(None);
+            }
+            row_files.push(row.file_path.clone());
+        }
+        if type_files.is_empty() && row_files.is_empty() {
+            return Ok(None);
+        }
+        // The walk runs on the stripped identity: rows key the
+        // unsubscripted child, and the MRO never re-adds `[...]`.
+        let owner_file = type_files
+            .into_iter()
+            .chain(row_files)
+            .next()
+            .expect("one side is non-empty");
+        Ok(Some(PythonMroEngagement {
+            owner: stripped.to_string(),
+            owner_file,
+        }))
+    }
+
+    /// Map one as-written base spelling to the class it names.
+    ///
+    /// Same-file candidates are scope-exact: the child's own
+    /// enclosing scope first, then its module — never a nested
+    /// sibling, since Python resolves bases in the enclosing
+    /// scope. A dotted spelling additionally addresses its head:
+    /// the head's last segment must name the scope's last
+    /// segment, so `pkg.Sib` never answers a module-local `Sib`
+    /// through suffix leniency. Cross-file the class must sit at
+    /// its module's top level and address through the spelled
+    /// head. Whatever survives still ties reads `Unexpanded` (a
+    /// child-file twin shadows first); nothing surviving reads
+    /// `Expanded`.
+    ///
+    /// A name the index proves only under an import stays a stated
+    /// residual: the mapping answers the scope-exact local, and a
+    /// same-named import shadows silently. Sound only where the
+    /// scope rules hold — reviewers confirmed the boundary.
+    async fn map_python_base(&self, query: PythonBaseQuery<'_>) -> Result<PythonBaseMapping> {
+        let PythonBaseQuery {
+            spelling,
+            child_file,
+            child_head,
+            module,
+            git_sha,
+            type_cache,
+            reexports,
+        } = query;
+        let Some(head) = crate::types::strip_subscript_head(spelling) else {
+            return Ok(PythonBaseMapping::Unexpanded);
+        };
+        if head.is_empty()
+            || head.starts_with('*')
+            || head.contains('(')
+            || head.contains('[')
+            || head.contains(']')
+        {
+            // Dynamic shapes and corrupt spellings never map: the
+            // former are genuinely unknowable, the latter match
+            // nothing. Both stop the scan; neither blocks the merge.
+            return Ok(PythonBaseMapping::Expanded);
+        }
+        if PYTHON_MRO_ROOTS.contains(&head) {
+            return Ok(PythonBaseMapping::Expanded);
+        }
+        let leaf = head.rsplit('.').next().expect("non-empty has a leaf");
+        let spelled_head = head[..head.len() - leaf.len()].trim_end_matches('.');
+        let dotted = !spelled_head.is_empty();
+        let head_last = spelled_head.rsplit('.').next().unwrap_or("");
+        if !type_cache.contains_key(leaf) {
+            let rows = self.find_types_git_aware(leaf, git_sha).await?;
+            type_cache.insert(leaf.to_string(), rows);
+        }
+        // The chase may need the SOURCE name's rows (aliases
+        // rename): fetch them with the leaf's, before any borrow.
+        let chase_source = reexports
+            .get(&(spelled_head.to_string(), leaf.to_string()))
+            .map(|(_, source_name, _)| source_name.clone())
+            .filter(|source_name| source_name != leaf);
+        if let Some(source_name) = &chase_source {
+            if !type_cache.contains_key(source_name) {
+                let rows = self.find_types_git_aware(source_name, git_sha).await?;
+                type_cache.insert(source_name.clone(), rows);
+            }
+        }
+        let rows = type_cache.get(leaf).expect("inserted above");
+        let mut best: Option<(&TypeInfo, u8)> = None;
+        let mut tied = false;
+        for typed in rows
+            .iter()
+            .filter(|typed| typed.file_path == child_file && typed.name == leaf)
+        {
+            let Some(qualifier) = typed.qualifier.as_deref() else {
+                continue;
+            };
+            // Rank 0: the enclosing scope (a dotted head must name
+            // it). Rank 1: the module, bare spellings only. Rank 2:
+            // nested under the enclosing scope, dotted only.
+            let rank = if qualifier == child_head {
+                if dotted
+                    && (head_last != qualifier.rsplit('.').next().unwrap_or("")
+                        || !crate::types::python_qualifier_matches_path(qualifier, spelled_head))
+                {
+                    continue;
+                }
+                0
+            } else if qualifier == module && !dotted {
+                1
+            } else if dotted
+                && qualifier != module
+                && qualifier
+                    .strip_prefix(child_head)
+                    .is_some_and(|rest| rest.starts_with('.'))
+                && head_last == qualifier.rsplit('.').next().unwrap_or("")
+                && crate::types::python_qualifier_matches_path(qualifier, spelled_head)
+            {
+                2
+            } else {
+                continue;
+            };
+            match best {
+                None => best = Some((typed, rank)),
+                Some((_, held)) if rank < held => {
+                    best = Some((typed, rank));
+                    tied = false;
+                }
+                Some((_, held)) if rank == held => tied = true,
+                _ => {}
+            }
+        }
+        if tied {
+            return Ok(PythonBaseMapping::Unexpanded);
+        }
+        if let Some((hit, _)) = best {
+            return Ok(PythonBaseMapping::Known {
+                dotted: format!(
+                    "{}.{}",
+                    hit.qualifier.as_deref().expect("matched with one"),
+                    hit.name
+                ),
+                file: hit.file_path.clone(),
+            });
+        }
+        if !dotted {
+            // A bare leaf resolves in its own file only: without an
+            // import model no foreign module is addressable.
+            return Ok(PythonBaseMapping::Expanded);
+        }
+        // Cross-file: module-level classes only, addressed through
+        // the spelled head. Twins across files tie opaque — no
+        // file is more addressable than another.
+        let mut foreign: Option<&TypeInfo> = None;
+        let mut foreign_tied = false;
+        for typed in rows.iter().filter(|typed| {
+            typed.file_path.ends_with(".py") && typed.file_path != child_file && typed.name == leaf
+        }) {
+            let Some(qualifier) = typed.qualifier.as_deref() else {
+                continue;
+            };
+            if qualifier != crate::TreeSitterAnalyzer::python_module_of(&typed.file_path).join(".")
+            {
+                continue;
+            }
+            if !crate::types::python_qualifier_matches_path(qualifier, spelled_head) {
+                continue;
+            }
+            if foreign.is_some() {
+                foreign_tied = true;
+                break;
+            }
+            foreign = Some(typed);
+        }
+        if foreign_tied {
+            return Ok(PythonBaseMapping::Unexpanded);
+        }
+        if foreign.is_none() {
+            // Package re-export chase: `pkg.Name` where pkg's own
+            // `__init__.py` binds the name to a submodule member
+            // (`from .case import TestCase`). The map holds
+            // index-time singleton bindings only — a name bound to
+            // two sources (or poisoned any other way) is absent,
+            // never guessed — keyed by exact spelled head, so this
+            // ranks below a direct module-file hit (which returned
+            // above) and above a miss. The target must be a unique
+            // module-level class in the bound submodule's file;
+            // zero candidates fall through to today's `Expanded`,
+            // several tie opaque like every other persistent tie.
+            if let Some((source_module, source_name, _)) =
+                reexports.get(&(spelled_head.to_string(), leaf.to_string()))
+            {
+                let slash = source_module.replace('.', "/");
+                let candidates = [format!("{slash}.py"), format!("{slash}/__init__.py")];
+                // The target spells the SOURCE name (aliases
+                // rename): search its rows, fetched above.
+                let source_rows = type_cache.get(source_name).unwrap_or(rows);
+                let mut chased: Option<&TypeInfo> = None;
+                let mut chased_tied = false;
+                for typed in source_rows
+                    .iter()
+                    .filter(|typed| typed.file_path.ends_with(".py") && typed.name == *source_name)
+                {
+                    if !candidates.iter().any(|file| file == &typed.file_path) {
+                        continue;
+                    }
+                    let Some(qualifier) = typed.qualifier.as_deref() else {
+                        continue;
+                    };
+                    if qualifier
+                        != crate::TreeSitterAnalyzer::python_module_of(&typed.file_path).join(".")
+                    {
+                        continue;
+                    }
+                    if chased.is_some() {
+                        chased_tied = true;
+                        break;
+                    }
+                    chased = Some(typed);
+                }
+                if chased_tied {
+                    return Ok(PythonBaseMapping::Unexpanded);
+                }
+                if let Some(hit) = chased {
+                    return Ok(PythonBaseMapping::Known {
+                        dotted: format!(
+                            "{}.{}",
+                            hit.qualifier.as_deref().expect("matched with one"),
+                            hit.name
+                        ),
+                        file: hit.file_path.clone(),
+                    });
+                }
+            }
+        }
+        match foreign {
+            Some(hit) => Ok(PythonBaseMapping::Known {
+                dotted: format!(
+                    "{}.{}",
+                    hit.qualifier.as_deref().expect("matched with one"),
+                    hit.name
+                ),
+                file: hit.file_path.clone(),
+            }),
+            None => Ok(PythonBaseMapping::Expanded),
+        }
+    }
+
+    /// Linearize one class: its direct-base entries merged with
+    /// every ancestor's linearization (C3 over
+    /// `python_c3_merge`). `Ok(None)` abandons the whole walk as
+    /// unknown: a cycle (runtime-impossible, so the mapping is
+    /// wrong), a merge conflict, or contradictory rows for one
+    /// child. A gated-off chain file substitutes `Unexpanded`
+    /// without recursing: the block is positional, evaluated
+    /// during the scan.
+    async fn linearize_python_class(
+        &self,
+        dotted: &str,
+        file: &str,
+        walk: &mut PythonMroWalk<'_, '_>,
+    ) -> Result<Option<Vec<crate::database::callee_resolution::PythonMroEntry>>> {
+        use crate::database::callee_resolution::{python_c3_merge, PythonMroEntry};
+        if let Some(hit) = walk.memo.get(dotted) {
+            return Ok(Some(hit.clone()));
+        }
+        if walk.visiting.contains(&dotted.to_string()) {
+            return Ok(None);
+        }
+        let mut rows: Vec<_> = walk
+            .state
+            .bases
+            .iter()
+            .filter(|row| row.child == dotted)
+            .collect();
+        rows.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then(a.file_path.cmp(&b.file_path))
+                .then(a.base.cmp(&b.base))
+        });
+        // One class, one definition: several files, a null, or a
+        // gapped ordinal row for one child reads opaque. Nulls are
+        // how pre-ordinal rows read, so a stale file can never
+        // misorder here.
+        let distinct_files: HashSet<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.file_path.as_str(), row.git_file_hash.as_str()))
+            .collect();
+        if distinct_files.len() > 1 {
+            return Ok(None);
+        }
+        let dense = rows
+            .iter()
+            .enumerate()
+            .all(|(position, row)| row.ordinal == Some(position as i64));
+        if !dense {
+            return Ok(None);
+        }
+        let child_head = crate::types::split_python_owner(dotted)
+            .map(|(head, _)| head.to_string())
+            .unwrap_or_else(|| crate::TreeSitterAnalyzer::python_module_of(file).join("."));
+        let module = crate::TreeSitterAnalyzer::python_module_of(file).join(".");
+        let mut direct = Vec::new();
+        let mut known: Vec<(String, String)> = Vec::new();
+        // Copy the shared state reference out: the mapping call
+        // below borrows `walk` mutably for its caches, so it cannot
+        // also borrow the map through `walk`.
+        let state = walk.state;
+        for row in &rows {
+            let mapped = self
+                .map_python_base(PythonBaseQuery {
+                    spelling: &row.base,
+                    child_file: file,
+                    child_head: &child_head,
+                    module: &module,
+                    git_sha: walk.git_sha,
+                    type_cache: &mut walk.type_cache,
+                    reexports: &state.reexports,
+                })
+                .await?;
+            match mapped {
+                PythonBaseMapping::Known { dotted, file } => {
+                    if walk.state.current_files.contains(&file) {
+                        direct.push(PythonMroEntry::Known(dotted.clone()));
+                        known.push((dotted, file));
+                    } else {
+                        direct.push(PythonMroEntry::Unexpanded(row.base.clone()));
+                    }
+                }
+                PythonBaseMapping::Expanded => {
+                    direct.push(PythonMroEntry::Expanded(row.base.clone()));
+                }
+                PythonBaseMapping::Unexpanded => {
+                    direct.push(PythonMroEntry::Unexpanded(row.base.clone()));
+                }
+            }
+        }
+        walk.visiting.push(dotted.to_string());
+        let mut seqs = Vec::new();
+        let mut abandoned = false;
+        for (dotted, class_file) in &known {
+            match Box::pin(self.linearize_python_class(dotted, class_file, walk)).await? {
+                Some(seq) => seqs.push(seq),
+                None => {
+                    abandoned = true;
+                    break;
+                }
+            }
+        }
+        walk.visiting.pop();
+        if abandoned {
+            return Ok(None);
+        }
+        seqs.push(direct);
+        let mut merged = match python_c3_merge(seqs) {
+            Ok(merged) => merged,
+            Err(()) => return Ok(None),
+        };
+        let mut linearized = vec![PythonMroEntry::Known(dotted.to_string())];
+        linearized.append(&mut merged);
+        walk.memo.insert(dotted.to_string(), linearized.clone());
+        Ok(Some(linearized))
+    }
+
+    /// Walk the owner's MRO for the method: the first entry
+    /// defining it wins (an honest `Ambiguous` breaks too, and a
+    /// domain-hidden definer breaks `NotVisible`); only
+    /// `Unresolved` continues. Any marker stops the scan unknown,
+    /// and an exhausted MRO is the same unknown. The caller's own
+    /// context answers every attempt: only domain admission reads
+    /// it for `.py`, so no hybrid context forks the cache — the
+    /// final insert lands under the original key as at base.
+    async fn resolve_python_mro_call(
+        &self,
+        method: &str,
+        owner: &str,
+        owner_file: &str,
+        caller: &crate::database::callee_resolution::CallerContext,
+        walk: &mut PythonMroWalk<'_, '_>,
+    ) -> Result<crate::database::callee_resolution::CalleeResolution> {
+        use crate::database::callee_resolution::{resolve_candidates, CalleeResolution};
+        let Some(mro) = self.linearize_python_class(owner, owner_file, walk).await? else {
+            return Ok(CalleeResolution::Unresolved);
+        };
+        let empty_macros = HashSet::new();
+        let method_name = method.to_string();
+        for entry in mro.iter().skip(1) {
+            let crate::database::callee_resolution::PythonMroEntry::Known(entry) = entry else {
+                return Ok(CalleeResolution::Unresolved);
+            };
+            // Class-body assignment: the runtime winner lives in
+            // this class but no row names it (or it shadows the
+            // `def` unorderably), so the scan stops opaque instead
+            // of walking past it to an ancestor.
+            if walk
+                .state
+                .class_attrs
+                .contains_key(&(entry.clone(), method_name.clone()))
+            {
+                return Ok(CalleeResolution::Unresolved);
+            }
+            let spelling = format!("{entry}::{method}");
+            // One fetch per MRO entry, feeding both the existence
+            // check and the attempt below; the spelling cache keeps
+            // it for later edges too.
+            if !walk.candidates.contains_key(&spelling) {
+                let fetched = self
+                    .find_all_functions_git_aware(&spelling, walk.git_sha)
+                    .await?;
+                walk.candidates.insert(spelling.clone(), fetched);
+            }
+            let fetched = walk.candidates.get(&spelling).expect("inserted above");
+            // Exact definers only: the fetch suffix-matches (both
+            // ways), and a twin suffix misproves — the corpus
+            // `tokenize.Untokenizer` twin pair pins why. No domain
+            // filter in the check: hiding happens inside the
+            // attempt, so a hidden true definer must reach it.
+            let exact: Vec<FunctionInfo> = fetched
+                .iter()
+                .filter(|func| func.qualifier.as_deref() == Some(entry.as_str()))
+                .cloned()
+                .collect();
+            if exact.is_empty() {
+                continue;
+            }
+            match resolve_candidates(exact, caller, true, None, &empty_macros) {
+                CalleeResolution::Unresolved => {}
+                hit => return Ok(hit),
+            }
+        }
+        Ok(CalleeResolution::Unresolved)
+    }
+
     pub async fn resolve_direct_callee_cached(
         &self,
         edge: &crate::types::CallEdge,
@@ -5837,7 +6529,16 @@ impl DatabaseManager {
             return Ok(hit.clone());
         }
 
-        let attempts = edge_lookup_attempts(edge);
+        let mut attempts = edge_lookup_attempts(edge);
+        // The walk engages upfront from gate facts: a tagged `.py`
+        // edge on a known, current class truncates the bare
+        // spelling by removal — it never runs while engaged.
+        let engagement = self
+            .python_mro_engagement(edge, caller, git_sha, &manifest, cache)
+            .await?;
+        if engagement.is_some() {
+            attempts.retain(|(_, explicit_owner)| *explicit_owner);
+        }
         let mut last_not_visible: Option<CalleeResolution> = None;
         let mut closure_loaded = false;
         let mut cached_closure = None;
@@ -5895,9 +6596,59 @@ impl DatabaseManager {
             }
         }
 
-        let result = final_res
-            .or(last_not_visible)
-            .unwrap_or(CalleeResolution::Unresolved);
+        let owned = final_res.or(last_not_visible);
+        let result = match (engagement, owned) {
+            (Some(engagement), owned) => {
+                let crate::types::CallEdge::Tagged { call, .. } = edge else {
+                    unreachable!("engagement holds only for tagged edges");
+                };
+                let state = cache
+                    .python_mro_state
+                    .as_ref()
+                    .expect("loaded by engagement");
+                // A class-body assignment on the owner poisons both
+                // the hit and the walk: with no `def` the assignment
+                // IS the runtime winner (and no row names it), and
+                // beside a `def` the two are unorderable from rows.
+                // Either way the honest answer is Unresolved, never
+                // the ancestor the scan would find past it.
+                if state
+                    .class_attrs
+                    .contains_key(&(engagement.owner.clone(), (*call).clone()))
+                {
+                    CalleeResolution::Unresolved
+                } else if let Some(owned) = owned {
+                    owned
+                } else {
+                    // Both Unresolved paths reach here: the owner names
+                    // no resolvable definer, so the MRO walk takes over.
+                    // An owner-NotVisible returns below without walking:
+                    // a hidden child definition wins over everything
+                    // behind it. The walk's answer caches under the
+                    // original key, as at base.
+                    let mut walk = PythonMroWalk {
+                        git_sha,
+                        state: cache
+                            .python_mro_state
+                            .as_ref()
+                            .expect("loaded by engagement"),
+                        type_cache: HashMap::new(),
+                        memo: HashMap::new(),
+                        visiting: Vec::new(),
+                        candidates: &mut cache.candidates_by_spelling,
+                    };
+                    self.resolve_python_mro_call(
+                        call,
+                        &engagement.owner,
+                        &engagement.owner_file,
+                        caller,
+                        &mut walk,
+                    )
+                    .await?
+                }
+            }
+            (_, owned) => owned.unwrap_or(CalleeResolution::Unresolved),
+        };
         cache.insert_resolution(edge, caller, result.clone());
         Ok(result)
     }

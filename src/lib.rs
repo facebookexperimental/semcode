@@ -57,16 +57,16 @@ pub use hash::{compute_content_hash, compute_file_hash};
 pub use text_utils::preprocess_code;
 pub use treesitter_analyzer::{
     extractor_version, extractor_version_for_file, extractor_versions, header_extractor_version,
-    Language, ParameterFate, TreeSitterAnalyzer, EXTRACTOR_VERSION,
+    Language, ParameterFate, TreeSitterAnalyzer, EXTRACTION_REVISION_PYTHON, EXTRACTOR_VERSION,
 };
 pub use types::Handover;
 pub use types::{
-    path_is_other_program, path_language, qualified_name, row_defines_the_function, under,
-    AccessKind, ArgumentFunction, BaseClass, CallEdge, ChosenDefinition, DataAccess,
-    DefinitionSite, DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FileInclude, FunctionInfo,
-    GitCommitInfo, GitFileEntry, GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo,
-    ParameterInfo, ReceiverForm, Registration, RegistrationKind, Resolution, Surface, TypeInfo,
-    TypedefInfo, UnresolvedEdge,
+    path_is_other_program, path_language, qualified_name, row_defines_the_function,
+    split_python_owner, strip_subscript_head, under, AccessKind, ArgumentFunction, BaseClass,
+    CallEdge, ChosenDefinition, DataAccess, DefinitionSite, DispatchKind, DispatchSite,
+    EdgeLocation, FieldInfo, FileInclude, FunctionInfo, GitCommitInfo, GitFileEntry,
+    GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo, ParameterInfo, ReceiverForm,
+    Registration, RegistrationKind, Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
 };
 pub use vectorizer::CodeVectorizer;
 pub use workdir::WorkdirIndex;

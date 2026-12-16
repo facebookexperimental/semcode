@@ -44,6 +44,8 @@ struct GitTupleResults {
     globals: Vec<GlobalVariable>,
     file_includes: Vec<crate::types::FileInclude>,
     base_classes: Vec<crate::types::BaseClass>,
+    python_reexports: Vec<crate::types::PythonReexport>,
+    python_class_attrs: Vec<crate::types::PythonClassAttr>,
     processed_files: Vec<ProcessedFileRecord>,
     files_processed: usize,
 }
@@ -63,6 +65,8 @@ impl GitTupleResults {
             globals,
             file_includes,
             base_classes,
+            python_reexports,
+            python_class_attrs,
             processed_files,
             files_processed,
         } = other;
@@ -76,6 +80,8 @@ impl GitTupleResults {
         self.globals.extend(globals);
         self.file_includes.extend(file_includes);
         self.base_classes.extend(base_classes);
+        self.python_reexports.extend(python_reexports);
+        self.python_class_attrs.extend(python_class_attrs);
         self.processed_files.extend(processed_files);
         self.files_processed += files_processed;
     }
@@ -488,6 +494,8 @@ fn process_git_file_tuple_with_repo(
         globals,
         file_includes,
         base_classes,
+        python_reexports,
+        python_class_attrs,
     ) = (
         analysis.functions,
         analysis.types,
@@ -499,6 +507,8 @@ fn process_git_file_tuple_with_repo(
         analysis.globals,
         analysis.includes,
         analysis.base_classes,
+        analysis.python_reexports,
+        analysis.python_class_attrs,
     );
     let macros = analysis.macros;
 
@@ -535,6 +545,8 @@ fn process_git_file_tuple_with_repo(
         globals,
         file_includes,
         base_classes,
+        python_reexports,
+        python_class_attrs,
         processed_files: vec![processed_file_record],
         files_processed: 1,
     };
@@ -723,6 +735,8 @@ async fn insert_batch_and_mark(
         globals,
         file_includes,
         base_classes,
+        python_reexports,
+        python_class_attrs,
         processed_files,
         files_processed: _,
     } = batch;
@@ -743,6 +757,8 @@ async fn insert_batch_and_mark(
         global_result,
         file_include_result,
         base_class_result,
+        python_reexport_result,
+        python_class_attr_result,
     ) = tokio::join!(
         async {
             if !functions.is_empty() {
@@ -814,6 +830,20 @@ async fn insert_batch_and_mark(
                 Ok(())
             }
         },
+        async {
+            if !python_reexports.is_empty() {
+                db.insert_python_reexports(python_reexports).await
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if !python_class_attrs.is_empty() {
+                db.insert_python_class_attrs(python_class_attrs).await
+            } else {
+                Ok(())
+            }
+        },
     );
 
     // Check results and update counters
@@ -879,6 +909,20 @@ async fn insert_batch_and_mark(
     if let Err(e) = base_class_result {
         error!(
             "Inserter {} failed to insert base classes: {}",
+            inserter_id, e
+        );
+        insertion_successful = false;
+    }
+    if let Err(e) = python_reexport_result {
+        error!(
+            "Inserter {} failed to insert Python re-exports: {}",
+            inserter_id, e
+        );
+        insertion_successful = false;
+    }
+    if let Err(e) = python_class_attr_result {
+        error!(
+            "Inserter {} failed to insert Python class attrs: {}",
             inserter_id, e
         );
         insertion_successful = false;
@@ -2241,9 +2285,12 @@ mod tests {
             base_classes: vec![crate::types::BaseClass {
                 child: "a_struct".to_string(),
                 base: "base_struct".to_string(),
+                ordinal: Some(0),
                 file_path: "a.c".to_string(),
                 git_file_hash: "abc123".to_string(),
             }],
+            python_reexports: Vec::new(),
+            python_class_attrs: Vec::new(),
             processed_files: vec![ProcessedFileRecord {
                 file: "a.c".to_string(),
                 git_sha: None,

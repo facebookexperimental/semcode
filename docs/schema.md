@@ -65,7 +65,7 @@ line_end            (Int64, NOT NULL)    - Ending line number
 return_type         (Utf8, NOT NULL)     - Function return type
 parameters          (Utf8, NOT NULL)     - JSON-encoded parameter list
 body_hash           (Utf8, nullable)     - Blake3 hash referencing content table as hex string (nullable for empty bodies)
-calls               (Utf8, nullable)     - JSON array mixing plain callee spellings and tagged edges carrying the enclosing scope
+calls               (Utf8, nullable)     - JSON array mixing plain callee spellings and tagged edges carrying the enclosing scope, or for Python a proven receiver type; a same-file construction adds its `__init__` edge beside the bare class name
                                    (`"get"`, `{"call":"get","owner":"ns::Box"}`)
 types               (Utf8, nullable)     - JSON array of type names used by this function
 guard               (Utf8, NOT NULL)     - Preprocessor arm holding the definition, "" at file scope
@@ -473,8 +473,14 @@ arity               (Int64, nullable)    - How many arguments the call passes
 arg_types           (Utf8, nullable)     - JSON array of the type of each argument, where proven
 receiver_form       (Utf8, nullable)     - How the receiver is declared: `object` or `indirect`
 kind                (Utf8, NOT NULL)     - member_arrow, member_dot, pointer_param, pointer_local,
-                                           pointer_deref, macro_declared
-target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise
+                                           pointer_deref, macro_declared, module_bare
+target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise;
+                                           for file-scope Python rows the S5 proof kind
+                                           (`file:class`, `file:def`, `file:from`, `file:module`):
+                                           the `file:` prefix is no identifier in any indexed
+                                           language, so the target join never mistakes a
+                                           marker for a function named `class`, `def`,
+                                           `from`, or `module`
 ```
 
 **Notes:**
@@ -484,6 +490,169 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
   lookup and so cannot happen while parsing
 - A site is keyed by `(file_path, git_file_hash, byte_start, target)`, so
   re-indexing unchanged content merges rather than duplicates
+- Python member calls whose receiver the file proves never reach this
+  table: they file as tagged call edges against the proven owner
+  instead. Anything unproven stays a
+  row here, with `receiver_type` empty. `self` and `cls` prove the
+  enclosing class; annotations, constructor writes, same-file
+  constructions, and clean module bindings prove the rest — a
+  constructor copies a module-proven name the same way a reader does;
+  any rebinding the timeline cannot order unproves again. Owners
+  proven from same-file classes record qualified, so the edge
+  meets its definition; as-written spellings bridge at query
+  time on the dot boundary below, which can meet more than one
+  definition when two classes share the bare name
+- Python imports bind what Python binds: `import a.b` binds `a` to
+  the top module and remembers every spelled path; an alias binds
+  the full submodule; a from-import binds its leaf to the dotted
+  source and never its module. A plain receiver reads as its
+  module binding; a dotted receiver proves one spelled step, and a
+  from-bound head takes one forgiven step. Relative imports and
+  stars prove nothing. Measured over the same stdlib: 23,222 added
+  tagged triples, zero removed; dispatch rows fall 82,812 to
+  59,598 as they resolve. A 70-row stratified sample (44
+  from-shaped) holds zero wrong owners. Dispatch rows whose
+  receiver type is a `module:` path stay unjoined at query time
+  today — stripping the prefix in the join is follow-up work, as
+  are relative imports (255 files hold 6,136 unknown rows) and
+  re-export chains past one level
+- A Python owner path matches a stored qualifier on a dot boundary
+  both ways: `Helper` finds `pkg.mod.Helper` and back, while
+  `other.Helper` finds neither
+- Four counted exposure shapes, each matched statically over CPython
+  3.12's stdlib (1,866 files, 61,767 functions), so each count bounds
+  exposure, not confirmed misproofs — and each is now covered by a
+  mechanism with a pin. A factory head read in a loop body and
+  rebound by a later body statement, with no straight-line binding
+  in the function: 257 reads in 92 functions; the head kill lands
+  before the walk, so the read stays unknown. A member-call
+  receiver whose in-function binding reads a loop-rebound name,
+  where no kill touches the receiver itself: 173 sites in 84
+  functions; head events land before the walk and the timeline
+  kill shadows the copy. Rebindings through the loop target: 24
+  reads in 15 functions; the target stamps unknown, so the head
+  kill shadows. Nonlocal-derived copies: 4 sites in 4 functions;
+  the kills land before the walks, so copies see them
+- A parameter annotation names the class visible where the function
+  is defined, not a same-named class defined inside it: each
+  annotated parameter resolves its own annotation at the definition
+  and stores the qualified name, so copies and reads keep it. An
+  assigned value still overwrites its annotation. Body annotations
+  never seed parameters — a bare `x: C` binds nothing — but the
+  first parameter still names its class without one: `self`, and a
+  classmethod's first parameter however spelled. No stdlib function
+  has the shadowing shape
+- A closure's captured name is proven only where every value it can
+  hold agrees: a nested function that can run before the enclosing
+  state is final — called or decorated in the body, passed to
+  another call, aliased through any length of chain, escaped early
+  through return or yield, or merely mentioned before the last
+  write through a store, a container, or an argument — reads the
+  definition-time state beside every later write, and stays unknown
+  where they differ. Only a closure with no invocation, no early
+  escape, and no early mention reads the final state. A decorated
+  definition counts as a mention at its own definition byte — the
+  decorator runs then — and so does a method, which runs whenever
+  its instance does. The mention
+  gate compares against the last write counting classes: a class
+  rebinds the name the way an assignment does. Direct reads
+  share the copy resolver, so `x.m()` and `y = x; y.m()` agree: a
+  proven copy consults a straight class past its winning write,
+  while a shadowed copy stays unknown. A
+  class defined after the nested function takes the name where
+  every escape follows it and races earlier ones, unless a kill
+  after its definition unproves it; a class in a loop
+  body proves only where the scope binds the name no other way
+- A `return` before a constructor write skips it on some path, so
+  the attribute stays unproven; a `raise` needs no such exit, since
+  raising paths never complete. A `with` body runs in order when it
+  runs, so reads inside it keep the writes above them, but it may
+  never run at all, so every name it binds — and every class it
+  defines — dies at its end for
+  later reads. A `return` in a `finally` still loses the write
+  after it: ordering `finally` against early exits stays a stated
+  precision gap
+- A class defined in a loop body constructs each trip where the
+  scope binds its name no other way: a stamped binding vetoes, and
+  so does a killing event before the definition, since a loop-head
+  kill stands for writes the next iteration makes. A name the loop
+  binds by value dies at the head; a class over nothing but a
+  module global still runs each trip, so in-loop reads prove while
+  an exit kill unproves reads past the loop — escaping closures
+  included. A loop-else clause runs after the trips the way code
+  past the loop does, so it carries the same kill where it starts.
+  An explicit `global` on the name changes nothing: the class still
+  rebinds the module every trip. A class over a declared name needs
+  no poison: it binds the function scope, never the module. Every
+  definition records, and the winner is picked per read window, so
+  reads between redefinitions see the earlier one. An unbound name
+  with a straight class in its scope proves where the class holds
+  at the read — even where the class opens the body; a kill past
+  its definition unproves it with the module fallback, unless the
+  scope defines the name as a class but none holds, where the
+  module must not answer either. A straight-line class takes
+  its name over whatever it held, in a function and at module
+  level; a conditional one keeps the name unknown instead of
+  proving. A module-level class body binds against the module
+  bindings as they stand at its definition, since the body runs
+  then; a class nested in a function reads the function's locals
+  at its definition, and a function-local name shadows the module
+  everywhere in the function. A `global` in a class body routes
+  only that body's reads to the module: the declaration alone
+  rebinds nothing, so the module proof stands unless the body
+  writes the name. A name the function declares for another scope
+  never proves through a straight-line class, though a loop class
+  stays with the loop gate. A decorated module class rebinds its
+  name the way a plain
+  one does. A loop-bodied class over an otherwise-bound name kills
+  it; over nothing it proves, the way a straight-line one does.
+  A kill-blocked but otherwise unproven name still constructs
+  through the site resolver, but only a recorded class files the
+  edge: an annotation alias proves nothing to construct
+- A class-body assignment proves what its value proves; an
+  unproven value with an annotation is governed by it, an unproven
+  value alone clears the proof, and a bare annotation proves
+  nothing — the instance never gains the attribute — unless the
+  class inherits `NamedTuple` or is a dataclass without an explicit
+  `__init__`, whose bare annotations declare fields the instance
+  always carries. Names resolve through the
+  class namespace the way the runtime does: a `global` reads the
+  module, a `nonlocal` reads the enclosing function, an earlier
+  class-local write proves, and a later one shadows the function
+  so only the module still answers; anything else reads the
+  enclosing function where it binds the name, else the module. A
+  same-scope class definition and an outer-scope binding stop the
+  lookup with unknown instead of reading the module. A bare module
+  annotation likewise never clobbers a bound value
+- Names bound by a comprehension or a lambda read the outer
+  binding even where the inner name shadows it: span-bounded
+  shadowing needs range-aware resolution, which the timeline
+  does not do
+- A loop-bodied class sees only its own scope's bindings and the
+  module globals when deciding whether its name binds elsewhere:
+  a parameter or a `nonlocal` write in an enclosing function is
+  invisible, so the class proves where it should stay unknown.
+  Zero stdlib functions have either shape. A decorated class that
+  returns something other than its class keeps the class name:
+  opaque decorators are invisible to the module rebinding rule.
+  A `nonlocal` write with no local write voting against it leaves
+  a unanimous proof standing: the set rule never sees the timeless
+  kill. A `global`-declared straight class with no intervening call
+  stays unknown though the class would prove: a call-aware rule is
+  future work. An outer function's local stays unknown through a
+  nested class body though the value would prove. A same-trip write
+  after the read still kills it: the head kill cannot order them. A
+  name bound by a `for` target, an augmented assignment, or a `del`
+  in a class body still reads the function for earlier reads, and a
+  `with...as`, `except...as`, or walrus write through a body-level
+  `global` never reaches the module poison. TypedDict bare fields
+  stay unproven; only `NamedTuple` and dataclasses fill. Dynamic invocation
+  without a name mention (`getattr`, `eval`) is invisible to the
+  mention gate the same way: containment reasoning assumes every
+  early invocation path spells the closure's name. An awaited or
+  otherwise dunder-invoked value may run a closure the site never
+  spells: implicit dunder calls through another name escape the
+  gate too
 
 **Indices:**
 - BTree on `member`, `target` and `caller_name`
@@ -497,8 +666,16 @@ a name alone does not name its struct, so resolution joins
 `container_type` against the `types` table at query time, the
 dispatch-sites pattern.
 
-**Coverage:** C `field_expression` nodes with a receiver,
-outside `sizeof`.
+**Coverage:** member access with a receiver in every language: C/C++
+`field_expression` outside `sizeof`, Rust `field_expression` outside
+method heads and tuple positions, Zig `field_expression` outside type
+positions, Python `attribute`. A call through a member reads it in C,
+C++, and Zig — `c->run(1)` files `run` as a read, since a call
+through a function-pointer field is indistinguishable from a method
+call. Rust and Python file no call-head rows: the method belongs to
+the call chain. A decorator's top expression is applied as a call the
+same way, and an annotation names a type, not data, so both file
+nothing in Python.
 
 **Schema:**
 ```
@@ -521,9 +698,18 @@ receiver_expr       (Utf8, nullable)     - Receiver as written
 - `container_base_type` and `container_field` are set together, and only
   when the receiver is one field step from a declared name
 - `access` is a closed vocabulary of three. A write through a compound
-  assignment (`+=`) or pre/post increment is a write. Only
-  `field_expression` nodes are visited, so increments of plain
-  variables contribute no rows
+  assignment (`+=`) or pre/post increment is a write. Only member-access
+  nodes are visited (`field_expression`, Python `attribute`), so
+  increments of plain variables contribute no rows
+- A container filter matches the qualified rule both ways: `Inner`
+  finds `n.Outer.Inner`, `Outer.Inner` finds it, and a more qualified
+  query meets a less qualified row; `uter.Inner` finds nothing
+- Python containers spell the class with its module, relative to the
+  indexed tree: a `self` in pkg/mod.py files under `pkg.mod.C`,
+  exactly as call edges spell it
+- A misread `type(self).f = v` files its rows with the receiver as
+  written (`(self)`): the rows stay untyped, so no container comes
+  out wrong
 
 **Indices:**
 - BTree on `name`, `container_type` and `caller_name`
@@ -626,7 +812,8 @@ The `file_includes` merge key is `(file_path, git_file_hash, line, target, is_sy
 ### 17. base_classes
 
 Each class's direct bases, as the file spells them: one row per
-`class Child : ... Base` edge. The transitive closure is walked at query
+`class Child : ... Base` edge (C++) or positional superclass
+spelling (Python). The transitive closure is walked at query
 time against the `functions` table's virtual flags, so this holds only
 what each file proves about its own classes.
 
@@ -634,6 +821,7 @@ what each file proves about its own classes.
 ```
 child               (Utf8, NOT NULL)     - The class naming the base, qualified
 base                (Utf8, NOT NULL)     - The base as written in the base clause
+ordinal             (Int64, nullable)    - Position in the base clause, 0-based
 file_path           (Utf8, NOT NULL)     - File containing the class
 git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
 ```
@@ -641,11 +829,69 @@ git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
 **Notes:**
 - A row is keyed by `(child, base, file_path, git_file_hash)`, so
   re-indexing unchanged content merges rather than duplicates
+- Python spells paths with dots (`pkg.mod.Base`) where C++ spells
+  `::`; subscripts stay whole (`Base[T]`), keywords are skipped,
+  and dynamic shapes file verbatim as gap markers. A null ordinal
+  reads back unordered: rows written before ordinals existed must
+  not misorder at zero.
 
 **Indices:**
 - BTree on `child` and `base`
 
-### 18. schema_meta
+### 18. python_reexports
+
+What each package `__init__.py` binds through relative
+from-imports: one row per bound name (`from .case import TestCase`
+inside `unittest/__init__.py` files `unittest.TestCase ->
+unittest.case.TestCase`). Only singleton bindings are recorded — a
+name bound to two sources files nothing — so the MRO walk chases
+these one hop without guessing. Absolute from-imports, star
+imports, `from . import sub` module bindings, and conditional-only
+bindings file nothing.
+
+**Schema:**
+```
+module              (Utf8, NOT NULL)     - Dotted module of the `__init__.py`
+name                (Utf8, NOT NULL)     - The bound local name (`as` alias when renamed)
+source_module       (Utf8, NOT NULL)     - The submodule the name comes from
+source_name         (Utf8, NOT NULL)     - The name inside the source module
+file_path           (Utf8, NOT NULL)     - File containing the binding
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+```
+
+**Notes:**
+- A row is keyed by `(module, name, file_path, git_file_hash)`
+- Stale files never load into the walk: the chase falls back to
+  today's unclassified gap, exactly as before the table existed
+
+**Indices:**
+- BTree on `(module, name)`
+
+### 19. python_class_attrs
+
+Class-body names bound by assignment rather than `def`
+(`encode = codecs.charmap_encode` inside
+`encodings.charmap.Codec`): one row per (class, name). The MRO
+scan stops opaque at these instead of walking past them to an
+ancestor the runtime would never reach. Bare-name targets only;
+bare annotations bind nothing; nested class names bind. Stale
+files never load.
+
+**Schema:**
+```
+class_dotted        (Utf8, NOT NULL)     - The class in its qualified spelling
+name                (Utf8, NOT NULL)     - The assigned name
+file_path           (Utf8, NOT NULL)     - File containing the class
+git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
+```
+
+**Notes:**
+- A row is keyed by `(class_dotted, name, file_path, git_file_hash)`
+
+**Indices:**
+- BTree on `(class_dotted, name)`
+
+### 20. schema_meta
 
 What wrote the index.
 

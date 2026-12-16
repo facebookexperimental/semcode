@@ -217,8 +217,19 @@ impl SchemaManager {
         // New in version 19: no migration, only creation. Existing
         // indexes gain an empty table that fills as the extractor
         // bump re-reads their files.
+        if !table_names.iter().any(|n| n == "python_reexports") {
+            self.create_python_reexports_table().await?;
+        }
+        if !table_names.iter().any(|n| n == "python_class_attrs") {
+            self.create_python_class_attrs_table().await?;
+        }
         if !table_names.iter().any(|n| n == "base_classes") {
             self.create_base_classes_table().await?;
+        } else {
+            // The ordinal column postdates the table: old rows gain
+            // nulls in place, which read back as unordered rather
+            // than misordering at zero.
+            self.add_ordinal_column().await?;
         }
 
         if !table_names.iter().any(|n| n == "call_edges") {
@@ -486,6 +497,71 @@ impl SchemaManager {
         Ok(())
     }
 
+    /// Package re-exports: which `__init__.py` binds which name
+    /// to which submodule member. The MRO walk chases these one
+    /// hop, exact-named, unique target only.
+    pub async fn create_python_reexports_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // Dotted module of the `__init__.py` (e.g. `unittest`).
+            Field::new("module", DataType::Utf8, false),
+            // The bound local name (the alias when `as` renames).
+            Field::new("name", DataType::Utf8, false),
+            // The submodule the name comes from.
+            Field::new("source_module", DataType::Utf8, false),
+            // The name inside the source module.
+            Field::new("source_name", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("python_reexports", vec![empty_batch])
+            .execute()
+            .await?;
+
+        for (columns, what) in [(
+            ["module", "name"],
+            "BTree index on python_reexports.module,name",
+        )] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
+    /// Class-body assignment names: which class binds which name
+    /// outside any `def`. The MRO scan stops opaque at these.
+    pub async fn create_python_class_attrs_table(&self) -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            // The class in its qualified spelling.
+            Field::new("class_dotted", DataType::Utf8, false),
+            // The assigned name.
+            Field::new("name", DataType::Utf8, false),
+            Field::new("file_path", DataType::Utf8, false),
+            Field::new("git_file_hash", DataType::Utf8, false),
+        ]));
+
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+
+        let table = self
+            .connection
+            .create_table("python_class_attrs", vec![empty_batch])
+            .execute()
+            .await?;
+
+        for (columns, what) in [(
+            ["class_dotted", "name"],
+            "BTree index on python_class_attrs.class_dotted,name",
+        )] {
+            self.try_create_index(&table, &columns, what).await;
+        }
+
+        Ok(())
+    }
+
     /// One direct base per row: which class names which base, as written.
     /// The transitive closure is walked at query time, so this holds only
     /// what each file proves about its own classes.
@@ -497,6 +573,9 @@ impl SchemaManager {
             // key with the file: a null key column matches nothing, and
             // the extractor never records an empty base.
             Field::new("base", DataType::Utf8, false),
+            // Position in the base clause, 0-based. Nullable so rows
+            // written before ordinals existed keep reading back null.
+            Field::new("ordinal", DataType::Int64, true),
             Field::new("file_path", DataType::Utf8, false),
             Field::new("git_file_hash", DataType::Utf8, false),
         ]));
@@ -1369,6 +1448,34 @@ impl SchemaManager {
             .add_columns()
             .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
                 Schema::new(vec![Field::new("method_qualifiers", DataType::Utf8, true)]),
+            )))
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    /// Add the `ordinal` column to a `base_classes` table that predates
+    /// it, leaving the rows in place with nulls. A null reads back as
+    /// unordered: old C++ rows predate clause-order recording, and the
+    /// Python walk treats them as unordered rather than misordering
+    /// them at zero. New and changed files fill the column as the
+    /// extractor revisions re-read them.
+    async fn add_ordinal_column(&self) -> Result<()> {
+        let table = self.connection.open_table("base_classes").execute().await?;
+        if table
+            .schema()
+            .await?
+            .fields()
+            .iter()
+            .any(|f| f.name() == "ordinal")
+        {
+            return Ok(());
+        }
+        tracing::info!("base_classes predates [\"ordinal\"]: adding the column with nulls");
+        table
+            .add_columns()
+            .transform(lancedb::table::NewColumnTransform::AllNulls(Arc::new(
+                Schema::new(vec![Field::new("ordinal", DataType::Int64, true)]),
             )))
             .execute()
             .await?;

@@ -9,8 +9,8 @@ use tree_sitter::{Parser, Query, QueryCursor, Tree};
 use crate::types::{
     bare_use_site_target, AccessKind, ArgumentFunction, BaseClass, CallEdge, DataAccess,
     DispatchKind, DispatchSite, FieldInfo, FileInclude, FunctionInfo, GlobalTypeRegistry,
-    GlobalVariable, MacroParams, ParameterInfo, ReceiverForm, Registration, RegistrationKind,
-    TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
+    GlobalVariable, MacroParams, ParameterInfo, PythonClassAttr, PythonReexport, ReceiverForm,
+    Registration, RegistrationKind, TypeInfo, ARRAY_ELEMENT_MEMBER, STATIC_CALL_MEMBER,
 };
 // TemporaryCallRelationship import removed - call relationships are now embedded in function JSON columns
 use crate::hash::compute_file_hash;
@@ -63,16 +63,23 @@ pub const TREE_SITTER_PYTHON_VERSION: &str = "0.25.0";
 pub const TREE_SITTER_RUST_VERSION: &str = "0.24.2";
 pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
 
-/// Data-access extraction revision per language: widening capture in one
+/// Whole-file extraction revision per language: widening capture in one
 /// language re-reads only files a grammar reads, and each language's
 /// revision moves on its own, so a change in one never re-reads
 /// another's files. `.S` and unknown extensions record no grammar,
 /// so no revision here moves them.
-pub const DATA_ACCESS_REVISION_C: u32 = 0;
-pub const DATA_ACCESS_REVISION_CPP: u32 = 1;
-pub const DATA_ACCESS_REVISION_RUST: u32 = 1;
-pub const DATA_ACCESS_REVISION_PYTHON: u32 = 0;
-pub const DATA_ACCESS_REVISION_ZIG: u32 = 1;
+///
+/// The revision versions calls and data accesses together: a file's rows
+/// are one extraction, so a call-side change (receiver typing, import
+/// resolution) bumps the same number a data-access change would. The
+/// recorded token keeps the historical `da.N` spelling: renaming the
+/// token would re-read every indexed file in every language, so only
+/// the constant names moved.
+pub const EXTRACTION_REVISION_C: u32 = 0;
+pub const EXTRACTION_REVISION_CPP: u32 = 2;
+pub const EXTRACTION_REVISION_RUST: u32 = 1;
+pub const EXTRACTION_REVISION_PYTHON: u32 = 22;
+pub const EXTRACTION_REVISION_ZIG: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
 /// (`header_language`). A bump re-reads headers and nothing else.
@@ -87,14 +94,14 @@ fn grammar_version(language: Language) -> String {
         Language::Rust => format!("tree-sitter-rust-{TREE_SITTER_RUST_VERSION}"),
         Language::Zig => format!("tree-sitter-zig-{TREE_SITTER_ZIG_VERSION}"),
     };
-    let data_access = match language {
-        Language::C => DATA_ACCESS_REVISION_C,
-        Language::Cpp => DATA_ACCESS_REVISION_CPP,
-        Language::Python => DATA_ACCESS_REVISION_PYTHON,
-        Language::Rust => DATA_ACCESS_REVISION_RUST,
-        Language::Zig => DATA_ACCESS_REVISION_ZIG,
+    let extraction = match language {
+        Language::C => EXTRACTION_REVISION_C,
+        Language::Cpp => EXTRACTION_REVISION_CPP,
+        Language::Python => EXTRACTION_REVISION_PYTHON,
+        Language::Rust => EXTRACTION_REVISION_RUST,
+        Language::Zig => EXTRACTION_REVISION_ZIG,
     };
-    format!("{grammar}+da.{data_access}")
+    format!("{grammar}+da.{extraction}")
 }
 
 /// The extractor version that reads a language: shared logic plus the
@@ -306,6 +313,13 @@ pub struct FileAnalysis {
     pub includes: Vec<FileInclude>,
     /// Direct base classes each class names, as written.
     pub base_classes: Vec<BaseClass>,
+    /// Package re-exports each `__init__.py` proves (`from .sub
+    /// import Name`): the MRO walk chases these one hop.
+    pub python_reexports: Vec<PythonReexport>,
+    /// Class-body names bound by assignment rather than `def`:
+    /// the MRO scan stops opaque at these instead of walking
+    /// past them to an ancestor.
+    pub python_class_attrs: Vec<PythonClassAttr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -348,6 +362,10 @@ struct CallExtraction {
     argument_functions: Vec<RawArgumentFunction>,
     globals: Vec<RawGlobal>,
     includes: Vec<RawInclude>,
+    /// Python call-receiver facts (scopes, globals, classes, attribute
+    /// types), built once per file so attribution can tag typed receivers
+    /// and constructor calls without rewalking the tree per function.
+    python_scopes: Option<PythonCallScopes>,
 }
 
 /// What one fused preorder over a file yields: every fact the four
@@ -638,6 +656,8 @@ impl RawDataAccess {
 
 /// One function body's byte span, the types its parameters and locals
 /// declare, and the enclosing class qualifier that types `this`.
+/// (The qualifier stays `None` for Python: `self` types through the
+/// declared map instead, spelled the way call edges spell it.)
 type AccessScope = (
     usize,
     usize,
@@ -645,11 +665,177 @@ type AccessScope = (
     Option<String>,
 );
 
+/// One timestamped value binding: its byte, its name, the type it
+/// proves (if any), and where that value comes from (if known).
+type PythonBinding = (usize, String, Option<String>, Option<PythonValueOrigin>);
+
+/// A cross-scope name resolution: the type (if bound) beside where its
+/// value comes from (if known). `None` is an unbound name.
+type PythonResolved = Option<(Option<String>, Option<PythonValueOrigin>)>;
+
+/// Flow facts for one Python file: timestamped bindings per
+/// function scope (byte, name, type, value origin) in source order,
+/// textual rebinding events per scope (byte offset, name; `None` is a
+/// star import and kills every name), loop head events beside their
+/// loop (a loop that can rebind anything pushes a star), and the
+/// attribute deletions with their deleter's function span and byte.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PythonFlow {
+    bindings: Vec<Vec<PythonBinding>>,
+    events: Vec<Vec<(usize, Option<String>)>>,
+    attr_dels: Vec<(String, String, usize, usize, usize)>,
+}
+
+/// Where one timestamped value comes from: a class definition (or
+/// `cls`, or a copy of either) versus an instance-typed value (a call
+/// result, `self`, an annotated parameter, or a copy). `None` at a
+/// binding means the origin is unknown, and the call head still files
+/// the edge there. The call-head arm drops `__init__` edges only for
+/// explicit `Instance`; receivers never consult it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PythonValueOrigin {
+    Class,
+    Instance,
+}
+
+/// Which reader a write count serves: the alias proof (which a
+/// `del` ends), a right-hand-side reader (where a `del` takes
+/// nothing away), or a use-scope shadow check (which sees the
+/// body's own locals through the same arms).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PythonCountMode {
+    Alias,
+    Rhs,
+    Own,
+}
+
+/// Where one rebinding sits: straight-line code runs once in order,
+/// conditionals may never run, and loop bodies run back over their
+/// own reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PythonRebindCtx {
+    Straight,
+    Conditional,
+    Loop,
+}
+
+/// The per-scope facts one overlay walk reads: what the scope
+/// declares, what it skips, and the class table for constructions.
+struct PythonScopeRead<'a> {
+    declared: &'a HashMap<String, Option<String>>,
+    skip: &'a std::collections::HashSet<String>,
+    class_scopes: PythonClassScopes<'a>,
+}
+
+/// The per-scope timeline one overlay walk fills: timestamped bindings
+/// beside their killing events.
+struct PythonScopeWrite<'a> {
+    bindings: &'a mut Vec<PythonBinding>,
+    events: &'a mut Vec<(usize, Option<String>)>,
+}
+
+/// The finished timelines one class-body pass reads: every function
+/// scope's span beside its stamped bindings and events. Three slices,
+/// one bundle, so the class pass takes seven arguments, not nine.
+struct PythonTimelines<'a> {
+    scopes: &'a [AccessScope],
+    bindings: &'a [Vec<PythonBinding>],
+    events: &'a [Vec<(usize, Option<String>)>],
+}
+
+/// Classes nested in one class body: each name, its qualified spelling,
+/// and its definition byte for order checks.
+type PythonBodyClasses = Vec<(String, String, usize, bool, bool)>;
+
+/// One enclosing scope's finished timeline: its span rank, its scope
+/// index for declarations, beside its stamped bindings and killing
+/// events.
+type PythonEnclosingTimeline = (
+    usize,
+    usize,
+    Vec<PythonBinding>,
+    Vec<(usize, Option<String>)>,
+);
+
+/// The class definitions one class lookup reads: classes by defining
+/// scope (module or one function body each) beside the class bodies
+/// holding nested definitions, plus the finished module bindings for
+/// the passes that run after the module level. The module pass reads
+/// its own live map instead, and the overlay resolves modules through
+/// its own closure, so those two bundles carry no snapshot.
+struct PythonClassScopes<'a> {
+    scopes: &'a [AccessScope],
+    scope_classes: &'a HashMap<Option<usize>, HashMap<String, String>>,
+    body_classes: &'a [(usize, usize, PythonBodyClasses)],
+    globals: Option<&'a HashMap<String, Option<String>>>,
+}
+
+/// The maps one class-collection pass writes: attribute proofs by
+/// qualified class, instance-deletion events, and the module walk's
+/// definition-time class-body bases, which the pass drains.
+struct PythonClassOut<'a> {
+    attrs: &'a mut HashMap<String, HashMap<String, Option<String>>>,
+    attr_dels: &'a mut Vec<(String, String, usize, usize, usize)>,
+    class_bases: &'a mut HashMap<String, HashMap<String, Option<String>>>,
+}
+
+/// How one class body resolves the names its values read: the
+/// earlier class-local proofs, the names bound later in the body,
+/// and the body's own global/nonlocal declarations.
+struct PythonClassNs<'a> {
+    base: &'a HashMap<String, Option<String>>,
+    later: &'a std::collections::HashSet<String>,
+    globals: &'a std::collections::HashSet<String>,
+    nonlocals: &'a std::collections::HashSet<String>,
+    namedtuple: bool,
+    dataclass: bool,
+}
+
+/// What one Python file proves about its call receivers: the
+/// per-function declared types the data-access scopes already build
+/// (parameters, annotated locals, `self` and `cls`), the module-level
+/// bindings, the classes the file defines by defining scope (module
+/// or one function body each, with their qualified spellings), the
+/// classes nested in class bodies for reads positioned inside them,
+/// and the attribute types constructors prove. A name the
+/// file rebinds to something else — or to nothing provable — maps to
+/// `None`, so a use never reads a stale type. `class_bases` holds the
+/// class-level attribute proofs of module-level classes, bound while
+/// the module walk stands at each definition: a class body runs at
+/// definition time, so a name rebound later must not leak into it.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PythonCallScopes {
+    pub(crate) scopes: Vec<AccessScope>,
+    pub(crate) globals: HashMap<String, Option<String>>,
+    pub(crate) scope_classes: HashMap<Option<usize>, HashMap<String, String>>,
+    pub(crate) body_classes: Vec<(usize, usize, PythonBodyClasses)>,
+    pub(crate) attrs: HashMap<String, HashMap<String, Option<String>>>,
+    pub(crate) class_bases: HashMap<String, HashMap<String, Option<String>>>,
+    pub(crate) flow: PythonFlow,
+    pub(crate) known_submodules: std::collections::HashSet<String>,
+}
+
 /// An identifier and nothing else: `ops`, but not `ops->fn` or `get()`.
 fn is_plain_name(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with(|c: char| c.is_numeric())
         && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// A plain or dotted name and nothing else: `Bar` or `mod.Foo`, but
+/// not `list[mod.Foo]` or an empty segment.
+fn is_dotted_path(text: &str) -> bool {
+    !text.is_empty() && text.split('.').all(is_plain_name)
+}
+
+/// Whether a resolved annotation names no class: `Any`, `object`, and
+/// a bare `Optional`, qualified by `typing` or not. A module's own
+/// member of the same spelling (`mod.Any`) still names its class.
+fn is_python_synonym(name: &str) -> bool {
+    matches!(
+        name,
+        "Any" | "object" | "Optional" | "typing.Any" | "typing.object" | "typing.Optional"
+    )
 }
 
 /// `base->field`, `base.field`, or a longer chain of them: the base and the
@@ -716,6 +902,435 @@ struct Table {
 /// recovery stops finding rather than where the returns thin out.
 const HEAL_ROUND_CAP: usize = 4;
 
+/// Bound re-export name -> (distinct (source module, source name)
+/// pairs, seen at module top level). The map shape is load-bearing:
+/// a name with two sources poisons, so it is named once, here.
+type PythonReexportBindings = HashMap<String, (HashSet<(String, String)>, bool)>;
+
+// Shared file-scope name rule: what one file-scope head
+// provably means at a call byte. The resolvers live in the analyzer
+// impl below; the vocabulary lives here at module scope.
+
+/// What one file-scope name provably means at a call
+/// byte. Targets carry no `module:` prefix. A definition is only
+/// what an unconditional top-level statement establishes before
+/// the call; anything conditional, repeated-conflicting, deleted,
+/// or rebound fails closed to `None`.
+#[derive(Debug, Clone, PartialEq)]
+enum FileScopeTarget {
+    /// A same-file def: the call files under the module qualifier.
+    Def,
+    /// A same-file class: the call files an `__init__` edge under
+    /// the class qualifier.
+    Class(String),
+    /// An absolute import used as a module: never callable, so a
+    /// bare call through it files nothing (kept for the strip
+    /// comparison only).
+    ImportModule(String),
+    /// A from-import: the member is the imported leaf, the owner
+    /// the source as spelled. No `__init__` synthesis: whether the
+    /// leaf is a class is not provable here.
+    FromImport { source: String, leaf: String },
+}
+
+impl FileScopeTarget {
+    /// The provenance marker the row stores: the lookup tells a
+    /// construction claim (`file:class`) from a plain imported or
+    /// module read, which share its spelling. The `file:` prefix
+    /// keeps markers out of the target join: no identifier in any
+    /// indexed language spells one, so a query for a function
+    /// named `class`, `def`, `from`, or `module` never sees them.
+    fn marker(&self) -> &'static str {
+        match self {
+            FileScopeTarget::Def => "file:def",
+            FileScopeTarget::Class(_) => "file:class",
+            FileScopeTarget::ImportModule(_) => "file:module",
+            FileScopeTarget::FromImport { .. } => "file:from",
+        }
+    }
+
+    /// The path a `module:`-prefixed receiver must equal for the
+    /// strip: import spellings as the module map writes them, defs
+    /// and classes as qualifiers.
+    fn path(&self, module: &str) -> String {
+        match self {
+            FileScopeTarget::Def => module.to_string(),
+            FileScopeTarget::Class(name) => format!("{module}.{name}"),
+            FileScopeTarget::ImportModule(path) => path.clone(),
+            FileScopeTarget::FromImport { source, leaf } => format!("{source}.{leaf}"),
+        }
+    }
+
+    /// A distinct identity for counting: same-target repeats count
+    /// once, conflicting bindings never merge.
+    fn distinct_key(&self) -> String {
+        match self {
+            FileScopeTarget::Def => "def".to_string(),
+            FileScopeTarget::Class(name) => format!("class:{name}"),
+            FileScopeTarget::ImportModule(path) => format!("import:{path}"),
+            FileScopeTarget::FromImport { source, leaf } => {
+                format!("from:{source}.{leaf}")
+            }
+        }
+    }
+
+    /// Whether the target is import-derived: identical copies merge
+    /// where at least one is unconditional, while defined names
+    /// count every write.
+    fn is_import(&self) -> bool {
+        matches!(
+            self,
+            FileScopeTarget::ImportModule(_) | FileScopeTarget::FromImport { .. }
+        )
+    }
+}
+
+/// Which scope a binding occurrence sits in: only module-level
+/// occurrences prove a file-scope name. Function bodies are true
+/// locals; class suites bind their own namespace (a `:=` still
+/// leaks through); lambda parameters shadow, reads in defaults
+/// bind nothing, and a `:=` anywhere under one fails the head
+/// (conservative: only comprehensions truly leak outward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScopeKind {
+    Module,
+    Function,
+    Lambda,
+    Class,
+}
+
+/// What one subtree scan found for a file-scope head: nothing, only
+/// imports of a single target (which merge with an unconditional
+/// copy), or anything else. Callers that only need existence
+/// map both bindings to true; the module walk merges precisely.
+#[derive(Debug, Clone, PartialEq)]
+enum FileScopeHit {
+    None,
+    Import(FileScopeTarget),
+    Other,
+}
+
+/// What the per-node scan decided: a binding hit that
+/// preempts the descent, or fall through to the children.
+enum FileScopeEnter {
+    Done(FileScopeHit),
+    Fallthrough,
+}
+
+impl FileScopeHit {
+    fn binds(&self) -> bool {
+        !matches!(self, FileScopeHit::None)
+    }
+
+    fn combine(first: FileScopeHit, second: FileScopeHit) -> FileScopeHit {
+        match (first, second) {
+            (FileScopeHit::None, hit) | (hit, FileScopeHit::None) => hit,
+            (FileScopeHit::Other, _) | (_, FileScopeHit::Other) => FileScopeHit::Other,
+            (FileScopeHit::Import(first), FileScopeHit::Import(second)) => {
+                if first.distinct_key() == second.distinct_key() {
+                    FileScopeHit::Import(first)
+                } else {
+                    FileScopeHit::Other
+                }
+            }
+        }
+    }
+}
+
+/// One module-level binding of the head: its statement end (the
+/// name binds only once the whole statement has run), whether the
+/// statement runs unconditionally, and what it means.
+#[derive(Debug, Clone)]
+enum FileScopeBinding {
+    /// A binding with its statement end and target. Direct module
+    /// children run unconditionally; same-target imports under a
+    /// compound merge with an unconditional copy.
+    Clean {
+        end: usize,
+        target: FileScopeTarget,
+        unconditional: bool,
+    },
+    /// Anything else that touches the name (conditional bindings,
+    /// rebinding to unknown, deletes, decorated defs, relative or
+    /// star imports): fails the whole head.
+    Dirty,
+}
+
+/// Bindings grouped by distinct target for the import merge.
+type FileScopeGroups = Vec<(String, Vec<(usize, FileScopeTarget, bool)>)>;
+
+/// File-scope facts for one Python file, computed once and shared
+/// by every call site in it: the `global`-declared names, whether
+/// any of them is non-ASCII, byte offsets of line starts,
+/// and each asked head's module bindings. The bindings memoize
+/// because alias chains re-resolve the same heads, which is what
+/// made deep aliases and big files quadratic.
+struct FileScopeFile<'a> {
+    root: tree_sitter::Node<'a>,
+    source: &'a str,
+    module: String,
+    globals: std::collections::HashSet<String>,
+    global_nonascii: bool,
+    line_starts: Vec<usize>,
+    bindings: std::cell::RefCell<std::collections::HashMap<String, Vec<FileScopeBinding>>>,
+    suites: std::cell::RefCell<std::collections::HashMap<(usize, String), bool>>,
+}
+
+impl<'a> FileScopeFile<'a> {
+    /// One walk for the `global` names (plus whether any is
+    /// non-ASCII, which could name another spelling invisibly),
+    /// one pass for line starts; bindings fill in per asked head.
+    fn collect(root: tree_sitter::Node<'a>, source: &'a str, module: String) -> Self {
+        let mut globals = std::collections::HashSet::new();
+        let mut global_nonascii = false;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "global_statement" {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let name = source[child.byte_range()].trim().to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if name.is_ascii() {
+                            globals.insert(name);
+                        } else {
+                            global_nonascii = true;
+                        }
+                    }
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        let mut line_starts = vec![0];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
+        Self {
+            root,
+            source,
+            module,
+            globals,
+            global_nonascii,
+            line_starts,
+            bindings: std::cell::RefCell::new(std::collections::HashMap::new()),
+            suites: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// The 1-based line holding `byte`.
+    fn line_of(&self, byte: usize) -> u32 {
+        self.line_starts.partition_point(|start| *start <= byte) as u32
+    }
+
+    /// The module pass for `head`, memoized. Alias chains resolve
+    /// through the same cache, so each distinct head walks the
+    /// module once no matter how many calls or layers name it.
+    /// The borrow never spans the recursion: the map is read,
+    /// released, then written.
+    fn bindings_for(&self, head: &str, stack: &mut Vec<String>) -> Vec<FileScopeBinding> {
+        if let Some(hit) = self.bindings.borrow().get(head) {
+            return hit.clone();
+        }
+        let mut built = Vec::new();
+        let mut cursor = self.root.walk();
+        for child in self.root.children(&mut cursor) {
+            // An ASCII statement naming neither the head nor a star
+            // binds nothing the head could mean — but only for
+            // ASCII heads: normalization is invisible here, so any
+            // statement could rebind a non-ASCII head. Non-ASCII
+            // text always walks for the same reason.
+            let text = &self.source[child.byte_range()];
+            if head.is_ascii() && text.is_ascii() && !text.contains(head) && !text.contains('*') {
+                continue;
+            }
+            TreeSitterAnalyzer::python_file_scope_module_child(
+                self, child, head, &mut built, stack,
+            );
+        }
+        self.bindings
+            .borrow_mut()
+            .insert(head.to_string(), built.clone());
+        built
+    }
+
+    /// Resolve one file-scope head at a call byte: the single
+    /// unconditional top-level binding established before the call,
+    /// with exactly one distinct target. `stack` guards alias
+    /// cycles. `None` is fail closed: conditional, conflicting,
+    /// deleted, rebound, shadowed, or unbound heads file no row —
+    /// as do heads in files the parser flagged. Identifier
+    /// normalization (NFKC) is tree-sitter's blind spot: every
+    /// binding-position compare fails a byte-unequal pair with a
+    /// non-ASCII side closed instead.
+    fn target_at(
+        &self,
+        head: &str,
+        call_byte: usize,
+        stack: &mut Vec<String>,
+    ) -> Option<FileScopeTarget> {
+        if !Self::plain_head(head) || self.root.has_error() {
+            return None;
+        }
+        // The call must not sit under a decorator (R4's subtree), a
+        // function (claimed rows, or the lasting default/annotation
+        // gap), or a nearer binder.
+        if !TreeSitterAnalyzer::python_file_scope_site_clear(self, head, call_byte) {
+            return None;
+        }
+        // A `global` write in any function poisons the module binding
+        // no matter where the call stands: a non-ASCII global could
+        // name any head through NFKC, and an ASCII one could still
+        // normalize onto a non-ASCII head. The set check alone does
+        // not cover this: a global inside the head's own def meets
+        // an exact name match first, and the def arm never looks
+        // inside.
+        if self.globals.contains(head)
+            || self.global_nonascii
+            || (!self.globals.is_empty() && !head.is_ascii())
+        {
+            return None;
+        }
+        let bindings = self.bindings_for(head, stack);
+        // Merge by distinct target: identical imports merge when at
+        // least one unconditional copy precedes the call;
+        // defined names count every write, so a repeat shadows.
+        let mut groups: FileScopeGroups = Vec::new();
+        for binding in &bindings {
+            let (end, target, unconditional) = match binding {
+                FileScopeBinding::Clean {
+                    end,
+                    target,
+                    unconditional,
+                } => (*end, target.clone(), *unconditional),
+                FileScopeBinding::Dirty => return None,
+            };
+            let key = target.distinct_key();
+            match groups.iter_mut().find(|(known, _)| *known == key) {
+                Some((_, binds)) => binds.push((end, target, unconditional)),
+                None => groups.push((key, vec![(end, target, unconditional)])),
+            }
+        }
+        if groups.len() != 1 {
+            return None;
+        }
+        let (_, binds) = groups.into_iter().next().unwrap();
+        let (_, target, _) = binds.first().unwrap().clone();
+        if target.is_import() {
+            if !binds
+                .iter()
+                .any(|(end, _, unconditional)| *unconditional && *end < call_byte)
+            {
+                return None;
+            }
+        } else if binds.len() != 1 || binds[0].0 >= call_byte {
+            // Established after the call (`class C: C()`), or
+            // shadowed by a repeat: both miss here.
+            return None;
+        }
+        Some(target)
+    }
+
+    /// A bare head the row rules accept: one identifier, never
+    /// dotted. Comparisons never normalize, so any byte-unequal
+    /// pair with a non-ASCII side fails closed at every binding
+    /// position instead. Dotted heads file member rows, never
+    /// bare ones.
+    fn plain_head(head: &str) -> bool {
+        !head.is_empty() && head.chars().all(|c| c.is_alphanumeric() || c == '_')
+    }
+
+    /// What a file-scope call head provably means at its call byte:
+    /// the (member, receiver, marker) row contents, with the
+    /// receiver carrying no `module:` prefix. The marker tells the
+    /// lookup a construction claim (`file:class`) from a plain read.
+    fn row_at(&self, head: &str, call_byte: usize) -> Option<(String, String, &'static str)> {
+        let target = self.target_at(head, call_byte, &mut Vec::new())?;
+        let marker = target.marker();
+        match target {
+            FileScopeTarget::Def => Some((head.to_string(), self.module.clone(), marker)),
+            FileScopeTarget::Class(name) => Some((
+                "__init__".to_string(),
+                format!("{}.{}", self.module, name),
+                marker,
+            )),
+            // A module object is never callable: the only sound reading
+            // of a bare module call is a bug, so it files nothing.
+            FileScopeTarget::ImportModule(_) => None,
+            FileScopeTarget::FromImport { source, leaf } => Some((leaf, source, marker)),
+        }
+    }
+
+    /// The stripped receiver for a file-scope member site whose
+    /// receiver still spells `module:`-prefixed: the suffix the file-scope
+    /// path of the bare receiver head equals. Chained receivers keep
+    /// their row (a bare-head proof says nothing about the chain),
+    /// as does anything the file-scope scan leaves unproved.
+    fn strip_at(&self, raw: &RawDispatchSite) -> Option<(String, &'static str)> {
+        let suffix = raw.receiver_type.as_deref()?.strip_prefix("module:")?;
+        let head = raw.receiver_expr.as_deref()?;
+        if head.contains('.') {
+            return None;
+        }
+        let target = self.target_at(head, raw.byte_start, &mut Vec::new())?;
+        let path = target.path(&self.module);
+        (path == suffix).then(|| (path, target.marker()))
+    }
+}
+
+/// One firing veto on a called alias head, in rule order. Empty
+/// means the alias proves: keep the written call, add the class
+/// spelling and the initializer edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PythonAliasVeto {
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    N1,
+    B2,
+    N2,
+    SuiteReject,
+    ErrorFile,
+    Counter,
+    UseSite,
+    NoCapture,
+}
+
+/// What the base-chain walk proves: the qualified class, a
+/// deferral to R3 (several definitions), or the firing check.
+enum PythonChainProof {
+    Proven(String),
+    Abstain,
+    VetoN1,
+    VetoB2,
+}
+
+/// Shared inputs of the base-chain walk, bundled for the arity lint.
+struct PythonChainCtx<'a> {
+    built: &'a PythonCallScopes,
+    root: tree_sitter::Node<'a>,
+    source: &'a str,
+    cap_at: usize,
+}
+
+/// A captured alias: the assignment, the bare-identifier
+/// right-hand spelling when it has one, the capturing scope
+/// body, whether that body is the module, and the capture byte.
+struct PythonCapture<'a> {
+    assign: tree_sitter::Node<'a>,
+    rhs: Option<String>,
+    scope_body: tree_sitter::Node<'a>,
+    is_module: bool,
+    cap_at: usize,
+}
 impl TreeSitterAnalyzer {
     pub fn new() -> Result<Self> {
         // Initialize C parser and queries
@@ -2063,6 +2678,8 @@ impl TreeSitterAnalyzer {
                 globals: Vec::new(),
                 includes: Vec::new(),
                 base_classes: Vec::new(),
+                python_reexports: Vec::new(),
+                python_class_attrs: Vec::new(),
             });
         }
 
@@ -2093,6 +2710,8 @@ impl TreeSitterAnalyzer {
             mut unresolved_edges,
             globals,
             base_classes,
+            python_reexports,
+            python_class_attrs,
             // The field-expression walk fills this, not extraction.
             data_accesses: _,
             includes,
@@ -2145,17 +2764,31 @@ impl TreeSitterAnalyzer {
 
         // Call relationships are now embedded in function/macro JSON columns
 
-        // Field reads/writes need their own walk (C, C++, Rust, and Zig):
-        // the call-query extraction visits only call contexts, never
-        // assignments.
-        // Headers read as C++ take the C++ path.
+        // Field reads/writes need their own walk (C, C++, Rust, Python,
+        // and Zig): the call-query extraction visits only call contexts,
+        // never assignments.
+        // Headers read as C++ under `headers_as_cpp` take the C++ path.
         let data_accesses = if language == Language::C
             || language == Language::Cpp
             || language == Language::Rust
+            || language == Language::Python
             || language == Language::Zig
         {
             let mut raw = Self::collect_data_accesses(tree.root_node(), source_code, language);
-            Self::type_containers(tree.root_node(), source_code, &mut raw, language);
+            // The file's path for Python containers, so a `self`
+            // files under the same qualified spelling call edges use.
+            let python_file = if language == Language::Python {
+                Some(self.make_relative_path(file_path, source_root))
+            } else {
+                None
+            };
+            Self::type_containers(
+                tree.root_node(),
+                source_code,
+                &mut raw,
+                language,
+                python_file.as_deref(),
+            );
             self.attribute_data_accesses(raw, &functions, file_path, git_hash, source_root)
         } else {
             Vec::new()
@@ -2173,6 +2806,8 @@ impl TreeSitterAnalyzer {
             globals,
             includes,
             base_classes,
+            python_reexports,
+            python_class_attrs,
         })
     }
 
@@ -2662,12 +3297,24 @@ impl TreeSitterAnalyzer {
         language: Language,
     ) -> Result<FileAnalysis> {
         // Single pass: extract all calls once and map them to functions by byte ranges
-        let extraction = Self::extract_all_calls_optimized(
+        let mut extraction = Self::extract_all_calls_optimized(
             self.get_queries(language),
             tree,
             source_code,
             language,
         )?;
+        if language == Language::Python {
+            // Receiver typing before attribution: a typed receiver becomes
+            // a tagged edge beside the function, not a dispatch row.
+            let relative = self.make_relative_path(file_path, source_root);
+            let scopes = Self::type_python_receivers(
+                tree.root_node(),
+                source_code,
+                Some(&relative),
+                &mut extraction.member_sites,
+            );
+            extraction.python_scopes = Some(scopes);
+        }
 
         // Create extraction context
         let ctx = ExtractionContext {
@@ -2792,6 +3439,19 @@ impl TreeSitterAnalyzer {
                 file_path,
                 git_hash,
                 source_root,
+                language,
+            ),
+            python_reexports: Self::python_reexports(
+                tree.root_node(),
+                source_code,
+                &self.make_relative_path(file_path, source_root),
+                git_hash,
+            ),
+            python_class_attrs: Self::python_class_attrs(
+                tree.root_node(),
+                source_code,
+                &self.make_relative_path(file_path, source_root),
+                git_hash,
                 language,
             ),
         })
@@ -4056,7 +4716,12 @@ impl TreeSitterAnalyzer {
         out: &mut Vec<RawDataAccess>,
     ) {
         let in_unevaluated = in_unevaluated || Self::is_unevaluated_operand(node, source, language);
-        if node.kind() == "field_expression" && !in_unevaluated {
+        // Python member access is `attribute`, not `field_expression`.
+        // The C `attribute` of the same spelling never matches: that
+        // arm runs on Python only.
+        let is_access_node = node.kind() == "field_expression"
+            || (language == Language::Python && node.kind() == "attribute");
+        if is_access_node && !in_unevaluated {
             if let Some(raw) = Self::classify_data_access(node, source, language) {
                 out.push(raw);
             }
@@ -4101,10 +4766,11 @@ impl TreeSitterAnalyzer {
         source: &str,
         language: Language,
     ) -> Option<RawDataAccess> {
-        // Zig names the member `member`; every other walked language
-        // names it `field`.
+        // Zig names the member `member` and Python names it
+        // `attribute`; every other walked language names it `field`.
         let field_node = match language {
             Language::Zig => node.child_by_field_name("member")?,
+            Language::Python => node.child_by_field_name("attribute")?,
             _ => node.child_by_field_name("field")?,
         };
         // A qualified name files under its leaf: `d.D::m` names `m`,
@@ -4154,21 +4820,60 @@ impl TreeSitterAnalyzer {
                 // `@"error"`), matching the types-table side.
                 (field_node, source[field_node.byte_range()].to_string())
             }
+            Language::Python => {
+                // A call head is a call, not data: `self.cb(1)` runs
+                // the method, and the call chain logs it. A decorator's
+                // top expression is applied as a call the same way, so
+                // it files nothing; anything deeper (`pkg.mod` under
+                // `@pkg.mod.deco`) still files its row. An annotation
+                // names a type, not data: anything under a `type` node
+                // files nothing.
+                if Self::is_python_call_head(node)
+                    || Self::is_python_decorator_head(node)
+                    || Self::is_python_type_position(node)
+                {
+                    return None;
+                }
+                (field_node, source[field_node.byte_range()].to_string())
+            }
             _ => (field_node, source[field_node.byte_range()].to_string()),
         };
         if name.is_empty() {
             return None;
         }
-        // Rust names the operand `value`, Zig `object`; C and C++ name
-        // it `argument`.
+        // Rust names the operand `value`, Zig `object`; Python names it
+        // `object`; C and C++ name it `argument`.
         let operand = match language {
             Language::Rust => "value",
-            Language::Zig => "object",
+            Language::Zig | Language::Python => "object",
             _ => "argument",
         };
         let argument = node.child_by_field_name(operand)?;
-        let access = Self::classify_data_position(node, source);
+        // Tree-sitter binds a leading `*` to the first name of the chain
+        // (`[*a.x]` parses with a `list_splat` object), so read through
+        // the splat to the inner expression: `*a.x` files as `a.x`
+        // wherever that shape appears.
+        let argument = if language == Language::Python && argument.kind() == "list_splat" {
+            argument.named_child(0)?
+        } else {
+            argument
+        };
+        let access = if language == Language::Python {
+            Self::classify_python_position(node)?
+        } else {
+            Self::classify_data_position(node, source)
+        };
         let mut receiver = collapse_whitespace(&source[argument.byte_range()]);
+        // Tree-sitter binds a leading `*` to the first name of a longer
+        // chain, so the object text of `*a.b.c` keeps its star: shed it
+        // and the row files as the chain it stars, typed through its
+        // base like any other chain. Python only — no other walked
+        // language stars a receiver.
+        if language == Language::Python {
+            receiver = receiver
+                .trim_start_matches(|c: char| c == '*' || c.is_whitespace())
+                .to_string();
+        }
         if receiver.chars().count() > 120 {
             receiver = format!("{}...", receiver.chars().take(120).collect::<String>());
         }
@@ -4415,6 +5120,171 @@ impl TreeSitterAnalyzer {
         }
     }
 
+    /// Whether this Python `attribute` node is the function a call runs:
+    /// `self.cb(1)` names the method the chain logs, not data. A
+    /// parenthesized head calls all the same: `(self.cb)(1)`.
+    fn is_python_call_head(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "parenthesized_expression" {
+                current = parent;
+                continue;
+            }
+            return parent.kind() == "call"
+                && parent
+                    .child_by_field_name("function")
+                    .is_some_and(|head| head == current);
+        }
+        false
+    }
+
+    /// Whether this Python `attribute` node is a decorator's top
+    /// expression: `@pkg.mod.deco` applies `deco` as a call, so the top
+    /// files nothing; anything deeper (`pkg.mod`) still files its row.
+    fn is_python_decorator_head(node: tree_sitter::Node) -> bool {
+        node.parent()
+            .is_some_and(|parent| parent.kind() == "decorator")
+    }
+
+    /// Whether this Python `attribute` node sits inside an annotation:
+    /// `p: mod.Foo`, `-> typing.Optional[int]`, and `type X = a.B` all
+    /// wrap the annotation in a `type` node, and a type names no data.
+    /// A `type` node under a misread alias is not one (see below).
+    fn is_python_type_position(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            if parent.kind() == "type" && !Self::is_misparsed_alias_type(parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Whether a `type` node belongs to a `type X = ...` alias the
+    /// grammar misread: a real alias names a plain identifier — or a
+    /// generic one (`type X[T] = ...`) — on the left, while
+    /// `type(self).f = v` parses with an attribute left. The misparse
+    /// is a real assignment of a real value: neither side names a type.
+    fn is_misparsed_alias_type(type_node: tree_sitter::Node) -> bool {
+        let Some(alias) = type_node.parent() else {
+            return false;
+        };
+        if alias.kind() != "type_alias_statement" {
+            return false;
+        }
+        alias.child_by_field_name("left").is_some_and(|left| {
+            if left.kind() != "type" {
+                return true;
+            }
+            let Some(inner) = left.named_child(0) else {
+                return false;
+            };
+            if inner.kind() == "identifier" {
+                return false;
+            }
+            if inner.kind() == "generic_type"
+                && inner
+                    .named_child(0)
+                    .is_some_and(|head| head.kind() == "identifier")
+            {
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Read, write, or nothing for one Python `attribute` node: the
+    /// node's position in its statement decides. Target position climbs
+    /// through anything that only groups targets — pattern containers
+    /// (`pattern_list`, `tuple_pattern`, `list_pattern`,
+    /// `list_splat_pattern`), plain groups (`tuple`, `list`,
+    /// `expression_list`), splats (`list_splat`), parentheses, and the
+    /// `type` nodes of a misread alias — and the boundary node then
+    /// decides: a target boundary writes, a value boundary reads.
+    /// Anything else — a subscript, a call argument, the object of a
+    /// longer chain — reads. A bare `a.b.c: T` files nothing: the
+    /// annotation assigns nothing, so the valueless left is not a write
+    /// either.
+    fn classify_python_position(node: tree_sitter::Node) -> Option<AccessKind> {
+        let mut current = node;
+        loop {
+            let parent = current.parent()?;
+            match parent.kind() {
+                "parenthesized_expression"
+                | "pattern_list"
+                | "tuple_pattern"
+                | "list_pattern"
+                | "list_splat_pattern"
+                | "tuple"
+                | "list"
+                | "expression_list"
+                | "list_splat"
+                | "type" => {
+                    current = parent;
+                }
+                // `del self.z` deletes `z`: a write. Deleting an entry
+                // reads the container instead (`del d[k]` reads `d`),
+                // exactly as storing one does.
+                "delete_statement" => return Some(AccessKind::Write),
+                // `with open(p) as self.fh` binds `fh`: a write.
+                "as_pattern_target" => return Some(AccessKind::Write),
+                // `a.x = v` and `a.x = b.y = v` write their lefts; a
+                // bare `a.b.c: T` assigns nothing and files nothing.
+                "assignment" => {
+                    return match (
+                        parent
+                            .child_by_field_name("left")
+                            .is_some_and(|left| left == current),
+                        parent.child_by_field_name("right").is_some(),
+                    ) {
+                        (true, true) => Some(AccessKind::Write),
+                        (true, false) => None,
+                        (false, _) => Some(AccessKind::Read),
+                    };
+                }
+                // `self.x += 1` writes `x` once: the compound form
+                // assigns its left exactly like the plain form does.
+                "augmented_assignment" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                // `for self.i in ...` binds `i`: a write, and so does a
+                // comprehension target (`[y for a.b in z]`).
+                "for_statement" | "for_in_clause" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                // A misread `type(self).f = v` assigns its left like an
+                // assignment does; a real alias never reaches here (its
+                // left is an identifier and its right stays a type).
+                "type_alias_statement" => {
+                    return if parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left == current)
+                    {
+                        Some(AccessKind::Write)
+                    } else {
+                        Some(AccessKind::Read)
+                    };
+                }
+                _ => return Some(AccessKind::Read),
+            }
+        }
+    }
+
     /// Attribute collected data accesses to their functions: the
     /// innermost function whose line range holds the site, `""` at
     /// file scope (static initializers) and inside macro bodies the
@@ -4473,6 +5343,7 @@ impl TreeSitterAnalyzer {
         source: &str,
         sites: &mut [RawDataAccess],
         language: Language,
+        python_file: Option<&str>,
     ) {
         if sites.is_empty() {
             return;
@@ -4480,6 +5351,11 @@ impl TreeSitterAnalyzer {
 
         let file_scope = if language == Language::Zig {
             Self::zig_file_scope_types(root, source)
+        } else if language == Language::Python {
+            // Module-level names type nothing: a module name rebinds
+            // freely and its provenance is an import, so every
+            // module-level receiver stays untyped.
+            HashMap::new()
         } else {
             Self::declared_types_in(root, source, true)
         };
@@ -4487,6 +5363,8 @@ impl TreeSitterAnalyzer {
         let mut scopes: Vec<AccessScope> = Vec::new();
         if language == Language::Rust {
             Self::rust_access_scopes(root, source, &mut scopes);
+        } else if language == Language::Python {
+            Self::python_access_scopes(root, source, &mut scopes, python_file);
         } else if language == Language::Zig {
             Self::zig_access_scopes(root, source, &mut scopes);
         } else {
@@ -4529,10 +5407,11 @@ impl TreeSitterAnalyzer {
             };
 
             // A site belongs to its narrowest enclosing function: Rust
-            // nests functions and impls inside functions. C, C++, and
-            // Zig keep the first enclosing scope so their rows stay as
-            // they are.
-            let scope = if language == Language::Rust {
+            // nests functions and impls inside functions, and Python
+            // nests functions in functions and classes. C, C++, and Zig
+            // keep the first enclosing scope so their rows stay as they
+            // are.
+            let scope = if language == Language::Rust || language == Language::Python {
                 scopes
                     .iter()
                     .filter(|(start, end, _, _)| {
@@ -4632,6 +5511,351 @@ impl TreeSitterAnalyzer {
             true
         };
         preorder_prune(root, &mut visit);
+    }
+
+    /// One scope per Python function: the parameters and annotated
+    /// locals the body declares, with the first parameter bound to the
+    /// enclosing class in call-edge spelling (`pkg.mod.C`, with
+    /// `<locals>` for classes defined in functions). The scope covers
+    /// the body block alone: defaults and decorators evaluate in the
+    /// enclosing scope, so they must not see it. A site belongs to its
+    /// narrowest enclosing function: methods nest in classes, and
+    /// functions nest in functions.
+    fn python_access_scopes(
+        root: tree_sitter::Node,
+        source: &str,
+        scopes: &mut Vec<AccessScope>,
+        file: Option<&str>,
+    ) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "function_definition" {
+                return true;
+            }
+            let declared = Self::python_declared_types_in(node, source, file);
+            // No body node: fall back to the function span. Valid code
+            // always has a block.
+            let (start, end) = node
+                .child_by_field_name("body")
+                .map(|block| (block.start_byte(), block.end_byte()))
+                .unwrap_or((node.start_byte(), node.end_byte()));
+            scopes.push((start, end, declared, None));
+            true
+        };
+        preorder_prune(root, &mut visit);
+    }
+
+    /// One declaration into a scope map: a name declared twice with
+    /// different types says nothing about which one a use refers to,
+    /// so the conflict sticks — a third declaration never revives it.
+    fn insert_declared(typed: &mut HashMap<String, Option<String>>, name: String, ty: String) {
+        if name.is_empty() {
+            return;
+        }
+        match typed.get(&name) {
+            Some(Some(known)) if *known != ty => {
+                typed.insert(name, None);
+            }
+            Some(_) => {}
+            None => {
+                typed.insert(name, Some(ty));
+            }
+        }
+    }
+
+    /// The parameter and annotated-local types one Python function
+    /// declares, in one map over the body block. Only annotations
+    /// state types: an unannotated parameter or local binds nothing.
+    /// `*args` and `**kwargs` bind nothing even when annotated — the
+    /// annotation describes the packed items, not the tuple. `self` names the
+    /// enclosing class, and so does the first parameter of a classmethod
+    /// whatever its spelling; a staticmethod's first parameter is an
+    /// ordinary parameter, and any other spelling in a plain method
+    /// (`this`, `s`) binds nothing. A `self` in a function nested in a
+    /// function is not the instance and binds nothing either.
+    fn python_declared_types_in(
+        node: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+    ) -> HashMap<String, Option<String>> {
+        // Whether this function is a method: a class between the
+        // function and the module means the first parameter is the
+        // instance. Decorated definitions are transparent; crossing a
+        // function boundary means a nested function. The spelling comes
+        // from the same qualifier call edges use, so a class defined
+        // in a function carries its `<locals>` path.
+        let mut is_method = false;
+        let mut current = node;
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                "decorated_definition" => {}
+                "class_definition" => {
+                    is_method = true;
+                }
+                "function_definition" | "module" => break,
+                _ => {}
+            }
+            current = parent;
+        }
+        let class_name = if is_method {
+            file.and_then(|file| Self::python_owner_qualifier(node, source, file))
+        } else {
+            None
+        };
+
+        // `staticmethod`/`classmethod`, by their plain or dotted
+        // spelling. A called decorator (`@staticmethod()`) is not one.
+        let mut is_static = false;
+        let mut is_classmethod = false;
+        if let Some(decorated) = node
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+        {
+            let mut cursor = decorated.walk();
+            for child in decorated.children(&mut cursor) {
+                if child.kind() != "decorator" {
+                    continue;
+                }
+                let text = source[child.byte_range()]
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim();
+                if text == "staticmethod" || text.ends_with(".staticmethod") {
+                    is_static = true;
+                }
+                if text == "classmethod" || text.ends_with(".classmethod") {
+                    is_classmethod = true;
+                }
+            }
+        }
+
+        let mut typed: HashMap<String, Option<String>> = HashMap::new();
+        let mut first_name: Option<String> = None;
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            let mut first = true;
+            let mut cursor = parameters.walk();
+            for child in parameters.named_children(&mut cursor) {
+                // An annotated splat still binds nothing; it still uses up
+                // the first-parameter slot.
+                let splat =
+                    matches!(
+                        child.kind(),
+                        "list_splat_pattern" | "dictionary_splat_pattern"
+                    ) || (matches!(child.kind(), "typed_parameter" | "typed_default_parameter")
+                        && child.named_child(0).is_some_and(|inner| {
+                            matches!(
+                                inner.kind(),
+                                "list_splat_pattern" | "dictionary_splat_pattern"
+                            )
+                        }));
+                let name_node = match child.kind() {
+                    "identifier" => Some(child),
+                    "default_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("name")
+                    }
+                    "typed_parameter" => child.named_child(0),
+                    _ => None,
+                };
+                let name = name_node
+                    .filter(|name| name.kind() == "identifier")
+                    .map(|name| source[name.byte_range()].to_string());
+                if first {
+                    first_name = if splat { None } else { name.clone() };
+                    first = false;
+                }
+                if splat {
+                    continue;
+                }
+                let Some(name) = name else { continue };
+                let type_node = match child.kind() {
+                    "typed_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("type")
+                    }
+                    _ => None,
+                };
+                if let Some(type_node) = type_node {
+                    if let Some(ty) = Self::python_type_name(type_node, source) {
+                        Self::insert_declared(&mut typed, name, ty);
+                    }
+                }
+            }
+        }
+
+        // The instance (or the class) needs no annotation: `self`, and
+        // a classmethod's first parameter, name the enclosing class. An
+        // explicit annotation still wins.
+        match (class_name, first_name) {
+            (Some(class), Some(first))
+                if is_method && !is_static && (is_classmethod || first == "self") =>
+            {
+                typed.entry(first).or_insert(Some(class));
+            }
+            _ => {}
+        }
+
+        // Annotated locals (`x: Foo = ...`) join the parameters in the
+        // body-block scope, never into a nested function or class:
+        // those have their own scopes.
+        let mut visit = |site: tree_sitter::Node| -> bool {
+            if matches!(
+                site.kind(),
+                "function_definition" | "class_definition" | "lambda"
+            ) {
+                return false;
+            }
+            if site.kind() == "assignment" {
+                if let (Some(left), Some(type_node)) = (
+                    site.child_by_field_name("left"),
+                    site.child_by_field_name("type"),
+                ) {
+                    if left.kind() == "identifier" {
+                        if let Some(ty) = Self::python_type_name(type_node, source) {
+                            Self::insert_declared(
+                                &mut typed,
+                                source[left.byte_range()].to_string(),
+                                ty,
+                            );
+                        }
+                    }
+                }
+            }
+            true
+        };
+        if let Some(block) = node.child_by_field_name("body") {
+            preorder_prune(block, &mut visit);
+        }
+        typed
+    }
+
+    /// Whether an annotation head names `Optional`: bare or dotted,
+    /// so `Optional[X]`, `typing.Optional[X]`, and the `generic_type`
+    /// form all strip alike.
+    fn is_optional_name(node: tree_sitter::Node, source: &str) -> bool {
+        match node.kind() {
+            "identifier" => &source[node.byte_range()] == "Optional",
+            "attribute" => node
+                .child_by_field_name("attribute")
+                .is_some_and(|attr| &source[attr.byte_range()] == "Optional"),
+            _ => false,
+        }
+    }
+
+    /// The class an annotation names, if it names exactly one:
+    /// identifiers and dotted paths as written (`mod.Foo`), strings by
+    /// their contents when the contents name a plain or dotted path
+    /// (`"Bar"`), `Optional[X]` by `X` in every spelling (`Optional`,
+    /// `typing.Optional`, `X | None`). Every representation funnels
+    /// through one no-binding check, so quoted synonyms (`"Any"`) and
+    /// synonyms under `Optional` stay unknown exactly like their
+    /// unquoted forms. Anything else — other subscripts, other unions,
+    /// calls, operators — states no single type and gives nothing.
+    fn python_type_name(node: tree_sitter::Node, source: &str) -> Option<String> {
+        let name = Self::python_type_name_inner(node, source)?;
+        if is_python_synonym(&name) {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn python_type_name_inner(node: tree_sitter::Node, source: &str) -> Option<String> {
+        match node.kind() {
+            "type" => {
+                let inner = node.named_child(0)?;
+                Self::python_type_name_inner(inner, source)
+            }
+            "identifier" | "dotted_name" => Some(collapse_whitespace(&source[node.byte_range()])),
+            "attribute" => {
+                let object = node.child_by_field_name("object")?;
+                let field = node.child_by_field_name("attribute")?;
+                if field.kind() != "identifier" {
+                    return None;
+                }
+                let base = Self::python_type_name_inner(object, source)?;
+                Some(format!("{base}.{}", &source[field.byte_range()]))
+            }
+            "string" => {
+                let text = source[node.byte_range()].trim();
+                let unquoted = text
+                    .strip_prefix("\"\"\"")
+                    .and_then(|text| text.strip_suffix("\"\"\""))
+                    .or_else(|| {
+                        text.strip_prefix('"')
+                            .and_then(|text| text.strip_suffix('"'))
+                    })
+                    .or_else(|| {
+                        text.strip_prefix("'''")
+                            .and_then(|text| text.strip_suffix("'''"))
+                    })
+                    .or_else(|| {
+                        text.strip_prefix('\'')
+                            .and_then(|text| text.strip_suffix('\''))
+                    })?;
+                // A forward reference names a class: anything else
+                // (`"list[mod.Foo]"`) is not a single type.
+                if is_dotted_path(unquoted) {
+                    Some(unquoted.to_string())
+                } else {
+                    None
+                }
+            }
+            "subscript" => {
+                let value = node.child_by_field_name("value")?;
+                if !Self::is_optional_name(value, source) {
+                    return None;
+                }
+                let inner = node.child_by_field_name("subscript")?;
+                if inner.kind() == "tuple" {
+                    return None;
+                }
+                Self::python_type_name_inner(inner, source)
+            }
+            // A bare `Optional[X]` is a `generic_type`, not a
+            // subscript: the name rides beside a `type_parameter` list.
+            "generic_type" => {
+                let mut cursor = node.walk();
+                let mut children = node.named_children(&mut cursor);
+                let name = children.next()?;
+                if !Self::is_optional_name(name, source) {
+                    return None;
+                }
+                let args = children.next()?;
+                if children.next().is_some() || args.kind() != "type_parameter" {
+                    return None;
+                }
+                let mut cursor = args.walk();
+                let mut types = args.named_children(&mut cursor);
+                let single = types.next()?;
+                if types.next().is_some() {
+                    return None;
+                }
+                Self::python_type_name_inner(single, source)
+            }
+            // `X | None` is a `binary_operator`: the `None` side drops
+            // out and the other side decides. Any other union stays
+            // untyped.
+            "binary_operator" => {
+                let mut cursor = node.walk();
+                if !node
+                    .children(&mut cursor)
+                    .any(|child| !child.is_named() && &source[child.byte_range()] == "|")
+                {
+                    return None;
+                }
+                let left = node.child_by_field_name("left")?;
+                let right = node.child_by_field_name("right")?;
+                let is_none = |side: tree_sitter::Node| {
+                    side.kind() == "none" && &source[side.byte_range()] == "None"
+                };
+                if is_none(right) {
+                    Self::python_type_name_inner(left, source)
+                } else if is_none(left) {
+                    Self::python_type_name_inner(right, source)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Names declared at Zig file scope: identifier-left declarations
@@ -5146,6 +6370,10 @@ impl TreeSitterAnalyzer {
             Language::Cpp => Self::is_c_keyword(name) || Self::is_cpp_keyword(name),
             Language::Rust => Self::is_rust_keyword(name),
             Language::Zig => Self::is_zig_keyword(name),
+            // The Python filter is empty: hard keywords cannot parse as
+            // attribute names, and soft keywords (`match`, `case`,
+            // `type`) are legal attribute names (`obj.match` files).
+            Language::Python => false,
             _ => Self::is_c_keyword(name),
         }
     }
@@ -6041,6 +7269,32 @@ impl TreeSitterAnalyzer {
             _ => return None,
         };
         if !is_self || site.member.is_empty() {
+            return None;
+        }
+        Some(CallEdge::Tagged {
+            call: site.member.clone(),
+            owner: owner.to_string(),
+        })
+    }
+
+    /// A member call through a typed receiver as a tagged edge: the file
+    /// proves what the receiver is, so the member resolves against that
+    /// owner instead of every same-named member in the tree. `self` never
+    /// reaches here — the enclosing-owner edge above already took it —
+    /// and an untyped receiver keeps its dispatch row, which is what an
+    /// unresolved call still reports.
+    fn typed_python_edge(site: &RawDispatchSite) -> Option<CallEdge> {
+        let owner = site.receiver_type.as_deref()?;
+        if owner.is_empty() || site.member.is_empty() {
+            return None;
+        }
+        // Import bindings spell `module:`-prefixed paths; the stored
+        // owner is the path itself (`:` never occurs in a real
+        // qualified name). Stripping here — idempotent over
+        // helper-stripped values — also closes the attribute path,
+        // where `self.h = os` files `module:os` with no other strip.
+        let owner = owner.strip_prefix("module:").unwrap_or(owner);
+        if owner.is_empty() {
             return None;
         }
         Some(CallEdge::Tagged {
@@ -7726,6 +8980,12 @@ impl TreeSitterAnalyzer {
                     tagged.push(edge);
                     continue;
                 }
+                if ctx.language == Language::Python {
+                    if let Some(edge) = Self::typed_python_edge(raw) {
+                        tagged.push(edge);
+                        continue;
+                    }
+                }
                 dispatch_sites.push(raw.attribute(
                     &name,
                     &self.make_relative_path(ctx.file_path, ctx.source_root),
@@ -7785,13 +9045,179 @@ impl TreeSitterAnalyzer {
                 });
             }
 
-            let calls = Self::rewrite_self_calls(
+            let mut calls = Self::rewrite_self_calls(
                 ctx.language,
                 defined_at,
                 unique_calls,
                 ctx.source,
                 qualifier.as_deref(),
             );
+            // A construction names its class, not its initializer: where
+            // the name spells a visible class, the edge to `__init__`
+            // goes beside the bare one, qualified. A class from
+            // anywhere else resolves at query time through the
+            // imports, a shadowed head reads as its binding, and an
+            // unknown name resolves to nothing at all.
+            if ctx.language == Language::Python {
+                if let Some(scopes) = extraction.python_scopes.as_ref() {
+                    // `calls` holds one plain edge per claimed name for
+                    // Python, so each name's visible class decides which
+                    // name one more edge beside.
+                    for call in calls
+                        .iter()
+                        .filter_map(|edge| match edge {
+                            CallEdge::Plain(name) => Some(name.clone()),
+                            CallEdge::Tagged { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        // A non-ASCII head proves no constructor: the
+                        // name could normalize onto any spelling, so
+                        // no `__init__` edge goes beside the bare one —
+                        // in function bodies and module default values
+                        // alike.
+                        if !call.is_ascii() {
+                            continue;
+                        }
+                        let first = extraction
+                            .calls
+                            .partition_point(|(_, byte, _)| *byte < function_start_byte);
+                        // The function's own body scope: the widest
+                        // scope inside its span. A call site belongs to
+                        // a nested function where its narrowest scope
+                        // is narrower — the nested function's own pass
+                        // emits that edge.
+                        let body_span = scopes
+                            .scopes
+                            .iter()
+                            .filter(|(start, end, _, _)| {
+                                *start >= function_start_byte && *end <= function_end_byte
+                            })
+                            .max_by_key(|(start, end, _, _)| *end - *start)
+                            .map(|(start, end, _, _)| (*start, *end));
+                        let mut qualifieds: Vec<String> = Vec::new();
+                        for (_, byte, _) in extraction.calls[first..]
+                            .iter()
+                            .take_while(|(_, byte, _)| *byte < function_end_byte)
+                            .filter(|(head, _, _)| head == &call)
+                            .map(|(_, byte, _)| ((), *byte, ()))
+                        {
+                            let owner_span = scopes
+                                .scopes
+                                .iter()
+                                .filter(|(start, end, _, _)| byte >= *start && byte < *end)
+                                .min_by_key(|(start, end, _, _)| *end - *start)
+                                .map(|(start, end, _, _)| (*start, *end));
+                            // Unscoped sites (defaults, decorators) stay
+                            // with the defined function, the way the
+                            // claim pass attributes them.
+                            if owner_span.is_some() && owner_span != body_span {
+                                continue;
+                            }
+                            // A proven class alias files beside the
+                            // written call: the class spelling and its
+                            // initializer, before the bound-name path.
+                            if let Some((class, qualified)) = Self::python_proven_alias(
+                                scopes,
+                                ctx.tree.root_node(),
+                                ctx.source,
+                                byte,
+                                call.as_str(),
+                            ) {
+                                if !calls.iter().any(
+                                    |edge| matches!(edge, CallEdge::Plain(head) if head == &class),
+                                ) {
+                                    calls.push(CallEdge::Plain(class));
+                                }
+                                if !qualifieds.contains(&qualified) {
+                                    qualifieds.push(qualified);
+                                }
+                                continue;
+                            }
+                            if Self::python_name_bound(scopes, byte, call.as_str()) {
+                                // A kill-blocked but otherwise unproven
+                                // name still constructs through the site
+                                // resolver: a straight class past the kill
+                                // dominates it, anything else stays
+                                // unknown. Bound names keep their current
+                                // behavior — proven constructions file no
+                                // edge here.
+                                let holder = scopes
+                                    .scopes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, (start, end, _, _))| byte >= *start && byte < *end)
+                                    .min_by_key(|(_, (start, end, _, _))| *end - *start)
+                                    .map(|(idx, _)| idx);
+                                if let Some(idx) = holder {
+                                    let bound = scopes.scopes[idx].2.contains_key(call.as_str())
+                                        || scopes.flow.bindings.get(idx).is_some_and(|bound| {
+                                            bound.iter().any(|(at, known, _, _)| {
+                                                known == call.as_str() && *at <= byte
+                                            })
+                                        })
+                                        || scopes.globals.contains_key(call.as_str());
+                                    if !bound {
+                                        if let Some((qualified, origin)) = Self::python_site_resolve(
+                                            scopes,
+                                            ctx.tree.root_node(),
+                                            ctx.source,
+                                            byte,
+                                            call.as_str(),
+                                        ) {
+                                            // The resolver answers spellings,
+                                            // not just classes: an annotation
+                                            // alias proves nothing to
+                                            // construct. Only a recorded class
+                                            // files the edge — and only where
+                                            // the resolver's report says its
+                                            // value is a class, never an
+                                            // instance it was copied from.
+                                            // Unknown origins still file
+                                            // the edge.
+                                            let known =
+                                                scopes.scope_classes.values().any(|defined| {
+                                                    defined.values().any(|q| q == &qualified)
+                                                }) || scopes.body_classes.iter().any(
+                                                    |(_, _, defs)| {
+                                                        defs.iter()
+                                                            .any(|(_, q, _, _, _)| q == &qualified)
+                                                    },
+                                                );
+                                            let class_answered = origin
+                                                .is_none_or(|o| o == PythonValueOrigin::Class);
+                                            if known
+                                                && class_answered
+                                                && !qualifieds.contains(&qualified)
+                                            {
+                                                qualifieds.push(qualified);
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(qualified) = Self::python_class_lookup(
+                                &scopes.scopes,
+                                &scopes.scope_classes,
+                                &scopes.body_classes,
+                                byte,
+                                call.as_str(),
+                            ) {
+                                if !qualifieds.contains(&qualified) {
+                                    qualifieds.push(qualified);
+                                }
+                            }
+                        }
+                        for qualified in qualifieds {
+                            calls.push(CallEdge::Tagged {
+                                call: "__init__".to_string(),
+                                owner: qualified,
+                            });
+                        }
+                    }
+                }
+            }
             // Rewrite the head through aliases holding at this definition.
             let func_scope = Self::item_scope_ids(defined_at);
             let admitted = Self::effective_aliases(
@@ -7924,16 +9350,71 @@ impl TreeSitterAnalyzer {
 
         // Python module level and class bodies, C++ and Rust static
         // initializers: a dispatch that belongs to no function still happened.
+        // The file-scope facts build once per Python file and serve
+        // both loops below; other languages skip them entirely.
+        let file_scope = (ctx.language == Language::Python).then(|| {
+            let relative_path = self.make_relative_path(ctx.file_path, ctx.source_root);
+            let module = Self::python_module_of(&relative_path).join(".");
+            (
+                relative_path,
+                FileScopeFile::collect(ctx.tree.root_node(), ctx.source, module),
+            )
+        });
         for raw in extraction
             .member_sites
             .iter()
             .filter(|site| !covered_sites.contains(&site.byte_start))
         {
+            // A `module:`-prefixed receiver the file-scope rule
+            // proves strips to the proved path; anything else keeps
+            // its row byte-for-byte.
+            let mut raw = raw.clone();
+            if let Some((_, file)) = file_scope.as_ref() {
+                if let Some((stripped, marker)) = file.strip_at(&raw) {
+                    raw.receiver_type = Some(stripped);
+                    raw.target = Some(marker.to_string());
+                }
+            }
             dispatch_sites.push(raw.attribute(
                 "",
                 &self.make_relative_path(ctx.file_path, ctx.source_root),
                 ctx.git_hash,
             ));
+        }
+
+        // A bare call at Python file scope files a `module_bare`
+        // row where the file proves its head; anything else stays
+        // dropped.
+        if let Some((relative_path, file)) = file_scope.as_ref() {
+            for (head, byte_start, _) in &extraction.calls {
+                // One site is one row: the same byte never files twice
+                // even where the query captures it under two names.
+                if !covered_calls.insert(*byte_start) {
+                    continue;
+                }
+                let Some((member, receiver, marker)) = file.row_at(head, *byte_start) else {
+                    continue;
+                };
+                dispatch_sites.push(
+                    RawDispatchSite {
+                        member,
+                        receiver_expr: Some(head.clone()),
+                        receiver_type: Some(receiver),
+                        receiver_base_type: None,
+                        receiver_field: None,
+                        receiver_bound: None,
+                        arity: None,
+                        arg_texts: None,
+                        arg_types: None,
+                        receiver_form: None,
+                        kind: DispatchKind::ModuleBare,
+                        byte_start: *byte_start,
+                        line: file.line_of(*byte_start),
+                        target: Some(marker.to_string()),
+                    }
+                    .attribute("", relative_path, ctx.git_hash),
+                );
+            }
         }
 
         // A macro can open a function the query cannot match, and the body
@@ -8088,11 +9569,21 @@ impl TreeSitterAnalyzer {
         source_root: Option<&Path>,
         language: Language,
     ) -> Vec<BaseClass> {
-        if language != Language::Cpp {
+        if language != Language::Cpp && language != Language::Python {
             return Vec::new();
         }
         let relative_path = self.make_relative_path(file_path, source_root);
         let mut rows = Vec::new();
+        if language == Language::Python {
+            Self::python_base_classes(
+                tree.root_node(),
+                source,
+                &relative_path,
+                git_hash,
+                &mut rows,
+            );
+            return rows;
+        }
         let mut visit = |node: tree_sitter::Node| -> bool {
             if !matches!(node.kind(), "class_specifier" | "struct_specifier") {
                 return true;
@@ -8111,6 +9602,7 @@ impl TreeSitterAnalyzer {
                     continue;
                 }
                 let mut clause = child_node.walk();
+                let mut ordinal = 0i64;
                 for base in child_node.children(&mut clause) {
                     if !matches!(
                         base.kind(),
@@ -8126,15 +9618,508 @@ impl TreeSitterAnalyzer {
                     rows.push(BaseClass {
                         child: child.clone(),
                         base: spelling,
+                        ordinal: Some(ordinal),
                         file_path: relative_path.clone(),
                         git_file_hash: git_hash.to_string(),
                     });
+                    ordinal += 1;
                 }
             }
             true
         };
         preorder_prune(tree.root_node(), &mut visit);
         rows
+    }
+
+    /// One row per direct base of every Python class, in clause order:
+    /// positional superclass spellings as written (subscripts kept
+    /// whole, wrapped lists collapsed), each carrying its 0-based
+    /// ordinal so lookup can linearize. Keyword arguments and comments
+    /// are skipped (`metaclass=` and keywords are not bases, and a
+    /// `# note` inside the list is not a positional); dynamic
+    /// shapes (`*bases`, `**kw`, calls) file verbatim — their sigils
+    /// never match a class, so the walk reads them as gap markers.
+    /// A parenthesized base files verbatim too (precision gap, noted
+    /// for review: the parens make it unmatchable though runtime
+    /// unwraps it).
+    fn python_base_classes(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+        rows: &mut Vec<BaseClass>,
+    ) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "class_definition" {
+                return true;
+            }
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier")
+            else {
+                return true;
+            };
+            let Some(superclasses) = node.child_by_field_name("superclasses") else {
+                return true;
+            };
+            let qualifier =
+                Self::owner_qualifier(Language::Python, Some(node), source, relative_path);
+            let name = source[name.byte_range()].trim();
+            // Dot-joined, the way Python spells owners: `qualified_name`
+            // joins with `::`, which is C++'s separator, not ours.
+            let child =
+                qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}.{name}"));
+            let mut cursor = superclasses.walk();
+            let mut ordinal = 0i64;
+            for base in superclasses.named_children(&mut cursor) {
+                // Keywords are not bases; comments are named children
+                // too, and a `# note` inside the list must file nothing
+                // and shift no ordinal.
+                if base.kind() == "keyword_argument" || base.kind() == "comment" {
+                    continue;
+                }
+                let spelling = Self::one_line_type(&source[base.byte_range()]);
+                if spelling.is_empty() {
+                    continue;
+                }
+                rows.push(BaseClass {
+                    child: child.clone(),
+                    base: spelling,
+                    ordinal: Some(ordinal),
+                    file_path: relative_path.to_string(),
+                    git_file_hash: git_hash.to_string(),
+                });
+                ordinal += 1;
+            }
+            true
+        };
+        preorder_prune(root, &mut visit);
+    }
+
+    /// Package re-exports: what an `__init__.py` binds through
+    /// relative from-imports (`from .case import TestCase` inside
+    /// `unittest/__init__.py` records `unittest.TestCase ->
+    /// unittest.case.TestCase`). Only what the file proves:
+    /// relative from-imports only (an absolute `from other import
+    /// N` never chases — the spelled module resolves normally, and
+    /// records nothing here); `from . import sub` binds a module,
+    /// not a member, and records nothing; a star voids its
+    /// statement. One row per bound name, and only when every
+    /// binding of the name in the file names the same source: a
+    /// try/except pair naming two sources (or any def, class, or
+    /// other assignment of the name) poisons that name — other
+    /// names are unaffected. At least one binding must sit at
+    /// module top level outside any `if`/`try` (a
+    /// `TYPE_CHECKING`-only import never binds at runtime).
+    /// Function-local imports never count.
+    fn python_reexports(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+    ) -> Vec<PythonReexport> {
+        if !relative_path.ends_with("__init__.py") {
+            return Vec::new();
+        }
+        let module = Self::python_module_of(relative_path).join(".");
+        // Bound name -> (distinct sources, seen unconditional).
+        let mut bindings: PythonReexportBindings = HashMap::new();
+        let mut cursor = root.walk();
+        for child in root.named_children(&mut cursor) {
+            Self::reexport_visit(child, source, &module, true, &mut bindings);
+        }
+        let mut rows = Vec::new();
+        for (name, (sources, unconditional)) in bindings {
+            if sources.len() != 1 || !unconditional {
+                continue;
+            }
+            let (source_module, source_name) =
+                sources.into_iter().next().expect("checked singleton");
+            rows.push(PythonReexport {
+                module: module.clone(),
+                name,
+                source_module,
+                source_name,
+                file_path: relative_path.to_string(),
+                git_file_hash: git_hash.to_string(),
+            });
+        }
+        rows
+    }
+
+    /// One subtree of the re-export walk: `unconditional` holds
+    /// only for direct children of the module. Function and class
+    /// bodies prune (their imports bind locally, never the
+    /// package); everything else recurses conditional.
+    fn reexport_visit(
+        node: tree_sitter::Node,
+        source: &str,
+        module: &str,
+        unconditional: bool,
+        bindings: &mut PythonReexportBindings,
+    ) {
+        match node.kind() {
+            "import_from_statement" => {
+                Self::record_reexport_stmt(node, source, module, unconditional, bindings);
+            }
+            "function_definition" | "class_definition" | "lambda" => {}
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    Self::reexport_visit(child, source, module, false, bindings);
+                }
+            }
+        }
+    }
+
+    /// File one from-import statement's bindings: (bound local,
+    /// source member) pairs against the resolved source module.
+    /// Anything unresolvable voids the statement, never the file.
+    fn record_reexport_stmt(
+        stmt: tree_sitter::Node,
+        source: &str,
+        module: &str,
+        unconditional: bool,
+        bindings: &mut PythonReexportBindings,
+    ) {
+        let Some(module_name) = stmt.child_by_field_name("module_name") else {
+            // `from . import sub`: a module binding, not a member.
+            return;
+        };
+        let text = source[module_name.byte_range()].trim();
+        let level = text.len() - text.trim_start_matches('.').len();
+        if level == 0 {
+            // Absolute imports resolve through the spelled module
+            // itself; they never chase and record nothing here.
+            return;
+        }
+        let rest = text.trim_start_matches('.');
+        if rest.is_empty() {
+            return;
+        }
+        // This file is an `__init__.py`, so its module IS the
+        // package; deeper levels climb past it.
+        let mut package: Vec<&str> = module.split('.').collect();
+        if package.len() < level {
+            return;
+        }
+        package.truncate(package.len() - (level - 1));
+        let source_module = format!("{}.{rest}", package.join("."));
+        let module_id = module_name.id();
+        let mut cursor = stmt.walk();
+        let mut names: Vec<(String, String)> = Vec::new();
+        for child in stmt.children(&mut cursor) {
+            if child.id() == module_id {
+                continue;
+            }
+            match child.kind() {
+                "dotted_name" => {
+                    let name = source[child.byte_range()].trim().to_string();
+                    if !name.is_empty() && !name.contains('.') {
+                        names.push((name.clone(), name));
+                    }
+                }
+                "aliased_import" => {
+                    // No field names here (`dotted_name`, `as`,
+                    // `identifier`): the source is the first named
+                    // child, the bound local the last.
+                    let mut inner = child.walk();
+                    let named: Vec<tree_sitter::Node> = child.named_children(&mut inner).collect();
+                    let (source_node, local_node) = match named.as_slice() {
+                        [source, local] => (*source, *local),
+                        [single] => (*single, *single),
+                        _ => continue,
+                    };
+                    let name = source[source_node.byte_range()].trim().to_string();
+                    let alias = source[local_node.byte_range()].trim().to_string();
+                    if name.is_empty() || alias.is_empty() || name.contains('.') {
+                        continue;
+                    }
+                    names.push((alias, name));
+                }
+                "wildcard_import" => return,
+                _ => {}
+            }
+        }
+        for (local, name) in names {
+            let entry = bindings
+                .entry(local)
+                .or_insert_with(|| (HashSet::new(), false));
+            entry.0.insert((source_module.clone(), name));
+            entry.1 |= unconditional;
+        }
+    }
+
+    /// Class-body names bound by assignment rather than `def`
+    /// (`encode = codecs.charmap_encode`). One row per
+    /// (class, name): bare-name targets only (`self.x = ...`
+    /// binds the instance, not the class); bare annotations bind
+    /// nothing and file nothing; nested class names bind (a
+    /// shadowing nested class wins over an inherited `def` like
+    /// any assignment). The walk prunes nested function and
+    /// lambda bodies (locals) and nested class bodies (their own
+    /// class rows), but not decorators, defaults, or loop bodies:
+    /// those execute in class scope. Recording is inclusive —
+    /// conditionals count — since an extra name only ever turns
+    /// a resolution honest-Unresolved, never misproved. Residual:
+    /// `with ... as` bindings and `global`-redirected writes.
+    fn python_class_attrs(
+        root: tree_sitter::Node,
+        source: &str,
+        relative_path: &str,
+        git_hash: &str,
+        language: Language,
+    ) -> Vec<PythonClassAttr> {
+        if language != Language::Python {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.kind() != "class_definition" {
+                return true;
+            }
+            let Some(name) = node
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier")
+            else {
+                return true;
+            };
+            let qualifier =
+                Self::owner_qualifier(Language::Python, Some(node), source, relative_path);
+            let name = source[name.byte_range()].trim();
+            let child =
+                qualifier.map_or_else(|| name.to_string(), |owner| format!("{owner}.{name}"));
+            if let Some(body) = node.child_by_field_name("body") {
+                Self::record_class_body_attrs(
+                    body,
+                    source,
+                    &child,
+                    relative_path,
+                    git_hash,
+                    &mut rows,
+                );
+            }
+            true
+        };
+        preorder_prune(root, &mut visit);
+        rows
+    }
+
+    /// One class body (or any statement inside it): file the names
+    /// this scope binds into the class namespace.
+    fn push_class_attr(
+        rows: &mut Vec<PythonClassAttr>,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+        name: &str,
+    ) {
+        if !name.is_empty() {
+            rows.push(PythonClassAttr {
+                class_dotted: child.to_string(),
+                name: name.to_string(),
+                file_path: relative_path.to_string(),
+                git_file_hash: git_hash.to_string(),
+            });
+        }
+    }
+
+    /// One class body (or any statement inside it): file the names
+    /// this scope binds into the class namespace.
+    fn record_class_body_attrs(
+        node: tree_sitter::Node,
+        source: &str,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+        rows: &mut Vec<PythonClassAttr>,
+    ) {
+        // Fields are matched by id, never by kind: `left` names a
+        // field, and no node kind spells it.
+        let left_id =
+            |node: tree_sitter::Node| node.child_by_field_name("left").map(|left| left.id());
+        match node.kind() {
+            "function_definition" | "lambda" => {
+                // Bodies bind locals; decorators and defaults
+                // execute in class scope and may bind (walrus).
+                let body = node.child_by_field_name("body").map(|body| body.id());
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == body {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "class_definition" => {
+                // The nested name binds here; its body is its own
+                // class's row, but its decorators execute here.
+                if let Some(name) = node
+                    .child_by_field_name("name")
+                    .filter(|name| name.kind() == "identifier")
+                {
+                    Self::push_class_attr(
+                        rows,
+                        child,
+                        relative_path,
+                        git_hash,
+                        source[name.byte_range()].trim(),
+                    );
+                }
+                let skip = [
+                    node.child_by_field_name("name").map(|node| node.id()),
+                    node.child_by_field_name("superclasses")
+                        .map(|node| node.id()),
+                    node.child_by_field_name("body").map(|node| node.id()),
+                ];
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if skip.contains(&Some(kid.id())) {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "assignment" => {
+                // No `right` means a bare annotation (`x: int`),
+                // which binds nothing.
+                if node.child_by_field_name("right").is_none() {
+                    return;
+                }
+                let skip = left_id(node);
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::collect_target_names(left, source, rows, child, relative_path, git_hash);
+                }
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == skip {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "augmented_assignment" | "for_statement" => {
+                let skip = left_id(node);
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::collect_target_names(left, source, rows, child, relative_path, git_hash);
+                }
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    if Some(kid.id()) == skip {
+                        continue;
+                    }
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+            "named_expression" => {
+                // `y := 5`: the bound name is the first named
+                // child when it is an identifier; the value may
+                // bind more (nested walrus).
+                let mut cursor = node.walk();
+                let mut first = true;
+                for kid in node.named_children(&mut cursor) {
+                    if first && kid.kind() == "identifier" {
+                        Self::push_class_attr(
+                            rows,
+                            child,
+                            relative_path,
+                            git_hash,
+                            source[kid.byte_range()].trim(),
+                        );
+                    } else {
+                        Self::record_class_body_attrs(
+                            kid,
+                            source,
+                            child,
+                            relative_path,
+                            git_hash,
+                            rows,
+                        );
+                    }
+                    first = false;
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for kid in node.named_children(&mut cursor) {
+                    Self::record_class_body_attrs(
+                        kid,
+                        source,
+                        child,
+                        relative_path,
+                        git_hash,
+                        rows,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bare names a binding target binds: identifiers, straight
+    /// through tuples, lists, and splats. Anything else
+    /// (attributes, subscripts, calls) binds no class name.
+    /// Note: tree-sitter names tuple/list patterns by their
+    /// expression kinds here, so both spellings are accepted.
+    fn collect_target_names(
+        target: tree_sitter::Node,
+        source: &str,
+        rows: &mut Vec<PythonClassAttr>,
+        child: &str,
+        relative_path: &str,
+        git_hash: &str,
+    ) {
+        match target.kind() {
+            "identifier" => Self::push_class_attr(
+                rows,
+                child,
+                relative_path,
+                git_hash,
+                source[target.byte_range()].trim(),
+            ),
+            "tuple"
+            | "list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "pattern_list"
+            | "parenthesized_expression"
+            | "starred_expression"
+            | "list_splat_pattern"
+            | "list_splat" => {
+                let mut cursor = target.walk();
+                for kid in target.named_children(&mut cursor) {
+                    Self::collect_target_names(kid, source, rows, child, relative_path, git_hash);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn extract_types(
@@ -9872,6 +11857,9925 @@ impl TreeSitterAnalyzer {
         segments
     }
 
+    /// A name the file proves nothing about: an unprovable rebinding
+    /// discards whatever a provable one said before it. Sticky the way
+    /// `insert_declared` conflicts are: nothing later revives the name.
+    fn poison_declared(typed: &mut HashMap<String, Option<String>>, name: String) {
+        if !name.is_empty() {
+            typed.insert(name, None);
+        }
+    }
+
+    /// The type a right-hand side proves, if it proves one: a call to a
+    /// bare name proves its class only where the name is a class this
+    /// file defines and no binding shadows — a factory function spells
+    /// exactly like a constructor, and only the class table tells them
+    /// apart (`C(...)` is `C`; `make(...)` is nothing). The lookup
+    /// answers bound or unbound, not the type: `Some` — even around
+    /// `None` — is a shadowing binding, and only the outer `None`
+    /// falls through to the class table. A bare name reads whatever
+    /// the lookup proves about it; anything else —
+    /// attribute and subscript calls, literals, operators — proves
+    /// nothing.
+    fn python_value_type(
+        rhs: tree_sitter::Node,
+        source: &str,
+        lookup: &dyn Fn(&str) -> Option<Option<String>>,
+        classes: &dyn Fn(&str) -> Option<String>,
+        in_function: bool,
+    ) -> Option<String> {
+        match rhs.kind() {
+            "call" => {
+                let head = rhs.child_by_field_name("function")?;
+                if head.kind() != "identifier" {
+                    return None;
+                }
+                let name = source[head.byte_range()].trim();
+                // A non-ASCII head read where a function proves it
+                // proves nothing; module scope keeps the legacy rows.
+                if (in_function && !name.is_ascii())
+                    || !is_plain_name(name)
+                    || lookup(name).is_some()
+                {
+                    return None;
+                }
+                classes(name)
+            }
+            "identifier" => {
+                let name = source[rhs.byte_range()].trim();
+                if in_function && !name.is_ascii() {
+                    return None;
+                }
+                lookup(name).flatten()
+            }
+            _ => None,
+        }
+    }
+
+    /// One file's call-receiver facts: the function scopes, the module
+    /// bindings, the class table, and the constructor-proved attribute
+    /// types. Module level binds only the module block's direct
+    /// statements: a name bound under an `if` or a `try` is conditional,
+    /// and conditional is uncertain. A `global` write in any function
+    /// poisons the module binding the same way: the call may rebind it
+    /// before any site after it runs.
+    fn python_call_scopes(
+        root: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+    ) -> PythonCallScopes {
+        let mut built = PythonCallScopes::default();
+        Self::python_access_scopes(root, source, &mut built.scopes, file);
+
+        // Class names collect before any body reads them, in the scope
+        // that sees them, so a constructor in an earlier class still
+        // proves through a class defined later.
+        let mut names = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "class_definition" {
+                Self::python_record_class(
+                    node,
+                    source,
+                    file,
+                    &built.scopes,
+                    &mut built.scope_classes,
+                    &mut built.body_classes,
+                );
+            }
+            true
+        };
+        preorder_prune(root, &mut names);
+
+        let mut cursor = root.walk();
+        let top: Vec<tree_sitter::Node> = root.children(&mut cursor).collect();
+        for stmt in top {
+            match stmt.kind() {
+                "class_definition" => {
+                    // Walruses in the bases run before the class binds
+                    // its name: poison them first, the way visited ones
+                    // are poisoned, so the class win lands on top. A
+                    // same-name walrus is dead the moment the class
+                    // binds — poisoning it would only divert later
+                    // reads past the class table — so it stays out.
+                    let defined = stmt
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(&mut built.globals, name);
+                    }
+                    Self::python_module_class_win(
+                        stmt,
+                        source,
+                        file,
+                        &PythonClassScopes {
+                            scopes: &built.scopes,
+                            scope_classes: &built.scope_classes,
+                            body_classes: &built.body_classes,
+                            globals: None,
+                        },
+                        &mut built.globals,
+                        &mut built.class_bases,
+                    );
+                }
+                // A function definition rebinds its name to something
+                // no call can prove: a later `def C` shadows an
+                // earlier `class C`, so the class table must not read
+                // through it. Walruses in the defaults bind at module
+                // scope: poison them the way visited ones are.
+                "function_definition" => {
+                    if let Some(name_node) = stmt.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            Self::poison_declared(
+                                &mut built.globals,
+                                source[name_node.byte_range()].trim().to_string(),
+                            );
+                        }
+                    }
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(&mut built.globals, name);
+                    }
+                }
+                "decorated_definition" => {
+                    // Walruses in the decorators and the headers bind
+                    // at module scope: poison them the way visited ones
+                    // are. The helper skips the definition body. A
+                    // same-name walrus dies when the definition binds,
+                    // so it stays out the way the plain arms' do.
+                    let defined = stmt
+                        .child_by_field_name("definition")
+                        .and_then(|definition| definition.child_by_field_name("name"))
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(&mut built.globals, name);
+                    }
+                    if let Some(definition) = stmt.child_by_field_name("definition") {
+                        if definition.kind() == "function_definition" {
+                            if let Some(name_node) = definition.child_by_field_name("name") {
+                                if name_node.kind() == "identifier" {
+                                    Self::poison_declared(
+                                        &mut built.globals,
+                                        source[name_node.byte_range()].trim().to_string(),
+                                    );
+                                }
+                            }
+                        } else if definition.kind() == "class_definition" {
+                            // A decorated class rebinds its name the way
+                            // a plain one does: the decorator may return
+                            // anything, so at minimum the old binding
+                            // must not survive it.
+                            Self::python_module_class_win(
+                                definition,
+                                source,
+                                file,
+                                &PythonClassScopes {
+                                    scopes: &built.scopes,
+                                    scope_classes: &built.scope_classes,
+                                    body_classes: &built.body_classes,
+                                    globals: None,
+                                },
+                                &mut built.globals,
+                                &mut built.class_bases,
+                            );
+                        }
+                    }
+                }
+                "expression_statement" => {
+                    // A walrus inside still binds: poison its targets
+                    // before the assignment binds. The helper skips
+                    // nested bodies — a walrus under a lambda leaves
+                    // the module binding alone.
+                    let mut targets = Vec::new();
+                    Self::python_walrus_targets(stmt, source, &mut targets);
+                    for (_, name) in targets {
+                        Self::poison_declared(&mut built.globals, name);
+                    }
+                    let mut inner = stmt.walk();
+                    let assignment = stmt
+                        .children(&mut inner)
+                        .find(|child| child.kind() == "assignment");
+                    if let Some(assignment) = assignment {
+                        Self::python_bind_module(
+                            assignment,
+                            source,
+                            &PythonClassScopes {
+                                scopes: &built.scopes,
+                                scope_classes: &built.scope_classes,
+                                body_classes: &built.body_classes,
+                                globals: None,
+                            },
+                            &mut built.globals,
+                        );
+                    }
+                }
+                "import_statement" | "import_from_statement" => {
+                    // Imports bind what Python binds: the module each
+                    // name means, plus the spelled submodule paths.
+                    // (A `future_import_statement` is a distinct kind
+                    // and never reaches this arm.)
+                    Self::python_bind_import(
+                        stmt,
+                        source,
+                        &mut built.globals,
+                        &mut built.known_submodules,
+                    );
+                }
+                _ => {
+                    // Rebinds only poison here: the direct bindings
+                    // above already proved what they prove. Star imports
+                    // poison everything they can reach.
+                    Self::python_poison_module(stmt, source, &mut built.globals);
+                }
+            }
+        }
+
+        // A `global` write anywhere rebinds the module name whenever the
+        // function runs, so no site can trust the module binding.
+        let mut globals = std::mem::take(&mut built.globals);
+        let mut poison = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "function_definition" {
+                Self::python_poison_globals(node, source, &mut globals);
+            }
+            true
+        };
+        preorder_prune(root, &mut poison);
+        built.globals = globals;
+
+        // Strict rebinding overlay over copies of the function maps, and
+        // the `nonlocal` names that rebind whatever scope holds them.
+        // Events align with scopes by index, so the site pass reads
+        // one function's rebindings beside its declarations.
+        let snapshot = built.clone();
+        built.flow.events = vec![Vec::new(); built.scopes.len()];
+        built.flow.bindings = vec![Vec::new(); built.scopes.len()];
+        let mut nonlocal = std::collections::HashSet::new();
+        let mut nonlocal_nonascii = false;
+        let mut collect = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "nonlocal_statement" {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let held = source[child.byte_range()].trim().to_string();
+                        if !held.is_ascii() {
+                            nonlocal_nonascii = true;
+                        }
+                        nonlocal.insert(held);
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(root, &mut collect);
+        // A `nonlocal` write rebinds whatever scope holds the name, and
+        // no span says which reads run after it: a killing event in
+        // every scope keeps every read uncertain. The events land
+        // before the walks, so copies stamped while walking see them
+        // the way later sites do. A non-ASCII declaration could name
+        // any of them, so it kills every name in every scope.
+        if nonlocal_nonascii {
+            for events in built.flow.events.iter_mut() {
+                events.push((0, None));
+            }
+        }
+        if !nonlocal.is_empty() {
+            for events in built.flow.events.iter_mut() {
+                for name in nonlocal.iter() {
+                    events.push((0, Some(name.clone())));
+                }
+            }
+        }
+        let mut overlay = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "function_definition" {
+                Self::python_overlay_function(node, source, file, &snapshot, &mut built);
+            }
+            true
+        };
+        preorder_prune(root, &mut overlay);
+        // Class bodies read last: the constructor pass resolves its
+        // right-hand sides against the overlay's finished timelines,
+        // so a parameter or a local shadowing a class name reads as
+        // the shadow, not the class. Nothing above reads `attrs`, so
+        // the later pass changes no earlier proof.
+        let mut bodies = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "class_definition" {
+                Self::python_collect_class(
+                    node,
+                    source,
+                    file,
+                    &PythonClassScopes {
+                        scopes: &built.scopes,
+                        scope_classes: &built.scope_classes,
+                        body_classes: &built.body_classes,
+                        globals: Some(&built.globals),
+                    },
+                    &PythonTimelines {
+                        scopes: &built.scopes,
+                        bindings: &built.flow.bindings,
+                        events: &built.flow.events,
+                    },
+                    &mut PythonClassOut {
+                        attrs: &mut built.attrs,
+                        attr_dels: &mut built.flow.attr_dels,
+                        class_bases: &mut built.class_bases,
+                    },
+                );
+            }
+            true
+        };
+        preorder_prune(root, &mut bodies);
+        built
+    }
+
+    /// Rebind one module-level class name to the class: a straight-line
+    /// class always rebinds, overwriting whatever the name held, the way
+    /// a function-level one does. Without a qualifier there is nothing
+    /// to prove, so a bound name poisons instead of going stale. The
+    /// class body binds now, against the module bindings as they stand:
+    /// the body runs at definition time, so a name rebound later must
+    /// not leak into it. The late pass merges this base under the
+    /// constructor's proofs; function-level classes keep the late pass,
+    /// which reads the finished maps.
+    fn python_module_class_win(
+        class_node: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        class_scopes: &PythonClassScopes,
+        globals: &mut HashMap<String, Option<String>>,
+        class_bases: &mut HashMap<String, HashMap<String, Option<String>>>,
+    ) {
+        let Some(name_node) = class_node.child_by_field_name("name") else {
+            return;
+        };
+        if name_node.kind() != "identifier" {
+            return;
+        }
+        let name = source[name_node.byte_range()].trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let qualified = file
+            .and_then(|file| Self::python_owner_qualifier(class_node, source, file))
+            .filter(|enclosing| !enclosing.is_empty())
+            .map(|enclosing| format!("{enclosing}.{name}"));
+        let Some(qualified) = qualified else {
+            // Without a qualifier there is nothing to prove, so a
+            // bound name poisons instead of going stale.
+            if globals.contains_key(&name) {
+                Self::poison_declared(globals, name);
+            }
+            return;
+        };
+        if globals.contains_key(&name) {
+            globals.insert(name.clone(), Some(qualified.clone()));
+        }
+        let Some(body) = class_node.child_by_field_name("body") else {
+            return;
+        };
+        let mut assigns = Vec::new();
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if child.kind() != "expression_statement" {
+                continue;
+            }
+            let mut inner = child.walk();
+            let assignment = child
+                .children(&mut inner)
+                .find(|candidate| candidate.kind() == "assignment");
+            if let Some(assignment) = assignment {
+                assigns.push(assignment);
+            }
+        }
+        let (body_globals, body_nonlocals) = Self::python_class_body_decls(body, source);
+        let ns = PythonClassNs {
+            base: &HashMap::new(),
+            later: &std::collections::HashSet::new(),
+            globals: &body_globals,
+            nonlocals: &body_nonlocals,
+            namedtuple: Self::python_class_is_namedtuple(class_node, source),
+            dataclass: Self::python_class_is_dataclass(class_node, source),
+        };
+        // The module walk stands at the definition: names the body
+        // reads resolve against the bindings as they stand, with no
+        // enclosing timeline to consult.
+        let base = Self::python_class_body_base(
+            &assigns,
+            source,
+            &PythonClassScopes {
+                scopes: class_scopes.scopes,
+                scope_classes: class_scopes.scope_classes,
+                body_classes: class_scopes.body_classes,
+                globals: Some(&*globals),
+            },
+            class_node.start_byte(),
+            None,
+            None,
+            &ns,
+        );
+        class_bases.insert(qualified, base);
+    }
+
+    /// Whether the binding-position spelling `text` can name `head`:
+    /// an exact match, or — where tree-sitter does no NFKC
+    /// normalization — any byte-unequal pair with a non-ASCII
+    /// side, in which case compatibility characters could still
+    /// make them one Python name and the rule fails closed. Use
+    /// positions never consult this: only bindings can rebind.
+    fn file_scope_spelling_hits(text: &str, head: &str) -> bool {
+        text == head || !text.is_ascii() || !head.is_ascii()
+    }
+
+    /// Whether an import's bound names take `head`: an exact hit,
+    /// or any byte-unequal pair with a non-ASCII side.
+    fn file_scope_names_hit(names: &[String], head: &str) -> bool {
+        names
+            .iter()
+            .any(|bound| Self::file_scope_spelling_hits(bound, head))
+    }
+
+    /// Whether the identifier under the cursor binds `name` in a way
+    /// that reaches module scope. Uses only parent shape and field,
+    /// never spelling lists beyond the name itself.
+    fn file_scope_identifier_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> bool {
+        let text = source[node.byte_range()].trim();
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if text != name {
+            // Binding slots only: a byte-unequal pair with a
+            // non-ASCII side could still name one Python name, so
+            // it binds fail-closed. Any other parent is a use and
+            // stays byte-exact.
+            if !matches!(
+                parent.kind(),
+                "function_definition"
+                    | "class_definition"
+                    | "named_expression"
+                    | "for_statement"
+                    | "except_clause"
+                    | "global_statement"
+            ) || !Self::file_scope_spelling_hits(text, name)
+            {
+                return false;
+            }
+        }
+        let field = |f: &str| {
+            parent
+                .child_by_field_name(f)
+                .is_some_and(|held| held.id() == node.id())
+        };
+        match parent.kind() {
+            "function_definition" | "class_definition" => {
+                scope == ScopeKind::Module && field("name")
+            }
+            // Plain and augmented assignment targets arrive through
+            // the statement-level arm below, which also covers tuple
+            // patterns; a bare annotation binds nothing.
+            "named_expression" => {
+                matches!(
+                    scope,
+                    ScopeKind::Module | ScopeKind::Lambda | ScopeKind::Class
+                ) && field("name")
+            }
+            "for_statement" => scope == ScopeKind::Module && field("left"),
+            // `except E as H`: the alias field spells a plain name
+            // (tuples are a syntax error there). With/except-as
+            // tuples arrive through the subtree arm below.
+            "except_clause" => scope == ScopeKind::Module && field("alias"),
+            "global_statement" => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the identifier `node` spelling `name` binds by
+    /// position: every node between it and `stop` is transparent.
+    /// Attribute, subscript, and call nodes are uses (`obj.attr`,
+    /// `d[k]`), never targets — checked before the stop, so a use
+    /// shaped like the target root (`for f.attr`) still fails.
+    /// Anything else unknown stays transparent, which over-blocks
+    /// (fail-closed) rather than missing a proof.
+    fn file_scope_positional_binds(
+        node: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        if !matches!(node.kind(), "identifier" | "keyword_identifier") {
+            return false;
+        }
+        if !Self::file_scope_spelling_hits(source[node.byte_range()].trim(), name) {
+            return false;
+        }
+        let mut current = node;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            if matches!(parent.kind(), "attribute" | "subscript" | "call") {
+                return false;
+            }
+            if parent.id() == stop.id() {
+                return true;
+            }
+            current = parent;
+        }
+    }
+
+    /// Whether any identifier under `top` binds `name` by position
+    /// against `stop`: the one walker behind for/del/as targets.
+    /// Plain names, tuple patterns included; attribute and
+    /// subscript writes are uses.
+    fn file_scope_positional_scan(
+        top: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        let mut stack = vec![top];
+        while let Some(current) = stack.pop() {
+            if Self::file_scope_positional_binds(current, stop, source, name) {
+                return true;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// The file-scope target an import statement binds `head` to, if any.
+    /// Relative and star imports prove nothing here (their paths
+    /// poison through the classifier instead).
+    fn file_scope_import_target(
+        stmt: tree_sitter::Node,
+        source: &str,
+        head: &str,
+    ) -> Option<FileScopeTarget> {
+        let text = |node: tree_sitter::Node| source[node.byte_range()].trim().to_string();
+        // Callers pre-check stars (`wildcard_import` binds every
+        // name to something unknown), so only named entries reach
+        // here.
+        // Later spellings rebind: only the last match of the
+        // head counts, in one statement as across them. A
+        // byte-unequal pair with a non-ASCII side could still be
+        // one Python name, so any such conflict abandons the
+        // target (the names rule below then fails the head).
+        if stmt.kind() == "import_statement" {
+            let mut found = None;
+            let mut cursor = stmt.walk();
+            for item in stmt.children_by_field_name("name", &mut cursor) {
+                match item.kind() {
+                    "dotted_name" => {
+                        let mut inner = item.walk();
+                        let first = item
+                            .children(&mut inner)
+                            .find(|leaf| {
+                                leaf.kind() == "identifier" || leaf.kind() == "keyword_identifier"
+                            })
+                            .map(text);
+                        if first.as_deref() == Some(head) {
+                            let top = text(item).split('.').next().unwrap_or("").to_string();
+                            if !top.is_empty() {
+                                found = Some(FileScopeTarget::ImportModule(top));
+                            }
+                        } else if first
+                            .as_deref()
+                            .is_some_and(|spelling| !spelling.is_ascii() || !head.is_ascii())
+                        {
+                            return None;
+                        }
+                    }
+                    "aliased_import" => {
+                        let path = item
+                            .child_by_field_name("name")
+                            .map(text)
+                            .unwrap_or_default();
+                        let alias = item
+                            .child_by_field_name("alias")
+                            .map(text)
+                            .unwrap_or_default();
+                        if alias == head && !path.is_empty() {
+                            found = Some(FileScopeTarget::ImportModule(path));
+                        } else if !alias.is_ascii() || !head.is_ascii() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return found;
+        }
+        let relative = stmt
+            .child_by_field_name("module_name")
+            .is_none_or(|node| node.kind() == "relative_import");
+        if relative {
+            return None;
+        }
+        let source_path = stmt
+            .child_by_field_name("module_name")
+            .map(text)
+            .unwrap_or_default();
+        if source_path.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        let mut inner = stmt.walk();
+        for item in stmt.children_by_field_name("name", &mut inner) {
+            match item.kind() {
+                "dotted_name" => {
+                    if text(item) == head {
+                        found = Some(FileScopeTarget::FromImport {
+                            source: source_path.clone(),
+                            leaf: head.to_string(),
+                        });
+                    } else {
+                        let spelling = text(item);
+                        if !spelling.is_ascii() || !head.is_ascii() {
+                            return None;
+                        }
+                    }
+                }
+                "aliased_import" => {
+                    let leaf = item
+                        .child_by_field_name("name")
+                        .map(text)
+                        .unwrap_or_default();
+                    let alias = item
+                        .child_by_field_name("alias")
+                        .map(text)
+                        .unwrap_or_default();
+                    if alias == head && !leaf.is_empty() && !leaf.contains('.') {
+                        found = Some(FileScopeTarget::FromImport {
+                            source: source_path.clone(),
+                            leaf,
+                        });
+                    } else if !alias.is_ascii() || !head.is_ascii() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Whether the assignment target `left` binds `name`: a plain
+    /// name, or any name inside a tuple/list/star pattern. Attribute
+    /// and subscript writes mutate their object; they rebind no bare
+    /// name. Unknown pattern shapes descend fail-closed.
+    fn file_scope_left_binds(left: tree_sitter::Node, source: &str, name: &str) -> bool {
+        match left.kind() {
+            "identifier" | "keyword_identifier" => {
+                Self::file_scope_spelling_hits(source[left.byte_range()].trim(), name)
+            }
+            "attribute" | "subscript" => false,
+            _ => {
+                let mut cursor = left.walk();
+                for child in left.children(&mut cursor) {
+                    if Self::file_scope_left_binds(child, source, name) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// What of `name` the subtree binds in a way that reaches
+    /// module scope: the per-node scan above, descended with an
+    /// explicit stack. `Other` anywhere aborts the whole scan
+    /// and
+    /// `combine` is order-free otherwise, so the answers match.
+    fn file_scope_subtree_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> FileScopeHit {
+        // (node, scope, next child index, hit so far).
+        let mut stack: Vec<(tree_sitter::Node, ScopeKind, u32, FileScopeHit)> =
+            vec![(node, scope, 0, FileScopeHit::None)];
+        while let Some((current, current_scope, next, hit)) = stack.pop() {
+            if next == 0 {
+                match Self::file_scope_enter(current, source, name, current_scope) {
+                    FileScopeEnter::Done(found) => {
+                        if found == FileScopeHit::Other {
+                            return FileScopeHit::Other;
+                        }
+                        match stack.last_mut() {
+                            Some(parent) => {
+                                parent.3 = FileScopeHit::combine(parent.3.clone(), found);
+                                if parent.3 == FileScopeHit::Other {
+                                    return FileScopeHit::Other;
+                                }
+                            }
+                            None => return found,
+                        }
+                        continue;
+                    }
+                    FileScopeEnter::Fallthrough => {}
+                }
+            }
+            let count = current.child_count();
+            if next < count {
+                let Some(child) = current.child(next) else {
+                    continue;
+                };
+                let child_scope = match current.kind() {
+                    "function_definition" => {
+                        if current
+                            .child_by_field_name("body")
+                            .is_some_and(|body| body.id() == child.id())
+                        {
+                            ScopeKind::Function
+                        } else {
+                            current_scope
+                        }
+                    }
+                    "class_definition" => {
+                        if current
+                            .child_by_field_name("body")
+                            .is_some_and(|body| body.id() == child.id())
+                        {
+                            ScopeKind::Class
+                        } else {
+                            current_scope
+                        }
+                    }
+                    "lambda" => ScopeKind::Lambda,
+                    _ => current_scope,
+                };
+                stack.push((current, current_scope, next + 1, hit));
+                stack.push((child, child_scope, 0, FileScopeHit::None));
+            } else if hit == FileScopeHit::Other {
+                return FileScopeHit::Other;
+            } else {
+                match stack.last_mut() {
+                    Some(parent) => {
+                        parent.3 = FileScopeHit::combine(parent.3.clone(), hit);
+                        if parent.3 == FileScopeHit::Other {
+                            return FileScopeHit::Other;
+                        }
+                    }
+                    None => return hit,
+                }
+            }
+        }
+        FileScopeHit::None
+    }
+
+    /// What of `name` the single node binds in a way that reaches
+    /// module scope: a hit that preempts the descent, or fall
+    /// through to the children (which the frame loop below walks
+    /// with an explicit stack, so deep nesting cannot overflow).
+    /// Function bodies prune (true locals); class suites bind
+    /// their own namespace (only `:=` and `global` leak);
+    /// lambda parameters shadow while reads in defaults bind
+    /// nothing (a `:=` anywhere under one still fails the head,
+    /// fail-closed). Import statements report their target
+    /// through the shared reader, so one rule covers every
+    /// spelling.
+    fn file_scope_enter(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        scope: ScopeKind,
+    ) -> FileScopeEnter {
+        if matches!(node.kind(), "identifier" | "keyword_identifier")
+            && Self::file_scope_identifier_binds(node, source, name, scope)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        if matches!(node.kind(), "import_statement" | "import_from_statement")
+            && scope == ScopeKind::Module
+        {
+            // A star binds every name to something unknown.
+            let mut cursor = node.walk();
+            if node
+                .children(&mut cursor)
+                .any(|leaf| leaf.kind() == "wildcard_import")
+            {
+                return FileScopeEnter::Done(FileScopeHit::Other);
+            }
+            if let Some(target) = Self::file_scope_import_target(node, source, name) {
+                return FileScopeEnter::Done(FileScopeHit::Import(target));
+            }
+            // A same-spelled import the target reader rejects
+            // (relative, or a shadowed-away name) still rebinds the
+            // head: direct and compound statements share this rule.
+            if Self::file_scope_names_hit(&Self::python_import_names(node, source).0, name) {
+                return FileScopeEnter::Done(FileScopeHit::Other);
+            }
+        }
+        // Assignment targets bind by position: plain names,
+        // tuple patterns included. Attribute and subscript writes
+        // mutate; they rebind no bare name. A bare annotation writes
+        // nothing.
+        if scope == ScopeKind::Module
+            && matches!(node.kind(), "assignment" | "augmented_assignment")
+        {
+            if let Some(left) = node.child_by_field_name("left") {
+                let writes = node.kind() == "augmented_assignment"
+                    || node.child_by_field_name("right").is_some();
+                if writes && Self::file_scope_left_binds(left, source, name) {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // Loop targets bind by position, tuple patterns included;
+        // attribute and subscript writes are uses.
+        if scope == ScopeKind::Module && node.kind() == "for_statement" {
+            if let Some(left) = node.child_by_field_name("left") {
+                if Self::file_scope_positional_scan(left, left, source, name) {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // `del` targets bind by position (`del f`, `del f, g`);
+        // `del obj.attr` and `del d[k]` are uses.
+        if scope == ScopeKind::Module
+            && node.kind() == "delete_statement"
+            && Self::file_scope_positional_scan(node, node, source, name)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        // With/except/match-as targets bind by position, tuples
+        // included (`as (f, g)`); attribute and subscript writes
+        // are uses.
+        if scope == ScopeKind::Module
+            && node.kind() == "as_pattern_target"
+            && Self::file_scope_positional_scan(node, node, source, name)
+        {
+            return FileScopeEnter::Done(FileScopeHit::Other);
+        }
+        // `type H = ...` rebinds H (the value needs no analysis —
+        // failing closed is the whole answer). The alias name is
+        // the first identifier of the left side, past any type
+        // parameters (`type H[T] = ...` still replaces H). Any
+        // other head only meets uses in the value, except a `:=`
+        // write.
+        if scope == ScopeKind::Module && node.kind() == "type_alias_statement" {
+            if let Some(left) = node.child_by_field_name("left") {
+                let mut cursor = left.walk();
+                let mut first = left;
+                while first.kind() != "identifier" && first.kind() != "keyword_identifier" {
+                    let Some(next) = first.named_children(&mut cursor).next() else {
+                        break;
+                    };
+                    first = next;
+                }
+                if matches!(first.kind(), "identifier" | "keyword_identifier")
+                    && Self::file_scope_spelling_hits(source[first.byte_range()].trim(), name)
+                {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+            if let Some(right) = node.child_by_field_name("right") {
+                let hit = Self::file_scope_subtree_binds(right, source, name, scope);
+                if hit.binds() {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+            }
+        }
+        // A capture inside a match pattern binds; a dotted or
+        // call-shaped mention over-blocks, fail-closed. The guard
+        // holds no captures; it and the consequence are left to the
+        // generic descent below, so a guard `:=` and a def nested
+        // in a match body still poison.
+        if scope == ScopeKind::Module && node.kind() == "case_clause" {
+            let guard = node.child_by_field_name("guard").map(|held| held.id());
+            let consequence = node
+                .child_by_field_name("consequence")
+                .map(|held| held.id());
+            let mut stack = vec![node];
+            while let Some(current) = stack.pop() {
+                if matches!(current.kind(), "identifier" | "keyword_identifier")
+                    && Self::file_scope_spelling_hits(source[current.byte_range()].trim(), name)
+                {
+                    return FileScopeEnter::Done(FileScopeHit::Other);
+                }
+                let mut child_cursor = current.walk();
+                for child in current.children(&mut child_cursor) {
+                    if Some(child.id()) == guard || Some(child.id()) == consequence {
+                        continue;
+                    }
+                    if !matches!(
+                        child.kind(),
+                        "function_definition" | "class_definition" | "lambda"
+                    ) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        // The def/class statement binds at the enclosing level; only
+        // the function body is a true local, and a class suite binds
+        // its own namespace. Decorators, defaults, and bases run
+        // outside, so a `:=` there still counts. The descent itself
+        // lives in the frame loop; reaching here falls through.
+        FileScopeEnter::Fallthrough
+    }
+
+    /// Bind one module-level alias `Alias = Module`: Module must be a bare
+    /// name that passes the file-scope check at the assignment (the copy freezes the value
+    /// then, not at the call). A dotted right-hand side proves
+    /// nothing here — whether the owner is a module is not provable
+    /// without package context — so it fails closed. The walk gives
+    /// up past 32 uncached hops, so on deeper chains memoization
+    /// decides which heads prove: an early call can prove a head a
+    /// later one cannot — never a false row. No input can overflow
+    /// the stack.
+    /// Called from the module-child classifier below.
+    fn python_file_scope_alias(
+        file: &FileScopeFile,
+        rhs: tree_sitter::Node,
+        at_byte: usize,
+        stack: &mut Vec<String>,
+    ) -> Option<FileScopeTarget> {
+        if rhs.kind() != "identifier" {
+            return None;
+        }
+        let name = file.source[rhs.byte_range()].trim().to_string();
+        if name.is_empty() || stack.contains(&name) || stack.len() >= 32 {
+            return None;
+        }
+        stack.push(name.clone());
+        let target = file.target_at(&name, at_byte, stack);
+        stack.pop();
+        target
+    }
+
+    /// Whether a decorator-expression call resolves at module
+    /// scope: it decorates a class, and that class executes while
+    /// the module does —
+    /// at top level, or in the suite of a class that does. The
+    /// decorator call itself runs at import time either way, so a
+    /// nested class counts where a conditional one does not. Def
+    /// decorators stay silent for R4, which owns decorator
+    /// application.
+    fn file_scope_class_decorator_clear(decorator: tree_sitter::Node) -> bool {
+        let Some(outer) = decorator.parent() else {
+            return false;
+        };
+        if outer.kind() != "decorated_definition" {
+            return false;
+        }
+        // The decorated subject, straight from the grammar's
+        // `definition` field (stacked decorators share one node;
+        // comments are siblings, never the subject).
+        let subject = outer.child_by_field_name("definition");
+        if subject.map(|held| held.kind()) != Some("class_definition") {
+            return false;
+        }
+        // Unconditional module level, suite nesting allowed.
+        let mut current = outer;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            match parent.kind() {
+                "module" => return true,
+                // A decorated outer class still executes at module
+                // scope: walk through it to the module.
+                "class_definition" | "decorated_definition" => current = parent,
+                "block" => {
+                    if parent
+                        .parent()
+                        .is_none_or(|grand| grand.kind() != "class_definition")
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the type-parameter list `params` declares `head`:
+    /// each direct child declares one parameter, and its name is
+    /// the first identifier under it — bounds and defaults read
+    /// on, so they never count even where they spell the head.
+    /// (Positional order is ignored: a default running before its
+    /// name binds still fails closed.) For an alias left side,
+    /// pass the `type_parameter` list inside it, not the whole
+    /// left (whose first identifier is the alias name).
+    fn file_scope_param_binds(params: tree_sitter::Node, source: &str, head: &str) -> bool {
+        fn first_ident(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+            if matches!(node.kind(), "identifier" | "keyword_identifier") {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                // Extras (comments) are siblings, never the name:
+                // skip them toward the first real child.
+                if child.is_extra() {
+                    continue;
+                }
+                if child.is_named() {
+                    if let Some(found) = first_ident(child) {
+                        return Some(found);
+                    }
+                    break;
+                }
+            }
+            None
+        }
+        let mut cursor = params.walk();
+        for child in params.children(&mut cursor) {
+            if first_ident(child).is_some_and(|name| {
+                Self::file_scope_spelling_hits(source[name.byte_range()].trim(), head)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `type_parameter` list inside an alias left side, if any
+    /// (`type A[f] = ...` carries its parameters beside the alias
+    /// name, which is not one).
+    fn file_scope_alias_params(left: tree_sitter::Node) -> Option<tree_sitter::Node> {
+        let mut stack = vec![left];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "type_parameter" {
+                return Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Whether the call site at `call_byte` is clear: outside
+    /// decorators and functions, with no nearer lambda,
+    /// comprehension, or class-suite binding of the head. Class bases,
+    /// keywords, and class decorators resolve at module scope; def
+    /// and suite decorators stay silent for R4. A call in a class
+    /// header or alias value reads the type parameters, not the
+    /// module; decorators never do.
+    fn python_file_scope_site_clear(file: &FileScopeFile, head: &str, call_byte: usize) -> bool {
+        let (root, source) = (file.root, file.source);
+        let end = (call_byte + 1).min(source.len());
+        let Some(mut current) = root.descendant_for_byte_range(call_byte, end) else {
+            return false;
+        };
+        loop {
+            match current.kind() {
+                "module" => return true,
+                // A call under a def belongs to the def, so it
+                // files no file-scope row even where no claim took
+                // it: the claim pass takes every def today, and a
+                // future non-claimed def must still fail closed.
+                "function_definition" => return false,
+                "decorator" => {
+                    // Decorator application belongs elsewhere; but a decorator
+                    // expression on an unconditional module-level
+                    // class evaluates like a base (class bases,
+                    // keywords, and decorators resolve). Def and
+                    // suite decorators, and conditional ones, stay
+                    // silent here.
+                    if !Self::file_scope_class_decorator_clear(current) {
+                        return false;
+                    }
+                }
+                "lambda" => {
+                    // Parameters shadow the body; defaults run outside.
+                    // Fail closed across the whole node per the plan.
+                    if Self::file_scope_lambda_binds(current, source, head) {
+                        return false;
+                    }
+                }
+                "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression" => {
+                    if Self::file_scope_comprehension_binds(current, source, head) {
+                        return false;
+                    }
+                }
+                "class_definition" => {
+                    // In the bases the suite has not run yet: only the
+                    // body carries bindings that shadow the call. In
+                    // the header (bases, keywords, and type parameters)
+                    // the call reads the type parameters, which shadow
+                    // the module: bounds and defaults evaluate lazily
+                    // in the annotation scope. A decorator expression
+                    // stands outside the class it decorates and reads
+                    // neither its suite nor its parameters.
+                    if call_byte < current.start_byte() || call_byte >= current.end_byte() {
+                        // Decorator region: nothing to check here.
+                    } else if current.child_by_field_name("body").is_some_and(|body| {
+                        call_byte >= body.start_byte() && call_byte < body.end_byte()
+                    }) {
+                        // One scan per class and head: every call in
+                        // the suite shares the answer.
+                        let key = (current.id(), head.to_string());
+                        let cached = file.suites.borrow().get(&key).copied();
+                        let binds = cached.unwrap_or_else(|| {
+                            let found = Self::file_scope_class_suite_binds(current, source, head);
+                            file.suites.borrow_mut().insert(key, found);
+                            found
+                        });
+                        if binds {
+                            return false;
+                        }
+                    } else if current
+                        .child_by_field_name("type_parameters")
+                        .is_some_and(|params| Self::file_scope_param_binds(params, source, head))
+                    {
+                        return false;
+                    }
+                }
+                "type_alias_statement" => {
+                    // The alias value reads the type parameters, not
+                    // the module (`type A[f] = f()` calls the
+                    // parameter), and so does a bound in the left
+                    // side (`type A[f, U: f()]`). The name side
+                    // binds instead.
+                    let in_value = current.child_by_field_name("right").is_some_and(|right| {
+                        call_byte >= right.start_byte() && call_byte < right.end_byte()
+                    });
+                    let in_left = current.child_by_field_name("left").is_some_and(|left| {
+                        call_byte >= left.start_byte() && call_byte < left.end_byte()
+                    });
+                    let params_bind = current.child_by_field_name("left").is_some_and(|left| {
+                        Self::file_scope_alias_params(left).is_some_and(|params| {
+                            Self::file_scope_param_binds(params, source, head)
+                        })
+                    });
+                    if (in_value || in_left) && params_bind {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            current = parent;
+        }
+    }
+
+    /// Whether the lambda node binds `head`: a parameter target,
+    /// or a `:=` write anywhere under it (fail-closed across
+    /// defaults too). A read in a default binds nothing.
+    fn file_scope_lambda_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "parameters" | "lambda_parameters") {
+                if Self::file_scope_params_bind(child, source, head) {
+                    return true;
+                }
+            } else if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Lambda).binds()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the parameter list binds `head`: a target name, or a
+    /// `:=` write in a default value. Reads in defaults bind
+    /// nothing; splat and tuple targets bind by position.
+    fn file_scope_params_bind(params: tree_sitter::Node, source: &str, head: &str) -> bool {
+        let mut cursor = params.walk();
+        for child in params.children(&mut cursor) {
+            if matches!(child.kind(), "identifier" | "keyword_identifier") {
+                if Self::file_scope_spelling_hits(source[child.byte_range()].trim(), head) {
+                    return true;
+                }
+                continue;
+            }
+            // Typed, defaulted, and splat forms: targets live
+            // outside any `value` field; a `:=` in a default still
+            // writes outward.
+            let value = child.child_by_field_name("value").map(|held| held.id());
+            let mut cc = child.walk();
+            for grand in child.children(&mut cc) {
+                if Some(grand.id()) == value {
+                    if Self::file_scope_subtree_binds(grand, source, head, ScopeKind::Lambda)
+                        .binds()
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                let mut stack = vec![grand];
+                while let Some(node) = stack.pop() {
+                    if matches!(node.kind(), "identifier" | "keyword_identifier")
+                        && Self::file_scope_spelling_hits(source[node.byte_range()].trim(), head)
+                    {
+                        return true;
+                    }
+                    let mut dc = node.walk();
+                    for next in node.children(&mut dc) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the comprehension node binds `head`: one of its own
+    /// loop targets (tuple patterns included), or a `:=` write
+    /// anywhere under it — iterables, filters, and nested scopes
+    /// included, since a nested `:=` still lands in this scope.
+    /// Nested comprehension targets do not leak outward and are
+    /// skipped. Bare identifier uses never bind.
+    fn file_scope_comprehension_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        // A `:=` anywhere under the node binds this scope, except
+        // inside a nested def body. Loop targets only count for this
+        // comprehension's own clauses (see below).
+        if Self::file_scope_subtree_binds(node, source, head, ScopeKind::Lambda).binds() {
+            return true;
+        }
+        let mut cursor = node.walk();
+        let mut stack: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
+        while let Some(current) = stack.pop() {
+            if current.kind() == "for_in_clause" {
+                if let Some(left) = current.child_by_field_name("left") {
+                    let mut targets = vec![left];
+                    while let Some(target) = targets.pop() {
+                        if target.kind() == "identifier"
+                            && Self::file_scope_spelling_hits(
+                                source[target.byte_range()].trim(),
+                                head,
+                            )
+                        {
+                            return true;
+                        }
+                        let mut cc = target.walk();
+                        for child in target.children(&mut cc) {
+                            targets.push(child);
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                current.kind(),
+                "list_comprehension"
+                    | "set_comprehension"
+                    | "dictionary_comprehension"
+                    | "generator_expression"
+                    | "lambda"
+            ) {
+                // A nested scope's own targets stay inside it; its
+                // `:=` writes are covered by the pass above.
+                continue;
+            }
+            let mut cc = current.walk();
+            for child in current.children(&mut cc) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether the class suite binds `head`: any binding under its
+    /// direct statements — assignments, defs, imports, compounds —
+    /// with nested function bodies pruned. A bare annotation without
+    /// a value binds nothing (see the assignment rule). A type
+    /// parameter shadows the suite (its bound is still only read).
+    fn file_scope_class_suite_binds(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        if let Some(params) = node.child_by_field_name("type_parameters") {
+            if Self::file_scope_param_binds(params, source, head) {
+                return true;
+            }
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return false;
+        };
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module).binds() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the statement-level node binds `head` (def/class name,
+    /// import spelling, or a plain assignment target).
+    fn file_scope_binds_name(node: tree_sitter::Node, source: &str, head: &str) -> bool {
+        match node.kind() {
+            "function_definition" | "class_definition" => {
+                node.child_by_field_name("name").is_some_and(|held| {
+                    Self::file_scope_spelling_hits(source[held.byte_range()].trim(), head)
+                })
+            }
+            "decorated_definition" => {
+                let mut cursor = node.walk();
+                let mut binds = false;
+                for child in node.children(&mut cursor) {
+                    if matches!(child.kind(), "function_definition" | "class_definition")
+                        && Self::file_scope_binds_name(child, source, head)
+                    {
+                        binds = true;
+                        break;
+                    }
+                }
+                binds
+            }
+            "import_statement" | "import_from_statement" => {
+                Self::file_scope_names_hit(&Self::python_import_names(node, source).0, head)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a def/class/decorated header writes `head` outside
+    /// its own name: decorators, defaults, bases, keywords, and
+    /// type bounds. Uses never match (only binding shapes do); the
+    /// suite and body are never scanned here, and a nested
+    /// definition's own name is skipped the same way. The header
+    /// runs before the statement binds, so any write fails the head.
+    fn file_scope_header_binds(stmt: tree_sitter::Node, source: &str, head: &str) -> bool {
+        if stmt.kind() == "decorated_definition" {
+            let mut cursor = stmt.walk();
+            for child in stmt.children(&mut cursor) {
+                let hit = match child.kind() {
+                    "function_definition" | "class_definition" | "decorated_definition" => {
+                        Self::file_scope_header_binds(child, source, head)
+                    }
+                    _ => Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                        .binds(),
+                };
+                if hit {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let name = stmt.child_by_field_name("name").map(|held| held.id());
+        let body = stmt.child_by_field_name("body").map(|held| held.id());
+        let mut cursor = stmt.walk();
+        for child in stmt.children(&mut cursor) {
+            if Some(child.id()) == name || Some(child.id()) == body {
+                continue;
+            }
+            if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module).binds() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Classify one direct module child for the head: clean bindings
+    /// carry their statement end and target, anything that touches
+    /// the name any other way is dirty. Decorated defs prove nothing
+    /// about the replacement callable; relative and star imports
+    /// prove nothing without package context.
+    fn python_file_scope_module_child(
+        file: &FileScopeFile,
+        child: tree_sitter::Node,
+        head: &str,
+        bindings: &mut Vec<FileScopeBinding>,
+        stack: &mut Vec<String>,
+    ) {
+        let source = file.source;
+        let text = |node: tree_sitter::Node| source[node.byte_range()].trim().to_string();
+        let end = child.end_byte();
+        match child.kind() {
+            "function_definition" => {
+                let name_text = child
+                    .child_by_field_name("name")
+                    .map(text)
+                    .unwrap_or_default();
+                if name_text == head {
+                    // A direct module child is never wrapped: the
+                    // decorated wrapper is the child instead.
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target: FileScopeTarget::Def,
+                        unconditional: true,
+                    });
+                } else if !name_text.is_ascii() || !head.is_ascii() {
+                    // A non-ASCII name could still spell the head.
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if Self::file_scope_header_binds(child, source, head) {
+                    // A `:=` in the defaults still writes the module.
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "class_definition" => {
+                let name_text = child
+                    .child_by_field_name("name")
+                    .map(text)
+                    .unwrap_or_default();
+                if name_text == head {
+                    // A direct module child is never wrapped: the
+                    // decorated wrapper is the child instead.
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target: FileScopeTarget::Class(head.to_string()),
+                        unconditional: true,
+                    });
+                } else if !name_text.is_ascii() || !head.is_ascii() {
+                    // A non-ASCII name could still spell the head.
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if Self::file_scope_header_binds(child, source, head) {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "decorated_definition" => {
+                // A decorated name proves nothing about the
+                // replacement callable; a header write fails it too.
+                if Self::file_scope_binds_name(child, source, head)
+                    || Self::file_scope_header_binds(child, source, head)
+                {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "import_statement" | "import_from_statement" => {
+                // A star binds every name to something unknown; a
+                // relative import binds nothing nameable. Either
+                // poisons the head unconditionally.
+                let (names, star) = Self::python_import_names(child, source);
+                if star {
+                    bindings.push(FileScopeBinding::Dirty);
+                } else if let Some(target) = Self::file_scope_import_target(child, source, head) {
+                    bindings.push(FileScopeBinding::Clean {
+                        end,
+                        target,
+                        unconditional: true,
+                    });
+                } else if Self::file_scope_names_hit(&names, head) {
+                    bindings.push(FileScopeBinding::Dirty);
+                }
+            }
+            "expression_statement" => {
+                // Named children only: anonymous tokens (`=`, `:`)
+                // would break the single-child shape below.
+                let mut cursor = child.walk();
+                let named: Vec<tree_sitter::Node> = child.named_children(&mut cursor).collect();
+                if named.len() != 1 {
+                    if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                        .binds()
+                    {
+                        bindings.push(FileScopeBinding::Dirty);
+                    }
+                    return;
+                }
+                match named[0].kind() {
+                    "assignment" => {
+                        let Some(left) = named[0].child_by_field_name("left") else {
+                            return;
+                        };
+                        if left.kind() != "identifier" || text(left) != head {
+                            if Self::file_scope_subtree_binds(
+                                child,
+                                source,
+                                head,
+                                ScopeKind::Module,
+                            )
+                            .binds()
+                            {
+                                bindings.push(FileScopeBinding::Dirty);
+                            }
+                            return;
+                        }
+                        let Some(right) = named[0].child_by_field_name("right") else {
+                            // Bare annotation binds nothing.
+                            return;
+                        };
+                        // Assignment aliases admit only proved
+                        // same-file classes: a def alias would file
+                        // a false edge under the alias spelling, and
+                        // an imported alias stays as-written-only —
+                        // silent at file scope, where no edge can
+                        // carry the alias spelling.
+                        match Self::python_file_scope_alias(file, right, right.start_byte(), stack)
+                        {
+                            Some(target @ FileScopeTarget::Class(_)) => {
+                                bindings.push(FileScopeBinding::Clean {
+                                    end,
+                                    target,
+                                    unconditional: true,
+                                });
+                            }
+                            Some(_) | None => {
+                                bindings.push(FileScopeBinding::Dirty);
+                            }
+                        }
+                    }
+                    _ => {
+                        if Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module)
+                            .binds()
+                        {
+                            bindings.push(FileScopeBinding::Dirty);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // A compound that binds the head purely through
+                // same-target imports contributes a conditional
+                // copy (it merges with an unconditional one);
+                // anything else conditional fails the head.
+                match Self::file_scope_subtree_binds(child, source, head, ScopeKind::Module) {
+                    FileScopeHit::None => {}
+                    FileScopeHit::Other => bindings.push(FileScopeBinding::Dirty),
+                    FileScopeHit::Import(target) => bindings.push(FileScopeBinding::Clean {
+                        end: child.end_byte(),
+                        target,
+                        unconditional: false,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Bind one module-level assignment: an annotation states the type,
+    /// a provable right-hand side infers it, anything else poisons the
+    /// name. Everything spells as written: the lookup matches the
+    /// spelling against stored qualifiers later.
+    fn python_bind_module(
+        assignment: tree_sitter::Node,
+        source: &str,
+        class_scopes: &PythonClassScopes,
+        globals: &mut HashMap<String, Option<String>>,
+    ) {
+        let Some(left) = assignment.child_by_field_name("left") else {
+            return;
+        };
+        if left.kind() != "identifier" {
+            // A destructuring target proves nothing about any name it
+            // binds: each element may hold anything.
+            let mut bound = Vec::new();
+            Self::python_left_binds(left, source, &mut bound, false);
+            for name in bound {
+                Self::poison_declared(globals, name);
+            }
+            return;
+        }
+        let name = source[left.byte_range()].trim().to_string();
+        let annotation = assignment
+            .child_by_field_name("type")
+            .and_then(|type_node| Self::python_type_name(type_node, source));
+        let right = assignment.child_by_field_name("right");
+        // The proven value governs: an assignment overwrites whatever
+        // the annotation promised. A bare declaration assigns nothing,
+        // so it only fills a name nothing else bound.
+        let lookup = |proven_name: &str| globals.get(proven_name).cloned();
+        let rhs_proven = right.and_then(|right| {
+            Self::python_value_type(
+                right,
+                source,
+                &lookup,
+                &|head| {
+                    Self::python_class_lookup(
+                        class_scopes.scopes,
+                        class_scopes.scope_classes,
+                        class_scopes.body_classes,
+                        right.start_byte(),
+                        head,
+                    )
+                },
+                false,
+            )
+        });
+        if right.is_none() {
+            if let Some(ann) = &annotation {
+                globals.entry(name).or_insert(Some(ann.clone()));
+            }
+            return;
+        }
+        match rhs_proven.or(annotation) {
+            Some(ty) => Self::insert_declared(globals, name, ty),
+            None => {
+                if right.is_some() {
+                    Self::poison_declared(globals, name);
+                }
+            }
+        }
+    }
+
+    /// The names one import statement binds: `import a.b` binds `a`, an
+    /// alias binds its spelling, `from m import x` binds `x`. A star
+    /// import binds nothing nameable — the caller poisons everything.
+    /// The `module_name` child of a from-import is the source, never a
+    /// bound item: `from m import x` must not bind or poison `m`.
+    fn python_import_names(stmt: tree_sitter::Node, source: &str) -> (Vec<String>, bool) {
+        let mut names = Vec::new();
+        let mut star = false;
+        let module_name = stmt
+            .child_by_field_name("module_name")
+            .map(|node| node.id());
+        let mut cursor = stmt.walk();
+        for child in stmt.children(&mut cursor) {
+            if Some(child.id()) == module_name {
+                continue;
+            }
+            match child.kind() {
+                "dotted_name" => {
+                    // `import a.b` binds `a`; `from m import x` binds
+                    // the whole (single-segment) name.
+                    let mut inner = child.walk();
+                    let ids: Vec<tree_sitter::Node> = child
+                        .children(&mut inner)
+                        .filter(|leaf| leaf.kind() == "identifier")
+                        .collect();
+                    let first = if stmt.kind() == "import_statement" {
+                        ids.first()
+                    } else {
+                        ids.last()
+                    };
+                    if let Some(id) = first {
+                        let name = source[id.byte_range()].trim().to_string();
+                        if !name.is_empty() {
+                            names.push(name);
+                        }
+                    }
+                }
+                "aliased_import" => {
+                    if let Some(alias) = child.child_by_field_name("alias") {
+                        let name = source[alias.byte_range()].trim().to_string();
+                        if !name.is_empty() {
+                            names.push(name);
+                        }
+                    }
+                }
+                "wildcard_import" => star = true,
+                _ => {}
+            }
+        }
+        (names, star)
+    }
+
+    /// What one top-level import statement proves: the module each name
+    /// means, written as a `module:`-prefixed path the lookups resolve
+    /// later. A head binds its TOP segment (`import a.b` binds `a` to
+    /// `module:a` — `a` is the top package, and `os.listdir` lives on
+    /// it, not on `os.path`); every spelled path and its prefixes land
+    /// in `known`, which is what says `os.path` was really imported.
+    /// An alias binds the full submodule (`import a.b as ab` really is
+    /// `a.b`); a from-import binds the leaf to its dotted source
+    /// (`x → module:m.x`) and never its module. Relative imports bind
+    /// nothing nameable without package context, so they poison; a
+    /// star poisons everything. Later statements overwrite
+    /// (`globals.insert`): a second import rebinds the same object,
+    /// and a later value or poison legitimately wins.
+    fn python_bind_import(
+        stmt: tree_sitter::Node,
+        source: &str,
+        globals: &mut HashMap<String, Option<String>>,
+        known: &mut std::collections::HashSet<String>,
+    ) {
+        let text =
+            |node: tree_sitter::Node| -> String { collapse_whitespace(&source[node.byte_range()]) };
+        let mut remember = |path: &str| {
+            let mut prefix = String::new();
+            for segment in path.split('.') {
+                if segment.is_empty() {
+                    return;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(segment);
+                known.insert(prefix.clone());
+            }
+        };
+        let mut cursor = stmt.walk();
+        if stmt.kind() == "import_statement" {
+            for item in stmt.children_by_field_name("name", &mut cursor) {
+                match item.kind() {
+                    "dotted_name" => {
+                        let path = text(item);
+                        let mut inner = item.walk();
+                        let head = item
+                            .children(&mut inner)
+                            .find(|leaf| leaf.kind() == "identifier")
+                            .map(text);
+                        if let Some(head) = head.filter(|head| !head.is_empty()) {
+                            let top = path.split('.').next().unwrap_or("").to_string();
+                            if !top.is_empty() {
+                                globals.insert(head, Some(format!("module:{top}")));
+                                remember(&path);
+                            }
+                        }
+                    }
+                    "aliased_import" => {
+                        let path = item
+                            .child_by_field_name("name")
+                            .map(text)
+                            .unwrap_or_default();
+                        let alias = item
+                            .child_by_field_name("alias")
+                            .map(text)
+                            .unwrap_or_default();
+                        if !path.is_empty() && !alias.is_empty() {
+                            globals.insert(alias, Some(format!("module:{path}")));
+                            remember(&path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let module = stmt.child_by_field_name("module_name");
+        let relative = module.is_some_and(|node| node.kind() == "relative_import");
+        let module_path = if relative {
+            None
+        } else {
+            module.map(text).filter(|path| !path.is_empty())
+        };
+        let mut inner = stmt.walk();
+        if stmt
+            .children(&mut inner)
+            .any(|child| child.kind() == "wildcard_import")
+        {
+            Self::python_poison_all(globals);
+            return;
+        }
+        // Each entry is the bound name plus its leaf, or `None` where
+        // nothing bindable stands behind it.
+        let mut bound: Vec<(String, Option<String>)> = Vec::new();
+        let mut names = stmt.walk();
+        for item in stmt.children_by_field_name("name", &mut names) {
+            match item.kind() {
+                "dotted_name" => {
+                    let path = text(item);
+                    // A from-list spells plain names; a dotted one is a
+                    // syntax error, so no executable file binds it.
+                    if !path.is_empty() && path.split('.').count() == 1 {
+                        bound.push((path.clone(), Some(path)));
+                    }
+                }
+                "aliased_import" => {
+                    let path = item
+                        .child_by_field_name("name")
+                        .map(text)
+                        .unwrap_or_default();
+                    let alias = item
+                        .child_by_field_name("alias")
+                        .map(text)
+                        .unwrap_or_default();
+                    if !alias.is_empty() {
+                        let leaf = if !path.is_empty() && path.split('.').count() == 1 {
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        bound.push((alias, leaf));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(module_path) = module_path else {
+            for (name, _) in bound {
+                Self::poison_declared(globals, name);
+            }
+            return;
+        };
+        remember(&module_path);
+        for (name, leaf) in bound {
+            match leaf {
+                Some(leaf) => {
+                    globals.insert(name, Some(format!("module:{module_path}.{leaf}")));
+                }
+                None => Self::poison_declared(globals, name),
+            }
+        }
+    }
+
+    /// Poison every module name one top-level statement rebinds:
+    /// assignments outside the direct-binding pass prove nothing, and
+    /// neither do loop targets, `as` captures, walrus bindings, dels,
+    /// imports, or match captures. Comprehension bindings poison too:
+    /// over-approximating a leaked name only ever untypes. A `global`
+    /// or `nonlocal` statement at module level is a syntax error, so
+    /// there is no skip set to consult.
+    fn python_poison_module(
+        stmt: tree_sitter::Node,
+        source: &str,
+        globals: &mut HashMap<String, Option<String>>,
+    ) {
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                // A conditional definition rebinds its name: poison it
+                // and prune the body. A `def` is never its class, so it
+                // always poisons; a `class` agrees with the class table
+                // everywhere it can appear, so it poisons only where it
+                // clobbers a proven binding.
+                "function_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            Self::poison_declared(
+                                globals,
+                                source[name_node.byte_range()].trim().to_string(),
+                            );
+                        }
+                    }
+                    // Walruses in the headers bind at module scope:
+                    // poison them the way visited ones are.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                "class_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            let name = source[name_node.byte_range()].trim().to_string();
+                            if globals.get(&name).is_some_and(|ty| ty.is_some()) {
+                                Self::poison_declared(globals, name);
+                            }
+                        }
+                    }
+                    // Walruses in the bases bind at module scope:
+                    // poison them the way visited ones are. A same-name
+                    // walrus dies where the class binds, so it stays
+                    // out the way the module walker's does.
+                    let defined = node
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                "lambda" => {
+                    // Walruses in the parameters bind at module scope:
+                    // poison them the way visited ones are.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                "assignment" | "augmented_assignment" => {
+                    let Some(left) = node.child_by_field_name("left") else {
+                        return false;
+                    };
+                    if left.kind() == "identifier" {
+                        Self::poison_declared(
+                            globals,
+                            source[left.byte_range()].trim().to_string(),
+                        );
+                    } else if left.kind() != "attribute" {
+                        let mut bound = Vec::new();
+                        Self::python_left_binds(left, source, &mut bound, false);
+                        for name in bound {
+                            Self::poison_declared(globals, name);
+                        }
+                    }
+                    // The arm never descends: a walrus in the
+                    // right-hand side or in a target subscript binds at
+                    // module scope the same way a visited one does.
+                    let mut targets = Vec::new();
+                    if let Some(right) = node.child_by_field_name("right") {
+                        Self::python_walrus_targets(right, source, &mut targets);
+                    }
+                    if left.kind() != "identifier" {
+                        Self::python_walrus_targets(left, source, &mut targets);
+                    }
+                    for (_, name) in targets {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                "for_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let mut bound = Vec::new();
+                        Self::python_left_binds(left, source, &mut bound, false);
+                        for name in bound {
+                            Self::poison_declared(globals, name);
+                        }
+                    }
+                    true
+                }
+                "as_pattern_target" => {
+                    // A parenthesized target rebinds its leaves, the
+                    // way a `for` target does: collect them with
+                    // `left_binds` under the neighbouring for-arm flag
+                    // so tuple and list leaves poison too. Over-wide
+                    // is the safe direction here: a poisoned name
+                    // files no tag at all.
+                    let mut bound = Vec::new();
+                    Self::python_left_binds(node, source, &mut bound, false);
+                    for name in bound {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                "named_expression" => {
+                    if let Some(name_node) = node.named_child(0) {
+                        if name_node.kind() == "identifier" {
+                            Self::poison_declared(
+                                globals,
+                                source[name_node.byte_range()].trim().to_string(),
+                            );
+                        }
+                    }
+                    true
+                }
+                "delete_statement" => {
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            Self::poison_declared(
+                                globals,
+                                source[child.byte_range()].trim().to_string(),
+                            );
+                        }
+                    }
+                    false
+                }
+                "import_statement" | "import_from_statement" => {
+                    let (names, star) = Self::python_import_names(node, source);
+                    for name in names {
+                        Self::poison_declared(globals, name);
+                    }
+                    if star {
+                        Self::python_poison_all(globals);
+                    }
+                    false
+                }
+                "case_pattern" => {
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(node, source, &mut bound);
+                    for name in bound {
+                        Self::poison_declared(globals, name);
+                    }
+                    false
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(stmt, &mut visit);
+    }
+
+    /// Poison every module name a function rebinds through `global`,
+    /// including deleting one: a `del` of a global-declared name
+    /// unbinds the module binding the same way a write does.
+    fn python_poison_globals(
+        function: tree_sitter::Node,
+        source: &str,
+        globals: &mut HashMap<String, Option<String>>,
+    ) {
+        let mut declared = std::collections::HashSet::new();
+        let mut collect = |node: tree_sitter::Node| -> bool {
+            if node.kind() == "global_statement" {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        declared.insert(source[child.byte_range()].trim().to_string());
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(function, &mut collect);
+        // A `global` write in a nested class body rebinds the module
+        // only where the body writes the name: the declaration alone
+        // routes reads. The walk below owns the visited function's
+        // own declarations; nested scopes own theirs.
+        let own_scope = |node: tree_sitter::Node| -> bool {
+            let mut current = node.parent();
+            while let Some(parent) = current {
+                if parent.id() == function.id() {
+                    return true;
+                }
+                match parent.kind() {
+                    "function_definition" | "class_definition" | "lambda" => return false,
+                    _ => {}
+                }
+                current = parent.parent();
+            }
+            false
+        };
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                "global_statement" => {
+                    if !own_scope(node) {
+                        return true;
+                    }
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            Self::poison_declared(
+                                globals,
+                                source[child.byte_range()].trim().to_string(),
+                            );
+                        }
+                    }
+                    false
+                }
+                // A write through the body's own `global` rebinds
+                // the module, so the body poisons what it writes; a
+                // body that only reads poisons nothing. A class over a
+                // declared name needs no poison of its own: the class
+                // binds the function's scope, never the module — only
+                // an own-scope `global` puts the name in the module,
+                // and that declaration already poisons. Nested scopes
+                // prune: their writes are their own.
+                "class_definition" => {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        let (body_globals, _) = Self::python_class_body_decls(body, source);
+                        if !body_globals.is_empty() {
+                            let mut writes = |write: tree_sitter::Node| -> bool {
+                                match write.kind() {
+                                    "function_definition" | "class_definition" | "lambda" => {
+                                        if let Some(name_node) = write.child_by_field_name("name") {
+                                            if name_node.kind() == "identifier" {
+                                                let name = source[name_node.byte_range()]
+                                                    .trim()
+                                                    .to_string();
+                                                if body_globals.contains(&name) {
+                                                    Self::poison_declared(globals, name);
+                                                }
+                                            }
+                                        }
+                                        false
+                                    }
+                                    "assignment" | "augmented_assignment" | "for_statement" => {
+                                        let mut bound = Vec::new();
+                                        if let Some(left) = write.child_by_field_name("left") {
+                                            Self::python_left_binds(
+                                                left, source, &mut bound, false,
+                                            );
+                                        }
+                                        for name in bound {
+                                            if body_globals.contains(&name) {
+                                                Self::poison_declared(globals, name);
+                                            }
+                                        }
+                                        true
+                                    }
+                                    "delete_statement" => {
+                                        let mut cursor = write.walk();
+                                        for child in write.children(&mut cursor) {
+                                            if child.kind() == "identifier" {
+                                                let name =
+                                                    source[child.byte_range()].trim().to_string();
+                                                if body_globals.contains(&name) {
+                                                    Self::poison_declared(globals, name);
+                                                }
+                                            }
+                                        }
+                                        false
+                                    }
+                                    _ => true,
+                                }
+                            };
+                            preorder_prune(body, &mut writes);
+                        }
+                    }
+                    true
+                }
+                "delete_statement" => {
+                    if !own_scope(node) {
+                        return true;
+                    }
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            let name = source[child.byte_range()].trim().to_string();
+                            if declared.contains(&name) {
+                                Self::poison_declared(globals, name);
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(function, &mut visit);
+    }
+
+    /// Walrus targets under one node that bind in the current scope:
+    /// (walrus end byte, name) for every `(name := …)` outside a nested
+    /// body. Def and class headers (decorators, parameters, bases) and
+    /// lambda parameters are scanned; bodies never are — a walrus under
+    /// a nested def or lambda leaves the outer name alone. A
+    /// comprehension or generator subtree is scanned whole: its `for`
+    /// targets are plain identifiers, never walrus targets, while a
+    /// walrus in the element binds the enclosing scope.
+    fn python_walrus_targets(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<(usize, String)>,
+    ) {
+        match node.kind() {
+            "function_definition" | "class_definition" => {
+                let body = node.child_by_field_name("body").map(|held| held.id());
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Some(child.id()) == body {
+                        continue;
+                    }
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+            "lambda" => {
+                if let Some(parameters) = node.child_by_field_name("parameters") {
+                    Self::python_walrus_targets(parameters, source, out);
+                }
+            }
+            "named_expression" => {
+                if let Some(name_node) = node.named_child(0) {
+                    if name_node.kind() == "identifier" {
+                        let name = source[name_node.byte_range()].trim().to_string();
+                        if !name.is_empty() {
+                            out.push((node.end_byte(), name));
+                        }
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_walrus_targets(child, source, out);
+                }
+            }
+        }
+    }
+
+    /// Walrus targets a nested def/class/lambda header binds in the
+    /// enclosing scope: headers are skipped with their bodies, but a
+    /// walrus in one still binds outside. Name-filtered with the
+    /// walrus end byte (it binds there). (F4)
+    fn python_header_walruses(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        Self::python_walrus_targets(node, source, &mut out);
+        out.into_iter().filter(|(_, held)| held == name).collect()
+    }
+
+    /// Whether a target read runs after the statement's walruses bind:
+    /// a lambda body (runs when called), a generator body outside its
+    /// first iterable (runs per item at iteration), or a keyword
+    /// argument beside a walrus in an earlier slot of the same call
+    /// (stars evaluate before keywords, whatever the source order;
+    /// keywords and double-stars run in source order). Such reads see
+    /// the walrus value, so only a statement-start stamp kills them.
+    /// Shadowed or not — a shadowed body still needs the stamp for
+    /// its own calls; a bare use files no edge either way.
+    fn python_deferred_call(target: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if node.kind() == "lambda" {
+                let parameters = node.child_by_field_name("parameters").map(|held| held.id());
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Some(child.id()) == parameters {
+                        continue;
+                    }
+                    if Self::python_target_reads_after(child, source, name, 0) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if node.kind() == "generator_expression" {
+                // An extra-owned generator (filter-bound walrus with
+                // an element read) stays out: the extra silences it
+                // alone.
+                let mut pairs = Vec::new();
+                Self::python_walrus_targets(target, source, &mut pairs);
+                let owned = pairs.iter().any(|(wat, bound)| {
+                    bound == name && Self::python_comp_filter_match(node, source, name, *wat)
+                });
+                if !owned {
+                    // The first iterable evaluates when the object is
+                    // created, where it sits; the pattern, the body
+                    // and the rest run per item, after the statement.
+                    // Later fors count whole.
+                    let mut cursor = node.walk();
+                    let children: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
+                    let mut first_for_seen = false;
+                    for child in &children {
+                        if child.kind() == "for_in_clause" && !first_for_seen {
+                            first_for_seen = true;
+                            let eager = child.child_by_field_name("right").map(|held| held.id());
+                            let mut inner = child.walk();
+                            for part in child.children(&mut inner) {
+                                if Some(part.id()) == eager {
+                                    continue;
+                                }
+                                if Self::python_target_reads_after(part, source, name, 0) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        } else if Self::python_target_reads_after(*child, source, name, 0) {
+                            found = true;
+                        }
+                        if found {
+                            break;
+                        }
+                    }
+                }
+            }
+            if node.kind() == "call" {
+                if let Some(args) = node.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    let slots: Vec<tree_sitter::Node> = args.children(&mut cursor).collect();
+                    for (i, slot) in slots.iter().enumerate() {
+                        // Stars run before every keyword, whatever the
+                        // source order; keywords and double-stars run
+                        // in source order among themselves.
+                        let ordered =
+                            slot.kind() == "keyword_argument" || slot.kind() == "dictionary_splat";
+                        if !ordered || !Self::python_target_reads_after(*slot, source, name, 0) {
+                            continue;
+                        }
+                        // Only a walrus in an earlier slot runs before
+                        // this value: a positional or star anywhere, or
+                        // an earlier keyword or double-star. A walrus
+                        // in the same value runs inside it, where the
+                        // byte-gated later-read rule already silences
+                        // reads after it.
+                        let mut earlier = Vec::new();
+                        for (j, other) in slots.iter().enumerate() {
+                            if j >= i
+                                && (other.kind() == "keyword_argument"
+                                    || other.kind() == "dictionary_splat")
+                            {
+                                continue;
+                            }
+                            Self::python_walrus_targets(*other, source, &mut earlier);
+                        }
+                        if earlier.iter().any(|(_, bound)| bound == name) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Whether the walrus binds inside a comprehension loop that also
+    /// reads the name: every trip rebinds it, so element, filter and
+    /// later-iterable reads see the old value on the first trip and
+    /// the walrus value after — nothing textual proves either. The
+    /// first iterable runs once, before any trip, and goes silent
+    /// with them: only a statement-start stamp silences those reads
+    /// together. Shapes the filter extra owns stay out, by the shared
+    /// predicate: the extra silences those alone. Generator
+    /// expressions stay out too: their bodies are deferred reads,
+    /// owned above.
+    fn python_loop_carried(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if matches!(
+                node.kind(),
+                "list_comprehension" | "set_comprehension" | "dictionary_comprehension"
+            ) {
+                if !Self::python_comp_filter_match(node, source, name, walrus_end) {
+                    let mut held = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut held);
+                    if held
+                        .iter()
+                        .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                        && Self::python_target_reads_after(node, source, name, 0)
+                    {
+                        found = true;
+                    }
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Where a branch must read this walrus: the byte a branch read
+    /// answers to. A branch of a conditional expression reads while its
+    /// condition binds it — the condition runs first, whatever the
+    /// bytes say — so the branch needs a stamp where it sits; no
+    /// walrus-end stamp reaches back to it.
+    fn python_cond_branch_stamp(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> Option<usize> {
+        let mut found = None;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found.is_some() {
+                return false;
+            }
+            if node.kind() == "conditional_expression" {
+                // `consequence if condition else alternative`, as
+                // positional children: the condition runs first,
+                // whatever the bytes say. An unknown shape fails
+                // closed. Comments ride along as named extras, so they
+                // stay out of the count.
+                let mut cursor = node.walk();
+                let named: Vec<tree_sitter::Node> = node
+                    .children(&mut cursor)
+                    .filter(|held| held.is_named() && held.kind() != "comment")
+                    .collect();
+                if named.len() != 3 {
+                    found = Some(node.start_byte());
+                    return false;
+                }
+                let mut held = Vec::new();
+                Self::python_walrus_targets(named[1], source, &mut held);
+                if held
+                    .iter()
+                    .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                {
+                    for branch in [&named[0], &named[2]] {
+                        if Self::python_target_reads_after(*branch, source, name, 0) {
+                            found = Some(node.start_byte());
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// The plain stores in an assignment target: bare names a tuple or
+    /// list binds, through nesting and splats. Subscripts, attributes,
+    /// calls, lambdas and walruses bind nothing plain — the helper owns
+    /// the walruses — so those subtrees stay pruned.
+    fn python_plain_stores(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+        match node.kind() {
+            "attribute"
+            | "subscript"
+            | "call"
+            | "lambda"
+            | "named_expression"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {}
+            "identifier" => {
+                let name = source[node.byte_range()].trim().to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_plain_stores(child, source, out);
+                }
+            }
+        }
+    }
+
+    /// Whether the target reads the name after the walrus runs: any
+    /// callee use past the walrus end, outside the walrus itself. Such
+    /// a read sees the walrus value, so the walrus stamps at its own
+    /// end; anything else stamps at the statement end, which stays
+    /// invisible to the right-hand side's earlier reads — and silences
+    /// it where the target re-reads the name. Only callee uses count:
+    /// a bare read files no edge, while a property name (`obj.x`) or a
+    /// keyword label reads nothing at all. A use under a lambda runs
+    /// after the bind, so it counts; a shadowed body still needs the
+    /// stamp for its own calls. A comprehension element runs during the
+    /// target, so it counts too.
+    fn python_target_has_later_read(
+        target: tree_sitter::Node,
+        right: Option<tree_sitter::Node>,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        Self::python_target_reads_after(target, source, name, walrus_end)
+            || right.is_some_and(|held| Self::python_chain_reads_after(held, source, name))
+    }
+
+    /// Whether the comprehension pairs a filter-bound walrus with an
+    /// element read: the filter extra owns the shape, stamping where
+    /// the element sits. The stamp below and the loop-carried keep
+    /// share this predicate, so the ownership never drifts between
+    /// them: neutering the stamp never moves a shape into the keep.
+    fn python_comp_filter_match(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        let mut element_read = false;
+        let mut filter_binds = false;
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(child.kind(), "for_in_clause" | "if_clause") {
+                continue;
+            }
+            if child.is_named() && Self::python_target_reads_after(child, source, name, 0) {
+                element_read = true;
+            }
+        }
+        let mut collect = |node: tree_sitter::Node| -> bool {
+            if filter_binds {
+                return false;
+            }
+            if node.kind() == "if_clause" {
+                let mut held = Vec::new();
+                Self::python_walrus_targets(node, source, &mut held);
+                if held
+                    .iter()
+                    .any(|(bat, bound)| *bat == walrus_end && bound == name)
+                {
+                    filter_binds = true;
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(node, &mut collect);
+        filter_binds && element_read
+    }
+
+    /// Where a filter must read this walrus: the byte an element read
+    /// answers to. A comprehension filter runs before the element it
+    /// guards, whatever the bytes say, so the element needs a stamp
+    /// where it sits; no walrus-end stamp reaches back to it. The
+    /// iterable runs first and stays out.
+    fn python_comp_filter_stamp(
+        target: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> Option<usize> {
+        let mut found = None;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found.is_some() {
+                return false;
+            }
+            match node.kind() {
+                "list_comprehension"
+                | "set_comprehension"
+                | "dictionary_comprehension"
+                | "generator_expression" => {
+                    if Self::python_comp_filter_match(node, source, name, walrus_end) {
+                        found = Some(node.start_byte());
+                        return false;
+                    }
+                    true
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(target, &mut visit);
+        found
+    }
+
+    /// Whether any chained target under the value reads the name: every
+    /// nested store's target runs after the current one, so no byte
+    /// gate applies. Walrus bindings never count — a name node is no
+    /// callee use — while their values may still read.
+    fn python_chain_reads_after(right: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut found = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if found {
+                return false;
+            }
+            if matches!(node.kind(), "assignment" | "augmented_assignment") {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if Self::python_target_reads_after(left, source, name, 0) {
+                        found = true;
+                    }
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    if Self::python_chain_reads_after(right, source, name) {
+                        found = true;
+                    }
+                }
+                return false;
+            }
+            true
+        };
+        preorder_prune(right, &mut visit);
+        found
+    }
+
+    /// The read half of the later-read rule, one node at a time.
+    fn python_target_reads_after(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        walrus_end: usize,
+    ) -> bool {
+        match node.kind() {
+            "identifier" => {
+                node.start_byte() > walrus_end
+                    && source[node.byte_range()].trim() == name
+                    && Self::python_is_callee_use(node)
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if Self::python_target_reads_after(child, source, name, walrus_end) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether the identifier calls something: a call head, through
+    /// attribute and subscript chains and parentheses. Anything else —
+    /// a property name, a keyword label, a bound parameter, a bare
+    /// read — files no edge.
+    fn python_is_callee_use(node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        loop {
+            let Some(parent) = current.parent() else {
+                return false;
+            };
+            match parent.kind() {
+                "attribute" => {
+                    if parent
+                        .child_by_field_name("attribute")
+                        .is_some_and(|held| held.id() == current.id())
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                "subscript" => {
+                    if !parent
+                        .child_by_field_name("value")
+                        .is_some_and(|held| held.id() == current.id())
+                    {
+                        return false;
+                    }
+                    current = parent;
+                }
+                "parenthesized_expression" => {
+                    current = parent;
+                }
+                "call" => {
+                    return parent
+                        .child_by_field_name("function")
+                        .is_some_and(|held| held.id() == current.id());
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether the name keeps its statement-start stamp: the target
+    /// also plain-stores it, or a read runs after the walrus binds —
+    /// a deferred body, a loop-carried trip, or a pre-star keyword,
+    /// through the target or the right-hand side alike. Only the
+    /// start stamp kills those reads.
+    fn python_keep_start_stamp(
+        left: tree_sitter::Node,
+        right: Option<tree_sitter::Node>,
+        source: &str,
+        name: &str,
+        target_walrus: &[(usize, String)],
+    ) -> bool {
+        let mut plain = Vec::new();
+        Self::python_plain_stores(left, source, &mut plain);
+        if plain.iter().any(|held| held == name) {
+            return true;
+        }
+        if Self::python_deferred_call(left, source, name)
+            || right.is_some_and(|held| Self::python_deferred_call(held, source, name))
+        {
+            return true;
+        }
+        target_walrus.iter().any(|(wat, bound)| {
+            bound == name && Self::python_loop_carried(left, source, name, *wat)
+        })
+    }
+
+    /// Walrus targets under a nested store's target, with their own
+    /// bytes: in a chained assignment the inner store binds its target
+    /// when it runs, after the value reads. Timeline callers stamp the
+    /// nested pairs at the statement end and the kept pairs, keyed by
+    /// their own bytes, at the value start. Only chained stores nest
+    /// this way — no expression holds an assignment — so the walk
+    /// prunes nothing else.
+    fn python_walrus_nested_store_targets(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<(usize, String)>,
+        kept: &mut Vec<(usize, String)>,
+    ) {
+        // Every nested store's target under the value. Textually later
+        // targets run later, so one byte-gated check across all of them
+        // orders every walrus: a callee use past its end sees its value.
+        let mut lefts: Vec<tree_sitter::Node> = Vec::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if matches!(current.kind(), "assignment" | "augmented_assignment") {
+                if let Some(left) = current.child_by_field_name("left") {
+                    lefts.push(left);
+                }
+                if let Some(right) = current.child_by_field_name("right") {
+                    stack.push(right);
+                }
+            } else {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut walruses: Vec<(usize, String)> = Vec::new();
+        for left in &lefts {
+            Self::python_walrus_targets(*left, source, &mut walruses);
+        }
+        for (at, name) in walruses {
+            // Byte-gated across every nested target, plus the
+            // condition-first rule in the walrus's own target.
+            let later = lefts
+                .iter()
+                .any(|held| Self::python_target_reads_after(*held, source, &name, at))
+                || lefts
+                    .iter()
+                    .any(|held| Self::python_cond_branch_stamp(*held, source, &name, at).is_some());
+            if !later {
+                // A deferred or loop-carried read through the value
+                // runs after the nested bind: the caller stamps those
+                // pairs at the value start instead.
+                let keep = lefts.iter().any(|held| {
+                    let mut single = Vec::new();
+                    Self::python_walrus_targets(*held, source, &mut single);
+                    single
+                        .iter()
+                        .any(|(bat, bound)| *bat == at && bound == &name)
+                        && Self::python_keep_start_stamp(*held, Some(node), source, &name, &single)
+                });
+                if keep {
+                    kept.push((at, name));
+                } else {
+                    out.push((at, name));
+                }
+            }
+        }
+    }
+
+    /// Stamp one binding into a scope's timeline, with a killing event
+    /// where the binding is conditional: reads before the byte keep the
+    /// earlier value, reads after an unconditional one take this one,
+    /// and reads after a conditional one take nothing. Every
+    /// unconditional write is stamped, even where the timeline already
+    /// proves the same type: reads take the last value written, not
+    /// the last time its type changed, so a closure can see it.
+    fn python_stamp_binding(
+        byte: usize,
+        name: String,
+        ty: Option<String>,
+        conditional: bool,
+        origin: Option<PythonValueOrigin>,
+        bindings: &mut Vec<PythonBinding>,
+        events: &mut Vec<(usize, Option<String>)>,
+    ) {
+        bindings.push((byte, name.clone(), ty, origin));
+        if conditional {
+            events.push((byte, Some(name)));
+        }
+    }
+
+    /// Stamp the names one `del` unbinds with unknown: reads after it
+    /// prove nothing, reads before it keep going. Attribute deletions
+    /// belong to the constructor pass's deletion events and skip here.
+    fn python_overlay_delete(
+        node: tree_sitter::Node,
+        source: &str,
+        bindings: &mut Vec<PythonBinding>,
+        events: &mut Vec<(usize, Option<String>)>,
+        conditional: bool,
+        in_loop: bool,
+        skip: &std::collections::HashSet<String>,
+    ) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "identifier" => {
+                    let name = source[child.byte_range()].trim().to_string();
+                    if !skip.contains(&name) && !in_loop {
+                        Self::python_stamp_binding(
+                            child.end_byte(),
+                            name,
+                            None,
+                            conditional,
+                            None,
+                            bindings,
+                            events,
+                        );
+                    }
+                }
+                "attribute" => {}
+                _ => Self::python_overlay_delete(
+                    child,
+                    source,
+                    bindings,
+                    events,
+                    conditional,
+                    in_loop,
+                    skip,
+                ),
+            }
+        }
+    }
+    /// Collect the names one `del` unbinds: plain names and the
+    /// leaves of tuple, list and grouping wrappers. A walrus inside
+    /// a deleted target still binds, so every child is scanned for
+    /// walruses too. Subscript and attribute parts are uses (`del
+    /// seq[i]` unbinds nothing), so the walk never descends into
+    /// them — unlike the overlay's delete stamp, which kills the
+    /// object reads beside the name.
+    fn python_delete_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        skip: &std::collections::HashSet<String>,
+        bound: &mut std::collections::HashSet<String>,
+    ) {
+        // The caller scans the whole target for walruses once;
+        // this walk owns the target leaves below.
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            match child.kind() {
+                "identifier" => {
+                    let name = source[child.byte_range()].trim().to_string();
+                    if !skip.contains(&name) {
+                        bound.insert(name);
+                    }
+                }
+                "tuple"
+                | "list"
+                | "expression_list"
+                | "parenthesized_expression"
+                | "tuple_pattern"
+                | "list_pattern" => {
+                    Self::python_delete_binds(child, source, skip, bound);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Poison the instance attribute one target writes, where the scope
+    /// map proves the object is a known instance: `for self.h in ...`
+    /// unproves `h` on the spot. Anything else binds no attribute.
+    fn python_poison_target_attr(
+        target: tree_sitter::Node,
+        source: &str,
+        map: &HashMap<String, Option<String>>,
+        attrs: &mut HashMap<String, HashMap<String, Option<String>>>,
+    ) {
+        match target.kind() {
+            "attribute" => {
+                let (Some(object), Some(field)) = (
+                    target.child_by_field_name("object"),
+                    target.child_by_field_name("attribute"),
+                ) else {
+                    return;
+                };
+                if object.kind() != "identifier" || field.kind() != "identifier" {
+                    return;
+                }
+                let object_name = source[object.byte_range()].trim();
+                for (qualified, class_attrs) in attrs.iter_mut() {
+                    if map.get(object_name) == Some(&Some(qualified.clone())) {
+                        Self::poison_declared(
+                            class_attrs,
+                            source[field.byte_range()].trim().to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+            _ => {
+                let mut cursor = target.walk();
+                for child in target.children(&mut cursor) {
+                    Self::python_poison_target_attr(child, source, map, attrs);
+                }
+            }
+        }
+    }
+
+    /// The bare names one destructuring target rebinds: every identifier
+    /// leaf, except inside an attribute (`a.b, c = v` rebinds `c`;
+    /// `a` only loses a field).
+    fn python_left_binds(
+        node: tree_sitter::Node,
+        source: &str,
+        out: &mut Vec<String>,
+        exclude_subscript_reads: bool,
+    ) {
+        match node.kind() {
+            "attribute" => {}
+            // A subscript store rebinds neither name: the flag
+            // excludes the whole target, while every other
+            // caller keeps the legacy set below.
+            "subscript" if exclude_subscript_reads => {}
+            "identifier" => {
+                let name = source[node.byte_range()].trim().to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_left_binds(child, source, out, exclude_subscript_reads);
+                }
+            }
+        }
+    }
+
+    /// The bare names one match case binds: single-segment names capture,
+    /// dotted paths match values, class heads name their class, and
+    /// keyword names name their keyword. Anything else recurses, so a
+    /// capture nested in a pattern still reports.
+    fn python_pattern_binds(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+        match node.kind() {
+            "class_pattern" => {
+                let mut cursor = node.walk();
+                let mut first = true;
+                for child in node.children(&mut cursor) {
+                    if first && child.kind() == "dotted_name" {
+                        first = false;
+                        continue;
+                    }
+                    first = false;
+                    Self::python_pattern_binds(child, source, out);
+                }
+            }
+            "keyword_pattern" => {
+                let mut cursor = node.walk();
+                let mut skipped = false;
+                for child in node.children(&mut cursor) {
+                    if !skipped && child.kind() == "identifier" {
+                        skipped = true;
+                        continue;
+                    }
+                    Self::python_pattern_binds(child, source, out);
+                }
+            }
+            "dotted_name" => {
+                let mut inner = node.walk();
+                let mut ids = node
+                    .children(&mut inner)
+                    .filter(|leaf| leaf.kind() == "identifier");
+                let (first, second) = (ids.next(), ids.next());
+                if let (Some(id), None) = (first, second) {
+                    let name = source[id.byte_range()].trim().to_string();
+                    if !name.is_empty() {
+                        out.push(name);
+                    }
+                }
+            }
+            "identifier" => {
+                let name = source[node.byte_range()].trim().to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_pattern_binds(child, source, out);
+                }
+            }
+        }
+    }
+
+    /// Poison every name in a map: a star import rebinds whatever it
+    /// wants, so every binding the map holds turns uncertain. The keys
+    /// stay: the names are still locals, only their types are unknown.
+    fn python_poison_all(map: &mut HashMap<String, Option<String>>) {
+        for name in map.keys().cloned().collect::<Vec<_>>() {
+            map.insert(name, None);
+        }
+    }
+
+    /// The names one loop can rebind across its own iterations: every
+    /// binding form in its subtree, nested scopes pruned. A starry loop
+    /// rebinds whatever it wants and reports `None`, so every site it
+    /// holds turns uncertain.
+    fn python_loop_rebinds(
+        root: tree_sitter::Node,
+        source: &str,
+        skip: &std::collections::HashSet<String>,
+        exclude_subscript_reads: bool,
+    ) -> (
+        Option<std::collections::HashSet<String>>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut bound = std::collections::HashSet::new();
+        let mut classes = std::collections::HashSet::new();
+        let mut starry = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                // A definition rebinds its name each time it runs: the
+                // loop head owns it, so record the name and prune. A
+                // class definition redefines the same class, which the
+                // class table proves; anything else it could become
+                // arrives through an assignment or a def, which the
+                // arms below already own.
+                "function_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            let name = source[name_node.byte_range()].trim().to_string();
+                            if !skip.contains(&name) {
+                                bound.insert(name);
+                            }
+                        }
+                    }
+                    // Walruses in the headers bind in the enclosing
+                    // scope each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
+                // A class body binds the class namespace, never the
+                // enclosing one: methods, class-level writes, and nested
+                // names prune the way nested functions do. The name
+                // records even where the scope declares it global or
+                // nonlocal: such a class rebinds the outer scope, and
+                // the loop gate must see it to kill past reads.
+                "class_definition" => {
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        if name_node.kind() == "identifier" {
+                            let name = source[name_node.byte_range()].trim().to_string();
+                            if !name.is_empty() {
+                                classes.insert(name);
+                            }
+                        }
+                    }
+                    // Walruses in the bases bind in the enclosing scope
+                    // each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
+                "lambda" => {
+                    // Walruses in the parameters bind in the enclosing
+                    // scope each trip: the head owns them too.
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (_, name) in headers {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
+                "assignment" | "augmented_assignment" => {
+                    let Some(left) = node.child_by_field_name("left") else {
+                        return false;
+                    };
+                    if left.kind() == "identifier" {
+                        let name = source[left.byte_range()].trim().to_string();
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    } else if left.kind() != "attribute" {
+                        let mut leaves = Vec::new();
+                        Self::python_left_binds(left, source, &mut leaves, exclude_subscript_reads);
+                        for name in leaves {
+                            if !skip.contains(&name) {
+                                bound.insert(name);
+                            }
+                        }
+                    }
+                    // Walruses in the right-hand side and in a target
+                    // subscript bind each trip: the head owns them too.
+                    // The arm never descends, so the prune sites above
+                    // never see them either.
+                    let mut targets = Vec::new();
+                    if let Some(right) = node.child_by_field_name("right") {
+                        Self::python_walrus_targets(right, source, &mut targets);
+                        // A chained target stores through every link:
+                        // each inner left binds each trip too, and the
+                        // prune below never reaches them.
+                        let mut link = Some(right);
+                        while let Some(assign) = link {
+                            if assign.kind() != "assignment" {
+                                break;
+                            }
+                            let Some(inner) = assign.child_by_field_name("left") else {
+                                break;
+                            };
+                            if inner.kind() == "identifier" {
+                                let name = source[inner.byte_range()].trim().to_string();
+                                if !skip.contains(&name) {
+                                    bound.insert(name);
+                                }
+                            } else if inner.kind() != "attribute" {
+                                // A chained store through a subscript
+                                // never rebinds the index: only the
+                                // outer target keeps the flag.
+                                let mut leaves = Vec::new();
+                                Self::python_left_binds(inner, source, &mut leaves, true);
+                                for name in leaves {
+                                    if !skip.contains(&name) {
+                                        bound.insert(name);
+                                    }
+                                }
+                            }
+                            link = assign.child_by_field_name("right");
+                        }
+                    }
+                    if left.kind() != "identifier" {
+                        Self::python_walrus_targets(left, source, &mut targets);
+                    }
+                    for (_, name) in targets {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
+                "for_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let mut leaves = Vec::new();
+                        Self::python_left_binds(left, source, &mut leaves, exclude_subscript_reads);
+                        for name in leaves {
+                            if !skip.contains(&name) {
+                                bound.insert(name);
+                            }
+                        }
+                    }
+                    true
+                }
+                "as_pattern_target" => {
+                    // A parenthesized target binds its leaves: `with
+                    // a as (x, y)` binds both names each trip. A
+                    // walrus anywhere inside still binds, so the whole
+                    // target is scanned for walruses too; subscript
+                    // parts are uses (`as arr[i]` binds nothing).
+                    let mut walruses = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut walruses);
+                    for (_, name) in walruses {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    let mut stack = vec![node];
+                    while let Some(node) = stack.pop() {
+                        let mut cursor = node.walk();
+                        let mut kids: Vec<_> = node.children(&mut cursor).collect();
+                        while let Some(child) = kids.pop() {
+                            match child.kind() {
+                                "identifier" => {
+                                    let name = source[child.byte_range()].trim().to_string();
+                                    if !skip.contains(&name) {
+                                        bound.insert(name);
+                                    }
+                                }
+                                "tuple" | "list" | "parenthesized_expression" => {
+                                    stack.push(child);
+                                }
+                                // A starred leaf binds its name, and
+                                // a starred grouping binds its leaves.
+                                // Pushed leaves would never match, so
+                                // only wrappers go on. A starred
+                                // attribute or subscript stores through
+                                // its head without rebinding it: binds
+                                // nothing, the way every other form
+                                // treats those spellings as reads.
+                                "list_splat" => {
+                                    let mut cursor = child.walk();
+                                    for kid in child.named_children(&mut cursor) {
+                                        if kid.kind() == "identifier" {
+                                            let name = source[kid.byte_range()].trim().to_string();
+                                            if !skip.contains(&name) {
+                                                bound.insert(name);
+                                            }
+                                        } else if matches!(
+                                            kid.kind(),
+                                            "tuple" | "list" | "parenthesized_expression"
+                                        ) {
+                                            stack.push(kid);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    false
+                }
+                "named_expression" => {
+                    if let Some(name_node) = node.named_child(0) {
+                        if name_node.kind() == "identifier" {
+                            let name = source[name_node.byte_range()].trim().to_string();
+                            if !skip.contains(&name) {
+                                bound.insert(name);
+                            }
+                        }
+                    }
+                    true
+                }
+                "delete_statement" => {
+                    // A walrus anywhere inside the deleted target
+                    // still binds, whatever wrapper holds it.
+                    let mut walruses = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut walruses);
+                    for (_, name) in walruses {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    Self::python_delete_binds(node, source, skip, &mut bound);
+                    false
+                }
+                // A type alias binds its name each time it runs: the
+                // head owns it, so record the name and prune.
+                "type_alias_statement" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        // The head precedes its parameters: `type
+                        // x[T]` binds `x`, never `T`.
+                        let mut stack = vec![left];
+                        while let Some(node) = stack.pop() {
+                            if node.kind() == "identifier" {
+                                let name = source[node.byte_range()].trim().to_string();
+                                if !skip.contains(&name) {
+                                    bound.insert(name);
+                                }
+                                break;
+                            }
+                            let mut cursor = node.walk();
+                            let mut kids: Vec<_> = node.children(&mut cursor).collect();
+                            while let Some(child) = kids.pop() {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                    false
+                }
+                "import_statement" | "import_from_statement" => {
+                    let (names, star) = Self::python_import_names(node, source);
+                    for name in names {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    starry |= star;
+                    false
+                }
+                "case_pattern" => {
+                    let mut names = Vec::new();
+                    Self::python_pattern_binds(node, source, &mut names);
+                    for name in names {
+                        if !skip.contains(&name) {
+                            bound.insert(name);
+                        }
+                    }
+                    false
+                }
+                "global_statement" | "nonlocal_statement" => false,
+                _ => true,
+            }
+        };
+        preorder_prune(root, &mut visit);
+        if starry {
+            (None, classes)
+        } else {
+            (Some(bound), classes)
+        }
+    }
+
+    /// The class an unannotated first parameter names, if any: the
+    /// enclosing class for `self`, and for a classmethod's first
+    /// parameter whatever it spells. Anything else — including a body
+    /// annotation of the same name — seeds unknown. Mirrors the
+    /// rule `python_declared_types_in` applies, without its body
+    /// annotations.
+    fn python_implicit_first_param(
+        function: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        let mut is_method = false;
+        let mut current = function;
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                "decorated_definition" => {}
+                "class_definition" => {
+                    is_method = true;
+                }
+                "function_definition" | "module" => break,
+                _ => {}
+            }
+            current = parent;
+        }
+        if !is_method {
+            return None;
+        }
+        let mut is_static = false;
+        let is_classmethod = Self::python_is_classmethod(function, source);
+        if let Some(decorated) = function
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+        {
+            let mut cursor = decorated.walk();
+            for child in decorated.children(&mut cursor) {
+                if child.kind() != "decorator" {
+                    continue;
+                }
+                let text = source[child.byte_range()]
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim();
+                if text == "staticmethod" || text.ends_with(".staticmethod") {
+                    is_static = true;
+                }
+            }
+        }
+        if is_static || !(is_classmethod || name == "self") {
+            return None;
+        }
+        file.and_then(|file| Self::python_owner_qualifier(function, source, file))
+    }
+
+    /// Whether a method's first parameter binds its class: a
+    /// classmethod's first parameter, whatever it is called. Origins
+    /// are named by method, not by spelling.
+    fn python_is_classmethod(function: tree_sitter::Node, source: &str) -> bool {
+        let Some(decorated) = function
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+        else {
+            return false;
+        };
+        let mut cursor = decorated.walk();
+        for child in decorated.children(&mut cursor) {
+            if child.kind() != "decorator" {
+                continue;
+            }
+            let text = source[child.byte_range()]
+                .trim()
+                .trim_start_matches('@')
+                .trim();
+            if text == "classmethod" || text.ends_with(".classmethod") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The declared type a scope chain holds about a bare name, without
+    /// any timeline: the narrowest enclosing function first, then the
+    /// functions enclosing it, then the module. `Some` — even around
+    /// `None` — is a shadowing declaration, and only the outer `None`
+    /// falls through; a poisoned module name shadows the same way.
+    /// The build-time reader for right-hand sides alongside the
+    /// finished enclosing timelines.
+    fn python_lookup_declared(
+        built: &PythonCallScopes,
+        byte: usize,
+        name: &str,
+    ) -> Option<Option<String>> {
+        let mut chain: Vec<(usize, &HashMap<String, Option<String>>)> = built
+            .scopes
+            .iter()
+            .filter(|(start, end, _, _)| byte >= *start && byte < *end)
+            .map(|(start, end, declared, _)| (end - start, declared))
+            .collect();
+        chain.sort_by_key(|(span, _)| *span);
+        for (_, declared) in chain {
+            if let Some(ty) = declared.get(name) {
+                return Some(ty.clone());
+            }
+        }
+        built.globals.get(name).cloned()
+    }
+    /// Whether any scope the byte sits in binds the name: a stamped
+    /// statement, a declaration, a killing event, or the module. A
+    /// bound name reads as its binding, never as the class table's
+    /// same spelling — the guard behind every class-table read. A
+    /// killing event unbinds nothing, it just proves nothing, so
+    /// later reads must not resurrect the class. A star event before
+    /// the byte binds everything to unknown.
+    fn python_name_bound(built: &PythonCallScopes, byte: usize, name: &str) -> bool {
+        for (index, (start, end, declared, _)) in built.scopes.iter().enumerate() {
+            if byte < *start || byte >= *end {
+                continue;
+            }
+            if declared.contains_key(name) {
+                return true;
+            }
+            if index < built.flow.bindings.len()
+                && built.flow.bindings[index]
+                    .iter()
+                    .any(|(at, known, _, _)| known == name && *at <= byte)
+            {
+                return true;
+            }
+            if index < built.flow.events.len()
+                && built.flow.events[index].iter().any(|(at, rebound)| {
+                    *at < byte && (rebound.is_none() || rebound.as_deref() == Some(name))
+                })
+            {
+                return true;
+            }
+        }
+        built.globals.contains_key(name)
+    }
+
+    /// The assignment of one name in one scope body, with the
+    /// bare-identifier right-hand spelling when it has one. Nested
+    /// definitions own their bodies: a class, function or lambda
+    /// between the body and the assignment hides it.
+    fn python_scope_assign<'a>(
+        body: tree_sitter::Node<'a>,
+        source: &str,
+        name: &str,
+    ) -> Option<(tree_sitter::Node<'a>, Option<String>)> {
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "assignment" {
+                let left_ok = node.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "identifier" && source[left.byte_range()].trim() == name
+                });
+                if left_ok {
+                    if let Some(right) = node.child_by_field_name("right") {
+                        if right.kind() == "identifier" {
+                            return Some((
+                                node,
+                                Some(source[right.byte_range()].trim().to_string()),
+                            ));
+                        }
+                        // A non-identifier right side never captures;
+                        // R1 vetoes it (call right sides stay silent).
+                        return Some((node, None));
+                    }
+                }
+                continue;
+            }
+            if node.id() != body.id()
+                && matches!(
+                    node.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                continue;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    /// Whether one parameter list binds the name: parameter names
+    /// only, never defaults or annotations. Covers plain, default,
+    /// typed and splat forms, for functions and lambdas alike.
+    fn python_params_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        fn leaves_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+            let mut cursor = node.walk();
+            for leaf in node.children(&mut cursor) {
+                if leaf.kind() == "identifier" && source[leaf.byte_range()].trim() == name {
+                    return true;
+                }
+            }
+            false
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let bound = match child.kind() {
+                "identifier" => source[child.byte_range()].trim() == name,
+                "default_parameter" | "typed_default_parameter" => child
+                    .child_by_field_name("name")
+                    .is_some_and(|id| source[id.byte_range()].trim() == name),
+                "typed_parameter" => child.named_child(0).is_some_and(|first| {
+                    if first.kind() == "identifier" {
+                        source[first.byte_range()].trim() == name
+                    } else {
+                        leaves_bind(first, source, name)
+                    }
+                }),
+                "list_splat_pattern" | "dictionary_splat_pattern" => {
+                    leaves_bind(child, source, name)
+                }
+                _ => false,
+            };
+            if bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a class type parameter binds the name between the use
+    /// and the declaring function: `class Box[A]` owns every `A`
+    /// under its suite, so a `global` farther out never reaches
+    /// those uses. Classes outside the declarer don't count: the
+    /// lookup reaches the `global` before them.
+    fn python_class_tparam_between(
+        node: tree_sitter::Node,
+        stop: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> bool {
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.id() == stop.id() {
+                break;
+            }
+            if parent.kind() == "class_definition"
+                && parent
+                    .child_by_field_name("type_parameters")
+                    .is_some_and(|tps| Self::python_type_params_bind(tps, source, name))
+            {
+                return true;
+            }
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// Whether the owner's type parameters declare the name: the
+    /// first identifier of each top-level `type` item (`[A]`,
+    /// `[A: bound]`, `[T, A]`, `[*A]`). Bounds follow their item's
+    /// name, so only the first identifier declares.
+    fn python_type_params_bind(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut cursor = node.walk();
+        let items: Vec<_> = node.children(&mut cursor).collect();
+        for item in items {
+            if item.kind() != "type" {
+                continue;
+            }
+            let mut stack = vec![item];
+            while let Some(current) = stack.pop() {
+                if current.kind() == "identifier" {
+                    if source[current.byte_range()].trim() == name {
+                        return true;
+                    }
+                    break;
+                }
+                let mut inner = current.walk();
+                let kids: Vec<_> = current.children(&mut inner).collect();
+                for kid in kids.into_iter().rev() {
+                    stack.push(kid);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether one comprehension clause target binds the name: the
+    /// bare names its target rebinds, so attribute and subscript
+    /// stores bind nothing.
+    fn python_comp_target_binds(clause: tree_sitter::Node, source: &str, name: &str) -> bool {
+        clause.child_by_field_name("left").is_some_and(|left| {
+            let mut bound = Vec::new();
+            Self::python_left_binds(left, source, &mut bound, true);
+            bound.iter().any(|held| held == name)
+        })
+    }
+
+    /// Whether a comprehension loop target between the use node and
+    /// the file root binds the name: every for-target name is local
+    /// to the whole comprehension — only the first clause's iterable
+    /// runs outside it — so a use there keeps walking outward while
+    /// any other use meets every direct target. The guard re-applies
+    /// at every nesting level.
+    fn python_comp_loop_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        // The node below the level under review, from the use up.
+        let mut child = node;
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            let mut clauses = Vec::new();
+            let mut cursor = parent.walk();
+            for kid in parent.children(&mut cursor) {
+                if kid.kind() == "for_in_clause" {
+                    clauses.push(kid);
+                }
+            }
+            if !clauses.is_empty() {
+                let mut entered = None;
+                for (i, clause) in clauses.iter().enumerate() {
+                    if clause.start_byte() <= child.start_byte()
+                        && child.end_byte() <= clause.end_byte()
+                    {
+                        entered = Some(i);
+                        break;
+                    }
+                }
+                match entered {
+                    None => {
+                        // Element, filter, or any other non-clause
+                        // child: every for-target name is local to
+                        // the whole comprehension, so all of them
+                        // count.
+                        for clause in &clauses {
+                            if Self::python_comp_target_binds(*clause, source, name) {
+                                return true;
+                            }
+                        }
+                    }
+                    Some(k) => {
+                        // Guard (a): a use in the first clause's
+                        // iterable evaluates outside this
+                        // comprehension — nothing here binds, so the
+                        // walk continues outward. Anywhere else every
+                        // direct target is local to the comprehension,
+                        // so all of them count.
+                        let in_first_iter = k == 0
+                            && clauses[k]
+                                .child_by_field_name("right")
+                                .is_some_and(|right| {
+                                    right.start_byte() <= node.start_byte()
+                                        && node.end_byte() <= right.end_byte()
+                                });
+                        if !in_first_iter {
+                            for clause in &clauses {
+                                if Self::python_comp_target_binds(*clause, source, name) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            child = parent;
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// Whether the use at one byte reads a binder nested between the
+    /// use and the scope body: a lambda or function parameter, or a
+    /// comprehension target. Such a use never reads the alias.
+    fn python_nested_binder(
+        root: tree_sitter::Node,
+        source: &str,
+        byte: usize,
+        body: tree_sitter::Node,
+        name: &str,
+    ) -> bool {
+        // Find the use node: descend to the smallest node holding it.
+        let mut node = root;
+        loop {
+            let mut cursor = node.walk();
+            let mut next = None;
+            for child in node.children(&mut cursor) {
+                if byte >= child.start_byte() && byte < child.end_byte() {
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(child) if child.id() != node.id() => node = child,
+                _ => break,
+            }
+        }
+        // The owning function's own parameters bind first.
+        let owner = if body.kind() == "lambda" {
+            Some(body)
+        } else {
+            body.parent().filter(|parent| {
+                parent.kind() == "function_definition"
+                    && parent
+                        .child_by_field_name("body")
+                        .is_some_and(|b| b.id() == body.id())
+            })
+        };
+        if owner.is_some_and(|func| {
+            func.child_by_field_name("parameters")
+                .is_some_and(|parameters| Self::python_params_bind(parameters, source, name))
+                || func
+                    .child_by_field_name("type_parameters")
+                    .is_some_and(|tps| Self::python_type_params_bind(tps, source, name))
+        }) {
+            return true;
+        }
+        // A comprehension or loop target between the use and the body
+        // binds the same way.
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.id() == body.id() {
+                break;
+            }
+            if parent.kind() == "for_in_clause"
+                && parent
+                    .child_by_field_name("left")
+                    .is_some_and(|left| Self::python_target_binds(left, source, name))
+            {
+                return true;
+            }
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// The nearest scope binding one called name: the assignment, its
+    /// scope body, whether that body is the module, and the capture
+    /// byte. A nested binder owns the use (UseSite); a class suite
+    /// passes through to the enclosing scope; a `global` declaration
+    /// sends the name past its function to the module.
+    fn python_alias_capture<'a>(
+        root: tree_sitter::Node<'a>,
+        source: &str,
+        byte: usize,
+        name: &str,
+    ) -> Result<PythonCapture<'a>, PythonAliasVeto> {
+        // Scope bodies from the use outward: function and lambda
+        // bodies, then the module. Class suites pass through.
+        let mut node = root;
+        loop {
+            let mut cursor = node.walk();
+            let mut next = None;
+            for child in node.children(&mut cursor) {
+                if byte >= child.start_byte() && byte < child.end_byte() {
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(child) if child.id() != node.id() => node = child,
+                _ => break,
+            }
+        }
+        // A comprehension loop target owns uses inside it: one check
+        // here covers module uses, header defaults, `global`-skipped
+        // bodies and own-scope captures alike, before any scope is
+        // selected.
+        if Self::python_comp_loop_binds(node, source, name) {
+            return Err(PythonAliasVeto::UseSite);
+        }
+        let mut bodies = Vec::new();
+        let mut global_seen = false;
+        let mut current = Some(node);
+        while let Some(parent) = current {
+            if parent.kind() == "function_definition" {
+                if let Some(body) = parent.child_by_field_name("body") {
+                    if byte >= body.start_byte() && byte < body.end_byte() {
+                        bodies.push(body);
+                    }
+                }
+            } else if parent.kind() == "lambda" {
+                // A use in the parameters (a default) reads the
+                // enclosing scope: only a body use meets the lambda's
+                // own parameters, the way a function header never meets
+                // its body's names.
+                if parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| byte >= b.start_byte() && byte < b.end_byte())
+                {
+                    bodies.push(parent);
+                }
+            } else if parent.id() == root.id() {
+                bodies.push(parent);
+            }
+            current = parent.parent();
+        }
+        for body in bodies {
+            let is_module = body.id() == root.id();
+            if !is_module {
+                // A `global` declaration sends the name past this
+                // function straight to the module: once seen, no
+                // enclosing function body can bind this use, so every
+                // outer body is skipped with it.
+                let func = body.parent().filter(|p| {
+                    p.kind() == "function_definition"
+                        || (p.kind() == "lambda" && body.kind() == "lambda")
+                });
+                let skipped = func.is_some_and(|holder| {
+                    let mut stack = vec![holder];
+                    let mut found = false;
+                    while let Some(current) = stack.pop() {
+                        if current.kind() == "global_statement" {
+                            let mut cursor = current.walk();
+                            for child in current.children(&mut cursor) {
+                                if child.kind() == "identifier"
+                                    && source[child.byte_range()].trim() == name
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !found
+                            && (current.id() == holder.id()
+                                || !matches!(
+                                    current.kind(),
+                                    "function_definition" | "class_definition" | "lambda"
+                                ))
+                        {
+                            let mut cursor = current.walk();
+                            for child in current.children(&mut cursor) {
+                                stack.push(child);
+                            }
+                        }
+                    }
+                    found
+                });
+                if skipped && !global_seen {
+                    // The first declarer wins the jump, but a class
+                    // type parameter between the use and the declarer
+                    // binds first: veto instead of filing the module
+                    // edge.
+                    if func.is_some_and(|holder| {
+                        Self::python_class_tparam_between(node, holder, source, name)
+                    }) {
+                        return Err(PythonAliasVeto::UseSite);
+                    }
+                    global_seen = true;
+                }
+                if global_seen {
+                    continue;
+                }
+            }
+            if let Some((assign, rhs)) = Self::python_scope_assign(body, source, name) {
+                return Ok(PythonCapture {
+                    assign,
+                    rhs,
+                    scope_body: body,
+                    is_module,
+                    cap_at: assign.start_byte(),
+                });
+            }
+            if !is_module
+                && (Self::python_nested_binder(root, source, byte, body, name)
+                    || Self::python_count_writes(body, source, name, false, PythonCountMode::Own)
+                        > 0)
+            {
+                return Err(PythonAliasVeto::UseSite);
+            }
+        }
+        Err(PythonAliasVeto::NoCapture)
+    }
+
+    /// Every firing veto on a called head, in rule order. Empty
+    /// means the alias proves: keep the written call, add the class
+    /// spelling and the initializer edge.
+    fn python_alias_vetoes(
+        built: &PythonCallScopes,
+        root: tree_sitter::Node,
+        source: &str,
+        byte: usize,
+        name: &str,
+    ) -> (Vec<PythonAliasVeto>, Option<(String, String)>) {
+        let mut vetoes = Vec::new();
+        // Error files stay silent, whatever they hold.
+        if root.has_error() {
+            vetoes.push(PythonAliasVeto::ErrorFile);
+            return (vetoes, None);
+        }
+        // Capture: the nearest scope binding the name.
+        let capture = match Self::python_alias_capture(root, source, byte, name) {
+            Ok(found) => found,
+            Err(veto) => {
+                vetoes.push(veto);
+                return (vetoes, None);
+            }
+        };
+        let PythonCapture {
+            assign,
+            rhs,
+            scope_body,
+            is_module,
+            cap_at,
+        } = capture;
+        // The right side spells one bare ASCII class.
+        let Some(rhs) = rhs else {
+            vetoes.push(PythonAliasVeto::R1);
+            return (vetoes, None);
+        };
+        if !is_plain_name(&rhs) || !rhs.is_ascii() || rhs.starts_with("__") {
+            vetoes.push(PythonAliasVeto::R1);
+            return (vetoes, None);
+        }
+        // Exactly one write of the name in the capture scope,
+        // counting nested nonlocal writes (they bind here) and, at
+        // module scope, writes in scopes declaring the name global.
+        // A conditional alias can fail the write-count and the straight-line
+        // checks together; each fact stands on its own check.
+        if Self::python_alias_writes(root, scope_body, source, is_module, name) != 1 {
+            vetoes.push(PythonAliasVeto::Counter);
+        }
+        // The capture is straight-line, unlooped, unannotated,
+        // outside the scope's global/nonlocal skip list.
+        if assign.child_by_field_name("type").is_some()
+            || Self::python_assign_guarded(assign, scope_body)
+            || Self::python_scope_skips(scope_body, source, name)
+        {
+            vetoes.push(PythonAliasVeto::R5);
+        }
+        // The RHS reads clean at capture through flow facts (timestamped
+        // writes, events, finished globals) — not the declared map.
+        // A dirty RHS at capture means the rebound check covers post-capture
+        // writes only, so one
+        // fact never draws two vetoes.
+        let rhs_dirty_at_capture = Self::python_flow_bound(built, cap_at, &rhs);
+        if rhs_dirty_at_capture {
+            vetoes.push(PythonAliasVeto::R2);
+        }
+        // The defining scope binds the RHS exactly once (a direct call
+        // fires R3 alone; never merge R2+R3).
+        if Self::python_rhs_bindings(root, source, &rhs) != 1 {
+            vetoes.push(PythonAliasVeto::R3);
+        }
+        // The capture scope and the scopes between it and the
+        // module bind the RHS nowhere but its own class statement.
+        if Self::python_rhs_rebound(root, scope_body, source, cap_at, &rhs, rhs_dirty_at_capture) {
+            vetoes.push(PythonAliasVeto::R4);
+        }
+        // The base chain proves within 8 links (N1 and B2 veto from
+        // inside the walk; results memoize).
+        let mut memo = std::collections::HashMap::new();
+        let mut evals = 0u64;
+        let mut target: Option<(String, String)> = None;
+        let ctx = PythonChainCtx {
+            built,
+            root,
+            source,
+            cap_at,
+        };
+        match Self::python_base_chain_proves(&ctx, &rhs, 8, &mut memo, &mut evals) {
+            PythonChainProof::Proven(qualified) => {
+                target = Some((rhs.clone(), qualified));
+            }
+            PythonChainProof::Abstain => {}
+            PythonChainProof::VetoN1 => vetoes.push(PythonAliasVeto::N1),
+            PythonChainProof::VetoB2 => vetoes.push(PythonAliasVeto::B2),
+        }
+        // No other read of the name from a nested scope. A use
+        // nested past the capture scope (a closure read) skips it.
+        let use_func = Self::python_function_at(root, byte);
+        let cap_func = Self::python_function_at(root, cap_at);
+        let use_nested = use_func.map(|u| u.id()) != cap_func.map(|c| c.id());
+        if !use_nested
+            && Self::python_nested_load(scope_body, source, assign, name, byte, false, false)
+        {
+            vetoes.push(PythonAliasVeto::N2);
+        }
+        // A use whose innermost scope is a class body.
+        if Self::python_in_class_suite(root, byte) {
+            vetoes.push(PythonAliasVeto::SuiteReject);
+        }
+        (vetoes, target)
+    }
+
+    /// A called name the alias rules prove: the class spelling with
+    /// its qualified owner.
+    fn python_proven_alias(
+        built: &PythonCallScopes,
+        root: tree_sitter::Node,
+        source: &str,
+        byte: usize,
+        name: &str,
+    ) -> Option<(String, String)> {
+        if Self::python_site_in_type_position(root, byte) {
+            return None;
+        }
+        let (vetoes, target) = Self::python_alias_vetoes(built, root, source, byte, name);
+        if vetoes.is_empty() {
+            target
+        } else {
+            None
+        }
+    }
+
+    /// Whether a call site sits in a type position (a class base,
+    /// an annotation, a type parameter, a type alias): X2 never
+    /// emits there. Annotations are not guaranteed to run, so even
+    /// eager-looking ones stay silent.
+    fn python_site_in_type_position(root: tree_sitter::Node, byte: usize) -> bool {
+        let mut node = root;
+        loop {
+            let mut cursor = node.walk();
+            let mut next = None;
+            for child in node.children(&mut cursor) {
+                if byte >= child.start_byte() && byte < child.end_byte() {
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(child) if child.id() != node.id() => node = child,
+                _ => break,
+            }
+        }
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.kind() == "type" {
+                return true;
+            }
+            // Class bases carry no kind of their own: the field on
+            // the class statement marks them.
+            if parent.kind() == "argument_list"
+                && parent.parent().is_some_and(|holder| {
+                    holder.kind() == "class_definition"
+                        && holder
+                            .child_by_field_name("superclasses")
+                            .is_some_and(|bases| bases.id() == parent.id())
+                })
+            {
+                return true;
+            }
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// How many times the capture scope writes one name: the plain
+    /// assignment, expression walruses, imports, nested nonlocal
+    /// writes (they bind here), nested def/class names, and, at
+    /// module scope, writes in scopes declaring the name global.
+    /// Exactly one proves; anything else is the Counter veto.
+    /// A deep `nonlocal` write counts at the scope that owns the
+    /// name: the add-only router recounts each declaring scope's
+    /// write at its owner, and nothing else changes.
+    fn python_alias_writes(
+        root: tree_sitter::Node,
+        scope_body: tree_sitter::Node,
+        source: &str,
+        is_module: bool,
+        name: &str,
+    ) -> usize {
+        let mut count =
+            Self::python_count_writes(scope_body, source, name, is_module, PythonCountMode::Alias);
+        if is_module {
+            count += Self::python_global_scope_writes(scope_body, source, name);
+        }
+        if count == 1 {
+            count += Self::python_routed_nonlocal_writes(root, scope_body, source, name);
+        }
+        count
+    }
+
+    /// One spelling mangled in one innermost-class context,
+    /// mirroring CPython: identifiers with two or more leading
+    /// underscores and at most one trailing underscore inside
+    /// `class C` gain a `_C` prefix (C stripped of leading
+    /// underscores). An empty strip mangles nothing.
+    fn python_mangled(spelling: &str, class_name: Option<&str>) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let normalized: String = spelling.trim().nfkc().collect();
+        let stripped = normalized.trim();
+        let class_stripped: String = class_name
+            .map(|name| name.trim().nfkc().collect::<String>())
+            .map(|class| class.trim_start_matches('_').to_string())
+            .unwrap_or_default();
+        let leading = stripped.len() - stripped.trim_start_matches('_').len();
+        let trailing = stripped.len() - stripped.trim_end_matches('_').len();
+        if leading >= 2 && trailing <= 1 && !class_stripped.is_empty() {
+            format!("_{class_stripped}{stripped}")
+        } else {
+            stripped.to_string()
+        }
+    }
+
+    /// Innermost enclosing class name of one node, if any.
+    fn python_innermost_class(node: tree_sitter::Node, source: &str) -> Option<String> {
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if parent.kind() == "class_definition" {
+                return parent
+                    .child_by_field_name("name")
+                    .map(|id| source[id.byte_range()].trim().to_string());
+            }
+            current = parent.parent();
+        }
+        None
+    }
+
+    /// Whether one scope body binds the mangled name: the per-arm
+    /// binder test. Plain and destructured assigns (attribute and
+    /// subscript positions are reads), augassign identifiers,
+    /// the body's own params, `for` targets (never comprehension
+    /// targets), with/except/match-capture targets, walruses that
+    /// execute here (headers, comp walruses; never lambda bodies
+    /// in body position), `del`, imports (strict: the alias or the
+    /// imported names, never the module), type alias names, and
+    /// nested def/class names. `global`/`nonlocal` bind nothing.
+    fn python_scope_binds_mangled(body: tree_sitter::Node, source: &str, mangled: &str) -> bool {
+        let matches_here = |spelling: &str, node: tree_sitter::Node| {
+            Self::python_mangled(
+                spelling,
+                Self::python_innermost_class(node, source).as_deref(),
+            ) == mangled
+        };
+        if let Some(def) = body.parent() {
+            if def.kind() == "function_definition" {
+                if let Some(params) = def.child_by_field_name("parameters") {
+                    if Self::python_params_bind_mangled(params, source, mangled) {
+                        return true;
+                    }
+                }
+            }
+            if def.kind() == "class_definition" {
+                // A class suite binds class attributes, never
+                // closure cells: it owns nothing here.
+                return false;
+            }
+        }
+        let mut stack = vec![body];
+        while let Some(current) = stack.pop() {
+            if current.id() != body.id()
+                && matches!(
+                    current.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                // Headers bind outside: nested def/class names, and
+                // walruses in any header (a lambda body in body
+                // position never binds here, but its parameters do).
+                if current.kind() == "lambda" {
+                    if let Some(parameters) = current.child_by_field_name("parameters") {
+                        let mut bound = Vec::new();
+                        Self::python_walrus_targets(parameters, source, &mut bound);
+                        if bound.iter().any(|(_, held)| matches_here(held, parameters)) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                if matches!(current.kind(), "function_definition" | "class_definition") {
+                    if let Some(id) = current.child_by_field_name("name") {
+                        let spelling = source[id.byte_range()].trim();
+                        if Self::python_mangled(
+                            spelling,
+                            Self::python_innermost_class(current, source).as_deref(),
+                        ) == mangled
+                        {
+                            return true;
+                        }
+                    }
+                    // Headers execute in the enclosing scope, so
+                    // their walruses mangle in the node's own
+                    // context, never a new class's.
+                    let here = Self::python_innermost_class(current, source);
+                    let matches_outer =
+                        |spelling: &str| Self::python_mangled(spelling, here.as_deref()) == mangled;
+                    let body_id = current.child_by_field_name("body").map(|held| held.id());
+                    let mut cursor = current.walk();
+                    for child in current.children(&mut cursor) {
+                        if Some(child.id()) == body_id {
+                            continue;
+                        }
+                        let mut bound = Vec::new();
+                        Self::python_walrus_targets(child, source, &mut bound);
+                        if bound.iter().any(|(_, held)| matches_outer(held)) {
+                            return true;
+                        }
+                    }
+                }
+                continue;
+            }
+            match current.kind() {
+                "assignment" // ARM-assign
+                    if current.child_by_field_name("left").is_some_and(|left| {
+                        let mut bound = Vec::new();
+                        Self::python_left_binds(left, source, &mut bound, true);
+                        bound.iter().any(|held| matches_here(held, left))
+                    }) =>
+                {
+                    return true;
+                }
+                "augmented_assignment" // ARM-augassign
+                    if current.child_by_field_name("left").is_some_and(|left| {
+                        let mut target = left;
+                        while target.kind() == "tuple_pattern" {
+                            match target.named_child(0) {
+                                Some(inner) if target.named_child_count() == 1 => {
+                                    target = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                        target.kind() == "identifier"
+                            && matches_here(source[target.byte_range()].trim(), target)
+                    }) =>
+                {
+                    return true;
+                }
+                "named_expression" // ARM-walrus
+                    if current.child_by_field_name("name").is_some_and(|target| {
+                        target.kind() == "identifier"
+                            && matches_here(source[target.byte_range()].trim(), target)
+                    }) =>
+                {
+                    return true;
+                }
+                "for_statement" // ARM-for
+                    if current.child_by_field_name("left").is_some_and(|left| {
+                        let mut bound = Vec::new();
+                        Self::python_left_binds(left, source, &mut bound, true);
+                        bound.iter().any(|held| matches_here(held, left))
+                    }) =>
+                {
+                    return true;
+                }
+                "with_item" // ARM-with
+                    if current.child_by_field_name("value").is_some_and(|value| {
+                        let mut bound = Vec::new();
+                        Self::python_header_as_targets(value, source, &mut bound);
+                        bound.iter().any(|held| matches_here(held, value))
+                    }) =>
+                {
+                    return true;
+                }
+                "except_clause" if Self::python_except_binds_mangled(current, source, mangled) => { // ARM-except
+                    return true;
+                }
+                "case_pattern" => { // ARM-match
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(current, source, &mut bound);
+                    if bound.iter().any(|held| matches_here(held, current)) {
+                        return true;
+                    }
+                    continue;
+                }
+                "delete_statement" => { // ARM-del
+                    let mut bound = std::collections::HashSet::new();
+                    Self::python_delete_binds(
+                        current,
+                        source,
+                        &std::collections::HashSet::new(),
+                        &mut bound,
+                    );
+                    if bound.iter().any(|held| matches_here(held, current)) {
+                        return true;
+                    }
+                }
+                "import_statement" | "import_from_statement" // ARM-import
+                    if Self::python_import_binds_strict(current, source, mangled) =>
+                {
+                    return true;
+                }
+                "type_alias_statement" // ARM-typealias
+                    if current
+                        .child_by_field_name("left")
+                        .and_then(|left| Self::python_type_alias_name(left, source))
+                        .is_some_and(|held| matches_here(&held, current)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether one parameter list's splat leaves bind the mangled
+    /// name: helper behind `python_params_bind_mangled`.
+    fn python_param_leaves_bind_mangled(
+        node: tree_sitter::Node,
+        source: &str,
+        mangled: &str,
+    ) -> bool {
+        let mut cursor = node.walk();
+        for leaf in node.children(&mut cursor) {
+            if leaf.kind() == "identifier" {
+                let spelling = source[leaf.byte_range()].trim();
+                if Self::python_mangled(
+                    spelling,
+                    Self::python_innermost_class(leaf, source).as_deref(),
+                ) == mangled
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether one parameter list binds the mangled name: the same
+    /// shapes `python_params_bind` reads, compared mangled in the
+    /// parameter's own class context.
+    fn python_params_bind_mangled(node: tree_sitter::Node, source: &str, mangled: &str) -> bool {
+        let matches_here = |spelling: &str, at: tree_sitter::Node| {
+            Self::python_mangled(
+                spelling,
+                Self::python_innermost_class(at, source).as_deref(),
+            ) == mangled
+        };
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            let bound = match child.kind() {
+                "identifier" => matches_here(source[child.byte_range()].trim(), child),
+                "default_parameter" | "typed_default_parameter" => child
+                    .child_by_field_name("name")
+                    .is_some_and(|id| matches_here(source[id.byte_range()].trim(), id)),
+                "typed_parameter" => child.named_child(0).is_some_and(|first| {
+                    if first.kind() == "identifier" {
+                        matches_here(source[first.byte_range()].trim(), first)
+                    } else {
+                        Self::python_param_leaves_bind_mangled(first, source, mangled)
+                    }
+                }),
+                "list_splat_pattern" | "dictionary_splat_pattern" => {
+                    Self::python_param_leaves_bind_mangled(child, source, mangled)
+                }
+                _ => false,
+            };
+            if bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether one `except` clause binds the mangled name: only an
+    /// `as` target counts; the context and the type are reads.
+    fn python_except_binds_mangled(node: tree_sitter::Node, source: &str, mangled: &str) -> bool {
+        let mut bound = Vec::new();
+        if let Some(value) = node.child_by_field_name("value") {
+            Self::python_header_as_targets(value, source, &mut bound);
+        }
+        bound.iter().any(|held| {
+            Self::python_mangled(held, Self::python_innermost_class(node, source).as_deref())
+                == mangled
+        })
+    }
+
+    /// Whether one import statement binds the mangled name,
+    /// strictly: an `as` form binds its alias, a bare `from`
+    /// binds its imported names, a bare `import` binds the dotted
+    /// top name. The module of a `from` import never binds, and a
+    /// star binds nothing (fail closed).
+    fn python_import_binds_strict(node: tree_sitter::Node, source: &str, mangled: &str) -> bool {
+        let matches_here = |spelling: &str| {
+            Self::python_mangled(
+                spelling,
+                Self::python_innermost_class(node, source).as_deref(),
+            ) == mangled
+        };
+        let mut cursor = node.walk();
+        for name in node.children_by_field_name("name", &mut cursor) {
+            match name.kind() {
+                "aliased_import" => {
+                    let bound = name
+                        .child_by_field_name("alias")
+                        .map(|id| source[id.byte_range()].trim())
+                        .or_else(|| {
+                            (node.kind() == "import_from_statement").then(|| {
+                                name.child_by_field_name("name").map(|id| {
+                                    source[id.byte_range()]
+                                        .trim()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or("")
+                                })
+                            })?
+                        });
+                    // A bare `import a.b` arrives as a direct dotted
+                    // name below; an `as` form binds only its alias.
+                    if bound.is_some_and(matches_here) {
+                        return true;
+                    }
+                }
+                "dotted_name" => {
+                    let text = source[name.byte_range()].trim();
+                    if node.kind() == "import_from_statement" {
+                        if matches_here(text) {
+                            return true;
+                        }
+                    } else if matches_here(Self::python_dotted_head(name, source)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether one scope declares the mangled name: any declared
+    /// spelling mangling to it in its own class context counts.
+    fn python_declares_mangled(
+        node: tree_sitter::Node,
+        source: &str,
+        mangled: &str,
+        stmt_kind: &str,
+    ) -> bool {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == stmt_kind {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    if child.kind() == "identifier" {
+                        let spelling = source[child.byte_range()].trim();
+                        if Self::python_mangled(
+                            spelling,
+                            Self::python_innermost_class(child, source).as_deref(),
+                        ) == mangled
+                        {
+                            return true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if current.id() != node.id()
+                && matches!(
+                    current.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// The owning body of one `nonlocal` declarer: the nearest
+    /// enclosing function body binding the mangled name, starting
+    /// with the declarer itself when it binds without directly
+    /// declaring (a `nonlocal` in a nested class suite declares
+    /// nothing directly, while a same-name def still binds).
+    /// Classes never own (tracked only for mangling); lambdas
+    /// forward to an outer owner; `global` scopes are walked
+    /// past; further `nonlocal` declarers forward; the module and
+    /// the root own nothing. `None` vetoes through the capture.
+    fn python_nonlocal_owner<'a>(
+        root: tree_sitter::Node<'a>,
+        declarer: tree_sitter::Node<'a>,
+        source: &str,
+        mangled: &str,
+    ) -> Option<tree_sitter::Node<'a>> {
+        if !Self::python_declares_mangled(declarer, source, mangled, "nonlocal_statement") {
+            if let Some(body) = declarer.child_by_field_name("body") {
+                if Self::python_scope_binds_mangled(body, source, mangled) {
+                    return Some(body);
+                }
+            }
+        }
+        let mut up = declarer.parent();
+        while let Some(parent) = up {
+            if parent.kind() == "class_definition" || parent.kind() == "lambda" {
+                up = parent.parent();
+                continue;
+            }
+            if parent.kind() == "function_definition" {
+                if Self::python_declares_mangled(parent, source, mangled, "nonlocal_statement") {
+                    up = parent.parent();
+                    continue;
+                }
+                if let Some(body) = parent.child_by_field_name("body") {
+                    if Self::python_scope_binds_mangled(body, source, mangled) {
+                        return Some(body);
+                    }
+                }
+                up = parent.parent();
+                continue;
+            }
+            if parent.id() == root.id() {
+                return None;
+            }
+            up = parent.parent();
+        }
+        None
+    }
+
+    /// The scope whose cell one capture scope reads: itself when
+    /// its body binds the mangled name, else the nearest enclosing
+    /// binder; a `global` declaration reads the module. `None`
+    /// means no scope binds it: the router vetoes.
+    fn python_reading_scope<'a>(
+        root: tree_sitter::Node<'a>,
+        scope_body: tree_sitter::Node<'a>,
+        source: &str,
+        name: &str,
+        mangled: &str,
+    ) -> Option<tree_sitter::Node<'a>> {
+        let mut current = Some(scope_body);
+        while let Some(body) = current {
+            let def = body.parent();
+            let is_module = def.is_none() || def.is_some_and(|held| held.id() == root.id());
+            if !is_module {
+                if let Some(scope) = def {
+                    if scope.kind() == "function_definition"
+                        && Self::python_declares(scope, source, name, "global_statement")
+                    {
+                        return Some(root);
+                    }
+                    if scope.kind() == "function_definition"
+                        && Self::python_declares_mangled(
+                            scope,
+                            source,
+                            mangled,
+                            "nonlocal_statement",
+                        )
+                    {
+                        // Declares, never binds: keep walking outward.
+                    } else if Self::python_scope_binds_mangled(body, source, mangled) {
+                        return Some(body);
+                    }
+                }
+            } else if Self::python_scope_binds_mangled(body, source, mangled) {
+                return Some(body);
+            } else {
+                return None;
+            }
+            current = def.and_then(|scope| {
+                let mut up = scope.parent();
+                while let Some(parent) = up {
+                    if matches!(parent.kind(), "function_definition" | "class_definition") {
+                        return parent.child_by_field_name("body");
+                    }
+                    if parent.id() == root.id() {
+                        return Some(root);
+                    }
+                    up = parent.parent();
+                }
+                None
+            });
+        }
+        None
+    }
+
+    /// Deep `nonlocal` writes owned by the capture scope: for every
+    /// declaring scope in its subtree, the write counts once at
+    /// its owner. Anything owned elsewhere stays silent; homeless
+    /// writes count against the capture directly. Runs only when
+    /// the direct count is exactly one, and only adds counts, so
+    /// verdicts move toward bare alone.
+    fn python_routed_nonlocal_writes(
+        root: tree_sitter::Node,
+        scope_body: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> usize {
+        let use_class = Self::python_innermost_class(scope_body, source);
+        let mangled = Self::python_mangled(name, use_class.as_deref());
+        let Some(reading) = Self::python_reading_scope(root, scope_body, source, name, &mangled)
+        else {
+            return 1;
+        };
+        let mut total = 0;
+        let mut stack = vec![reading];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "lambda" && current.id() != reading.id() {
+                continue;
+            }
+            if current.kind() == "nonlocal_statement" && current.id() != reading.id() {
+                let mut up = current.parent();
+                while let Some(parent) = up {
+                    if parent.kind() == "function_definition" {
+                        break;
+                    }
+                    up = parent.parent();
+                }
+                if let Some(declarer) = up.filter(|held| held.kind() == "function_definition") {
+                    let mut declared = Vec::new();
+                    let mut cursor = current.walk();
+                    for child in current.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            declared.push(source[child.byte_range()].trim().to_string());
+                        }
+                    }
+                    // The declaration's own class context mangles its
+                    // spellings: a `nonlocal` in a nested class suite
+                    // names a different cell than one beside it. Only
+                    // mangled spellings route: a raw same-name match
+                    // across class contexts is a different cell.
+                    let stmt_class = Self::python_innermost_class(current, source);
+                    let wanted = declared
+                        .iter()
+                        .any(|held| Self::python_mangled(held, stmt_class.as_deref()) == mangled);
+                    if wanted {
+                        match Self::python_nonlocal_owner(root, declarer, source, &mangled) {
+                            Some(owner) if owner.id() == reading.id() => {
+                                if let Some(body) = declarer.child_by_field_name("body") {
+                                    let own_scope = body.id() == reading.id();
+                                    total += Self::python_count_effective_writes(
+                                        body, source, &mangled, own_scope,
+                                    );
+                                }
+                            }
+                            Some(_) => {}
+                            None => {
+                                // Homeless write: no scope binds the name
+                                // (binder gap or invalid code). Count it:
+                                // fail closed.
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        total
+    }
+
+    /// Writes of one declarer's body counted by effective identity:
+    /// each candidate target mangled in its own lexical context
+    /// (NFKC inside), so sibling order, spelling lists and raw
+    /// text never matter. Class suites included: a `nonlocal`
+    /// write can sit in a nested class suite, which the
+    /// nested-opaque count never enters. Nested defs route
+    /// separately and stay pruned, so each write still counts
+    /// once.
+    /// The walk mirrors the nested counter's structure (nested names
+    /// and header walruses count, lambda defaults included; nested
+    /// def and class bodies stay opaque); only the comparison is
+    /// effective instead of raw. `suites_only`
+    /// skips the body's own direct writes (HEAD counted them);
+    /// declared class suites always count fully. Nested defs
+    /// route separately and stay pruned past their headers;
+    /// lambdas hold no `nonlocal` and stay pruned past theirs.
+    fn python_count_effective_writes(
+        body: tree_sitter::Node,
+        source: &str,
+        mangled: &str,
+        suites_only: bool,
+    ) -> usize {
+        let matches_here = |spelling: &str, node: tree_sitter::Node| {
+            Self::python_mangled(
+                spelling,
+                Self::python_innermost_class(node, source).as_deref(),
+            ) == mangled
+        };
+        let matches_targets = |targets: &[String], node: tree_sitter::Node| {
+            targets.iter().any(|held| matches_here(held, node))
+        };
+        let mut total = 0;
+        // (node, direct, cell): direct arms fire only where HEAD
+        // has not already counted them, and only where writes hit
+        // closure cells rather than a class namespace.
+        let mut stack = vec![(body, !suites_only, true)];
+        while let Some((current, direct, cell)) = stack.pop() {
+            let kind = current.kind();
+            if current.id() != body.id()
+                && matches!(kind, "function_definition" | "class_definition" | "lambda")
+            {
+                // Nested names bind this scope; header walruses do
+                // too. Bodies stay opaque otherwise.
+                if direct && cell {
+                    if matches!(kind, "function_definition" | "class_definition") {
+                        if let Some(id) = current.child_by_field_name("name") {
+                            if matches_here(source[id.byte_range()].trim(), current) {
+                                total += 1;
+                            }
+                        }
+                    }
+                    if kind == "lambda" {
+                        let mut bound = Vec::new();
+                        if let Some(parameters) = current.child_by_field_name("parameters") {
+                            Self::python_walrus_targets(parameters, source, &mut bound);
+                        }
+                        // Defaults run at def time in
+                        // the enclosing scope: a matching walrus
+                        // rebinds the cell, and no pruned-middle walk
+                        // ever counts it. Parameter names bind the
+                        // lambda itself, so `bound` holds exactly the
+                        // enclosing-scope targets.
+                        if bound.iter().any(|(_, held)| {
+                            Self::python_mangled(
+                                held,
+                                Self::python_innermost_class(current, source).as_deref(),
+                            ) == mangled
+                        }) {
+                            total += 1;
+                        }
+                        let mut inner = vec![current];
+                        while let Some(node) = inner.pop() {
+                            if node.kind() == "named_expression" {
+                                if let Some(target) = node.child_by_field_name("name") {
+                                    if target.kind() == "identifier"
+                                        && matches_here(source[target.byte_range()].trim(), target)
+                                    {
+                                        total += 1;
+                                    }
+                                }
+                            }
+                            if node.id() != current.id()
+                                && matches!(
+                                    node.kind(),
+                                    "function_definition"
+                                        | "class_definition"
+                                        | "lambda"
+                                        | "parameters"
+                                        | "lambda_parameters"
+                                )
+                            {
+                                continue;
+                            }
+                            let mut cursor = node.walk();
+                            for child in node.children(&mut cursor) {
+                                inner.push(child);
+                            }
+                        }
+                    } else {
+                        let here = Self::python_innermost_class(current, source);
+                        let body_id = current.child_by_field_name("body").map(|held| held.id());
+                        let mut bound = Vec::new();
+                        let mut cursor = current.walk();
+                        for child in current.children(&mut cursor) {
+                            if Some(child.id()) == body_id {
+                                continue;
+                            }
+                            Self::python_walrus_targets(child, source, &mut bound);
+                        }
+                        if bound
+                            .iter()
+                            .any(|(_, held)| Self::python_mangled(held, here.as_deref()) == mangled)
+                        {
+                            total += 1;
+                        }
+                    }
+                }
+                if kind == "class_definition" {
+                    if let Some(suite) = current.child_by_field_name("body") {
+                        if Self::python_declares_mangled(
+                            current,
+                            source,
+                            mangled,
+                            "nonlocal_statement",
+                        ) {
+                            // A declaring suite writes through to the
+                            // owner's cell: count it fully.
+                            stack.push((suite, true, true));
+                        } else {
+                            // Class attributes never hit a closure
+                            // cell, but deeper suites still might.
+                            let mut cursor = suite.walk();
+                            for child in suite.children(&mut cursor) {
+                                stack.push((child, direct, false));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if matches!(kind, "function_definition" | "lambda") {
+                    continue;
+                }
+            }
+            if direct && cell {
+                match kind {
+                    "assignment" // ARM-assign
+                        if current.child_by_field_name("left").is_some_and(|left| {
+                            let mut bound = Vec::new();
+                            Self::python_target_spellings(left, source, &mut bound);
+                            matches_targets(&bound, left)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    "augmented_assignment" // ARM-augassign
+                        if current.child_by_field_name("left").is_some_and(|left| {
+                            let mut target = left;
+                            while target.kind() == "tuple_pattern" {
+                                match target.named_child(0) {
+                                    Some(inner) if target.named_child_count() == 1 => {
+                                        target = inner;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            target.kind() == "identifier"
+                                && matches_here(source[target.byte_range()].trim(), target)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    "named_expression" // ARM-walrus
+                        if current.child_by_field_name("name").is_some_and(|target| {
+                            target.kind() == "identifier"
+                                && matches_here(source[target.byte_range()].trim(), target)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    "for_statement" | "for_in_clause" // ARM-for
+                        if current.child_by_field_name("left").is_some_and(|left| {
+                            let mut bound = Vec::new();
+                            Self::python_target_spellings(left, source, &mut bound);
+                            matches_targets(&bound, left)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    "with_item" // ARM-with
+                        if current.child_by_field_name("value").is_some_and(|value| {
+                            let mut bound = Vec::new();
+                            Self::python_header_as_targets(value, source, &mut bound);
+                            matches_targets(&bound, value)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    "except_clause" // ARM-except
+                        if Self::python_except_binds_mangled(current, source, mangled) =>
+                    {
+                        total += 1;
+                    }
+                    "case_pattern" => { // ARM-match
+                        let mut bound = Vec::new();
+                        Self::python_pattern_binds(current, source, &mut bound);
+                        if matches_targets(&bound, current) {
+                            total += 1;
+                        }
+                    }
+                    "delete_statement" => { // ARM-del
+                        let mut bound = std::collections::HashSet::new();
+                        Self::python_delete_binds(
+                            current,
+                            source,
+                            &std::collections::HashSet::new(),
+                            &mut bound,
+                        );
+                        if bound.iter().any(|held| matches_here(held, current)) {
+                            total += 1;
+                        }
+                    }
+                    "import_statement" | "import_from_statement" // ARM-import
+                        if Self::python_import_binds_strict(current, source, mangled) =>
+                    {
+                        total += 1;
+                    }
+                    "type_alias_statement" // ARM-typealias
+                        if current.child_by_field_name("left").is_some_and(|left| {
+                            let mut bound = Vec::new();
+                            Self::python_target_spellings(left, source, &mut bound);
+                            matches_targets(&bound, left)
+                        }) =>
+                    {
+                        total += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push((child, direct, cell));
+            }
+        }
+        total
+    }
+
+    /// Every identifier a store target can write, mirroring the
+    /// inclusive counter walk: attributes and subscripts report
+    /// their leaves, so `a.b` counts for `b` exactly when the
+    /// shared counter sees it. Effective comparison happens at
+    /// the call site, never here.
+    fn python_target_spellings(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+        if node.kind() == "identifier" {
+            let text = source[node.byte_range()].trim().to_string();
+            if !text.is_empty() {
+                out.push(text);
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            Self::python_target_spellings(child, source, out);
+        }
+    }
+
+    /// Writes binding the module through `global` declarations: for
+    /// every nested scope whose own body declares the name global,
+    /// the writes that body holds, deeper scopes kept opaque (each
+    /// declaring scope counts once, through its own listing). Class
+    /// suites count like function bodies; lambdas never declare.
+    fn python_global_scope_writes(
+        scope_body: tree_sitter::Node,
+        source: &str,
+        name: &str,
+    ) -> usize {
+        let mut count = 0;
+        let mut stack = vec![scope_body];
+        while let Some(current) = stack.pop() {
+            if matches!(current.kind(), "function_definition" | "class_definition")
+                && current.id() != scope_body.id()
+            {
+                if let Some(body) = current.child_by_field_name("body") {
+                    if Self::python_declares(current, source, name, "global_statement") {
+                        count += Self::python_count_writes(
+                            body,
+                            source,
+                            name,
+                            true,
+                            PythonCountMode::Alias,
+                        );
+                    }
+                }
+            }
+            if current.kind() == "lambda" && current.id() != scope_body.id() {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Recursive write counter behind `python_alias_writes`. `nested`
+    /// makes every nested definition opaque: module scope, and
+    /// declaring bodies counted for the module.
+    /// `mode` separates the alias proof (which a `del` ends) from
+    /// right-hand-side readers (where a `del` takes nothing away).
+    fn python_count_writes(
+        node: tree_sitter::Node,
+        source: &str,
+        name: &str,
+        nested: bool,
+        mode: PythonCountMode,
+    ) -> usize {
+        let mut count = 0;
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            let kind = current.kind();
+            if matches!(kind, "function_definition" | "class_definition" | "lambda")
+                && current.id() != node.id()
+            {
+                // Nested def/class names bind this scope; lambda
+                // walruses do too. Bodies stay opaque otherwise.
+                if matches!(kind, "function_definition" | "class_definition")
+                    && current
+                        .child_by_field_name("name")
+                        .is_some_and(|id| source[id.byte_range()].trim() == name)
+                {
+                    count += 1;
+                }
+                if kind == "lambda" {
+                    if mode == PythonCountMode::Own {
+                        // Own mode sees header walruses only: a body
+                        // walrus runs in the lambda's scope, a header
+                        // one in this body's.
+                        if let Some(parameters) = current.child_by_field_name("parameters") {
+                            count += Self::python_header_walruses(parameters, source, name).len();
+                        }
+                    } else {
+                        count += Self::python_lambda_walruses(current, source, name);
+                    }
+                    continue;
+                }
+                if nested || !Self::python_declares(current, source, name, "nonlocal_statement") {
+                    // Headers still bind: count their walrus targets
+                    // here; the fallthrough path counts them by descent.
+                    count += Self::python_header_walruses(current, source, name).len();
+                    continue;
+                }
+            }
+            // Own mode counts a use-scope shadow here, before the
+            // shared arms (which must not see these nodes again:
+            // their target_binds would double-count and break the
+            // late threshold): name leaves for plain and loop targets
+            // (never attribute or subscript stores), never
+            // comprehension targets, and for a type alias only its
+            // own name. Walruses below still count by descent.
+            if mode == PythonCountMode::Own
+                && matches!(
+                    kind,
+                    "assignment" | "for_statement" | "for_in_clause" | "type_alias_statement"
+                )
+            {
+                if Self::python_own_binds(current, source, name) {
+                    count += 1;
+                }
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+                continue;
+            }
+            match kind {
+                "assignment"
+                    if current
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, name)) =>
+                {
+                    count += 1;
+                }
+                "named_expression"
+                    if current.child_by_field_name("name").is_some_and(|target| {
+                        target.kind() == "identifier" && source[target.byte_range()].trim() == name
+                    }) =>
+                {
+                    count += 1;
+                }
+                "augmented_assignment"
+                    if current.child_by_field_name("left").is_some_and(|left| {
+                        // The one-name tuple pattern the grammar makes of
+                        // `(A) += v` still stores the name; anything else
+                        // wrapped (an attribute, a subscript) stores
+                        // through it, never the name itself.
+                        let mut target = left;
+                        while target.kind() == "tuple_pattern" {
+                            match target.named_child(0) {
+                                Some(inner) if target.named_child_count() == 1 => {
+                                    target = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                        target.kind() == "identifier" && source[target.byte_range()].trim() == name
+                    }) =>
+                {
+                    count += 1;
+                }
+                "import_statement" | "import_from_statement" => {
+                    count += Self::python_import_binds(current, source, name);
+                }
+                "for_statement" | "for_in_clause"
+                    if current
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, name)) =>
+                {
+                    count += 1;
+                }
+                "with_item"
+                    if current.child_by_field_name("value").is_some_and(|value| {
+                        let mut bound = Vec::new();
+                        Self::python_header_as_targets(value, source, &mut bound);
+                        bound.iter().any(|held| held == name)
+                    }) =>
+                {
+                    count += 1;
+                }
+                "except_clause" if Self::python_except_binds(current, source, name) => {
+                    count += 1;
+                }
+                "case_pattern" => {
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(current, source, &mut bound);
+                    if bound.iter().any(|held| held == name) {
+                        count += 1;
+                    }
+                    continue;
+                }
+                "delete_statement"
+                    if mode != PythonCountMode::Rhs && {
+                        let mut bound = std::collections::HashSet::new();
+                        Self::python_delete_binds(
+                            current,
+                            source,
+                            &std::collections::HashSet::new(),
+                            &mut bound,
+                        );
+                        bound.contains(name)
+                    } =>
+                {
+                    count += 1;
+                }
+                "type_alias_statement"
+                    if current
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, name)) =>
+                {
+                    count += 1;
+                }
+                _ => {}
+            }
+            if kind == "parameters" && current.parent().is_some_and(|p| p.id() == node.id()) {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    if child.kind() == "identifier" && source[child.byte_range()].trim() == name {
+                        count += 1;
+                    }
+                }
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Whether one statement binds the name as a use-scope shadow:
+    /// name leaves for plain and loop targets (never attribute or
+    /// subscript stores), never comprehension targets, and for a
+    /// type alias only its own name (never its parameters).
+    fn python_own_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        match node.kind() {
+            "assignment" | "for_statement" => {
+                node.child_by_field_name("left").is_some_and(|left| {
+                    let mut bound = Vec::new();
+                    Self::python_left_binds(left, source, &mut bound, true);
+                    bound.iter().any(|held| held == name)
+                })
+            }
+            "for_in_clause" => false,
+            "type_alias_statement" => node
+                .child_by_field_name("left")
+                .and_then(|left| Self::python_type_alias_name(left, source))
+                .is_some_and(|held| held == name),
+            _ => false,
+        }
+    }
+
+    /// The name one type alias binds: the alias itself, never its
+    /// type parameters. `type A[T] = T` binds A; `type T[A] = A`
+    /// only reads it.
+    fn python_type_alias_name(node: tree_sitter::Node, source: &str) -> Option<String> {
+        if node.kind() != "type" {
+            return None;
+        }
+        let inner = node.named_child(0)?;
+        let name_node = if inner.kind() == "generic_type" {
+            inner.named_child(0)?
+        } else {
+            inner
+        };
+        (name_node.kind() == "identifier")
+            .then(|| source[name_node.byte_range()].trim().to_string())
+    }
+
+    /// Whether a binding target position names the alias.
+    fn python_target_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        if node.kind() == "identifier" {
+            return source[node.byte_range()].trim() == name;
+        }
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "identifier" {
+                if source[current.byte_range()].trim() == name {
+                    return true;
+                }
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether an except clause binds the name through its header
+    /// `as` target. A nested `as` in the suite binds in its own
+    /// statement, never here. The grammar folds `except E as A` into
+    /// the value's `as_pattern`, so the value holds the target.
+    fn python_except_binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut bound = Vec::new();
+        if let Some(value) = node.child_by_field_name("value") {
+            Self::python_header_as_targets(value, source, &mut bound);
+        }
+        bound.iter().any(|held| held == name)
+    }
+
+    /// Names bound by explicit `as` targets under one header node:
+    /// every `as_pattern_target` in the subtree, with tuple and list
+    /// leaves. Parenthesized, conditional and multi-item headers nest
+    /// them; the walk finds them all. Anything else in the header —
+    /// the context expression, the exception type — is a read, never
+    /// a bind, and contributes nothing.
+    fn python_header_as_targets(node: tree_sitter::Node, source: &str, out: &mut Vec<String>) {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "as_pattern_target" {
+                Self::python_left_binds(current, source, out, true);
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+
+    /// The head of a dotted import name: the first identifier
+    /// child, not a text split, so `import A .b` binds `A` exactly
+    /// like `import A.b` does.
+    fn python_dotted_head<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> &'a str {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "identifier" {
+                return source[child.byte_range()].trim();
+            }
+        }
+        source[node.byte_range()].trim()
+    }
+
+    /// How many bindings of the name one import statement carries: a
+    /// star binds everything (counts one here; R3 counts it too).
+    fn python_import_binds(node: tree_sitter::Node, source: &str, name: &str) -> usize {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.kind() == "wildcard_import" {
+                return 1;
+            }
+        }
+        let mut count = 0;
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "aliased_import" {
+                let bound = current
+                    .child_by_field_name("alias")
+                    .or_else(|| current.child_by_field_name("name"));
+                if bound.is_some_and(|id| {
+                    let text = source[id.byte_range()].trim();
+                    text == name || Self::python_dotted_head(id, source) == name
+                }) {
+                    count += 1;
+                }
+                continue;
+            }
+            if current.kind() == "dotted_name"
+                && current.parent().is_some_and(|p| p.id() == node.id())
+            {
+                if Self::python_dotted_head(current, source) == name {
+                    count += 1;
+                }
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Whether one scope declares the name with the given statement
+    /// kind in its own body: nested definitions prune the way they
+    /// do everywhere else, so a declaration inside a deeper scope
+    /// never qualifies its enclosing scopes. A nonlocal declaration
+    /// sends writes to the capture scope; a global one sends them
+    /// to the module.
+    fn python_declares(node: tree_sitter::Node, source: &str, name: &str, stmt_kind: &str) -> bool {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == stmt_kind {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    if child.kind() == "identifier" && source[child.byte_range()].trim() == name {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if current.id() != node.id()
+                && matches!(
+                    current.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Walrus targets of one name in one lambda. Its defaults run
+    /// where the lambda is created, so the shared helper counts
+    /// them, lambdas nested in them included. The body is the
+    /// lambda's own scope: the scan below still counts its walruses
+    /// (an over-veto) but skips the parameters the helper counted
+    /// and every lambda the body creates.
+    fn python_lambda_walruses(node: tree_sitter::Node, source: &str, name: &str) -> usize {
+        let mut count = 0;
+        if let Some(parameters) = node.child_by_field_name("parameters") {
+            count += Self::python_header_walruses(parameters, source, name).len();
+        }
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "named_expression"
+                && current.child_by_field_name("name").is_some_and(|target| {
+                    target.kind() == "identifier" && source[target.byte_range()].trim() == name
+                })
+            {
+                count += 1;
+            }
+            if current.id() != node.id()
+                && matches!(
+                    current.kind(),
+                    "function_definition"
+                        | "class_definition"
+                        | "lambda"
+                        | "parameters"
+                        | "lambda_parameters"
+                )
+            {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Whether the assignment sits under a guard: anything but a
+    /// plain (block, expression statement, chained assignment) chain
+    /// between it and the scope body guards it.
+    fn python_assign_guarded(assign: tree_sitter::Node, scope_body: tree_sitter::Node) -> bool {
+        let mut current = assign.parent();
+        while let Some(node) = current {
+            if node.id() == scope_body.id() {
+                return false;
+            }
+            if !matches!(node.kind(), "block" | "expression_statement" | "assignment") {
+                return true;
+            }
+            current = node.parent();
+        }
+        false
+    }
+
+    /// Whether the scope declares the name global or nonlocal: such a
+    /// capture reads the scope's skip list, never its class.
+    fn python_scope_skips(scope_body: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut stack = vec![scope_body];
+        while let Some(current) = stack.pop() {
+            if matches!(current.kind(), "global_statement" | "nonlocal_statement") {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    if child.kind() == "identifier" && source[child.byte_range()].trim() == name {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            if current.id() != scope_body.id()
+                && matches!(
+                    current.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether the right-hand side is clean at capture: it names
+    /// a class the scope chain resolves, through the same lookup
+    /// other names resolve through. An import, a missing binding,
+    /// or anything but a class fires R2. A body runs after its
+    /// scope finishes loading, so the lookup stays flow-insensitive
+    /// here; rebinding after capture belongs to R4.
+    fn python_flow_bound(built: &PythonCallScopes, cap_at: usize, rhs: &str) -> bool {
+        Self::python_class_lookup(
+            &built.scopes,
+            &built.scope_classes,
+            &built.body_classes,
+            cap_at,
+            rhs,
+        )
+        .is_none()
+    }
+
+    /// How many times the defining scope binds the right-hand side:
+    /// class definitions file-wide, module-top-level non-class
+    /// writes, nested global declarations, one per star import.
+    /// Exactly one proves; on a direct call R3 fires alone.
+    fn python_rhs_bindings(root: tree_sitter::Node, source: &str, rhs: &str) -> usize {
+        // Class definitions count file-wide (function-local classes
+        // included); every other binding counts at module level.
+        let mut count = 0;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "class_definition"
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|id| source[id.byte_range()].trim() == rhs)
+            {
+                count += 1;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        // Module-top-level non-class writes, nested global
+        // declarations, and one per wildcard statement.
+        count += Self::python_module_writes(root, source, rhs);
+        if Self::python_has_wildcard(root) {
+            count += 1;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "function_definition" | "lambda") && node.id() != root.id() {
+                count += Self::python_global_decls(node, source, rhs);
+                continue;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Nested `global rhs` declarations: each binds the module.
+    fn python_global_decls(node: tree_sitter::Node, source: &str, rhs: &str) -> usize {
+        let mut count = 0;
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "global_statement" {
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    if child.kind() == "identifier" && source[child.byte_range()].trim() == rhs {
+                        count += 1;
+                    }
+                }
+                continue;
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        count
+    }
+
+    /// Module-top-level non-class writes of one spelling.
+    fn python_module_writes(root: tree_sitter::Node, source: &str, rhs: &str) -> usize {
+        let mut count = 0;
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            if matches!(child.kind(), "function_definition" | "class_definition") {
+                // Headers still bind at module level.
+                count += Self::python_header_walruses(child, source, rhs).len();
+                continue;
+            }
+            // A top-level class still counts through the class walk
+            // above; here only non-class writes matter.
+            count += Self::python_count_writes(child, source, rhs, true, PythonCountMode::Rhs);
+        }
+        count
+    }
+
+    /// Whether the file carries a star import (binds every name).
+    /// One predicate feeds R3 and N1's `object` check, so weakening it
+    /// flips both together.
+    fn python_has_wildcard(root: tree_sitter::Node) -> bool {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "wildcard_import" {
+                return true;
+            }
+            if node.id() != root.id()
+                && matches!(
+                    node.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                )
+            {
+                continue;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Any other binding of the RHS in the capture function or the
+    /// functions between it and the module. Class statements named
+    /// for the RHS belong to R3. Where R2 already fired, only
+    /// post-capture writes count, so one fact draws one veto.
+    fn python_rhs_rebound(
+        root: tree_sitter::Node,
+        scope_body: tree_sitter::Node,
+        source: &str,
+        cap_at: usize,
+        rhs: &str,
+        rhs_dirty_at_capture: bool,
+    ) -> bool {
+        if scope_body.id() == root.id() {
+            return false;
+        }
+        // Seed the walk at the alias assignment: a body block starts
+        // at its first statement, so seeding at the block start can
+        // land inside a nested definition instead of the capture
+        // scope. The assignment always sits in the capture scope
+        // itself (nested scopes prune in scope_assign).
+        let mut func = Self::python_function_at(root, cap_at);
+        while let Some(node) = func {
+            let body = node.child_by_field_name("body");
+            if let Some(body) = body {
+                if Self::python_scope_rebinds(body, source, rhs, cap_at, rhs_dirty_at_capture) {
+                    return true;
+                }
+            }
+            let start = node.start_byte();
+            if start == 0 {
+                break;
+            }
+            func = Self::python_function_at(root, start - 1);
+        }
+        false
+    }
+
+    /// Whether one body rebinds the RHS outside its own class
+    /// statements: writes, imports, walruses, with/except/case/del
+    /// targets, parameters (they are R4's), nested def names. Class
+    /// statements named for the RHS belong to R3 and never fire here.
+    fn python_scope_rebinds(
+        body: tree_sitter::Node,
+        source: &str,
+        rhs: &str,
+        cap_at: usize,
+        post_only: bool,
+    ) -> bool {
+        // The body's own function parameters bind first. A parameter
+        // shadows the capture itself, not just later writes, so this
+        // check stays unconditional under post_only: a parameter named
+        // for the RHS means the alias no longer proves the class.
+        if let Some(func) = body.parent().filter(|parent| {
+            parent.kind() == "function_definition"
+                && parent
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == body.id())
+        }) {
+            if func
+                .child_by_field_name("parameters")
+                .is_some_and(|params| Self::python_params_bind(params, source, rhs))
+            {
+                return true;
+            }
+        }
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            let kind = node.kind();
+            if kind == "class_definition" {
+                // RHS's own class statements belong to R3; a walrus in
+                // the header still rebinds here.
+                if Self::python_header_walruses(node, source, rhs)
+                    .iter()
+                    .any(|(at, _)| !post_only || *at > cap_at)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if matches!(kind, "function_definition" | "lambda") && node.id() != body.id() {
+                // Nested names bind here: the def name itself does.
+                if node.child_by_field_name("name").is_some_and(|id| {
+                    source[id.byte_range()].trim() == rhs
+                        && (!post_only || node.start_byte() > cap_at)
+                }) {
+                    return true;
+                }
+                // Headers still bind here.
+                if Self::python_header_walruses(node, source, rhs)
+                    .iter()
+                    .any(|(at, _)| !post_only || *at > cap_at)
+                {
+                    return true;
+                }
+                continue;
+            }
+            let mut hit = false;
+            match kind {
+                "assignment" => {
+                    hit = node
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, rhs));
+                }
+                "named_expression" => {
+                    hit = node.child_by_field_name("name").is_some_and(|target| {
+                        target.kind() == "identifier" && source[target.byte_range()].trim() == rhs
+                    });
+                }
+                "augmented_assignment" => {
+                    hit = node.child_by_field_name("left").is_some_and(|left| {
+                        left.kind() == "identifier" && source[left.byte_range()].trim() == rhs
+                    });
+                }
+                "import_statement" | "import_from_statement" => {
+                    hit = Self::python_import_binds(node, source, rhs) > 0;
+                }
+                "for_statement" | "for_in_clause" => {
+                    hit = node
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, rhs));
+                }
+                "with_item" => {
+                    hit = node.child_by_field_name("value").is_some_and(|value| {
+                        let mut bound = Vec::new();
+                        Self::python_header_as_targets(value, source, &mut bound);
+                        bound.iter().any(|held| held == rhs)
+                    });
+                }
+                "except_clause" => {
+                    // The header counts, but the suite still walks: a
+                    // later write in the handler rebinds too, so a
+                    // gated header hit must not prune the descent.
+                    if Self::python_except_binds(node, source, rhs)
+                        && (!post_only || node.start_byte() > cap_at)
+                    {
+                        return true;
+                    }
+                }
+                "case_pattern" => {
+                    let mut bound = Vec::new();
+                    Self::python_pattern_binds(node, source, &mut bound);
+                    hit = bound.iter().any(|held| held == rhs);
+                }
+                "delete_statement" => {
+                    let mut bound = std::collections::HashSet::new();
+                    Self::python_delete_binds(
+                        node,
+                        source,
+                        &std::collections::HashSet::new(),
+                        &mut bound,
+                    );
+                    hit = bound.contains(rhs);
+                }
+                "global_statement" | "nonlocal_statement" => {
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" && source[child.byte_range()].trim() == rhs
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if hit {
+                if !post_only || node.start_byte() > cap_at {
+                    return true;
+                }
+                continue;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// One link of the chain: the class itself is plain and every
+    /// base resolves.
+    fn python_class_link_proves(
+        ctx: &PythonChainCtx,
+        rhs: &str,
+        def: tree_sitter::Node,
+        budget: i64,
+        memo: &mut std::collections::HashMap<(usize, i64), bool>,
+        evals: &mut u64,
+    ) -> PythonChainProof {
+        if def
+            .parent()
+            .is_some_and(|parent| parent.kind() == "decorated_definition")
+        {
+            return PythonChainProof::VetoN1;
+        }
+        let Some(superclasses) = def.child_by_field_name("superclasses") else {
+            return Self::python_chain_qualified(ctx.built, ctx.root, ctx.source, rhs, def)
+                .map_or(PythonChainProof::VetoN1, PythonChainProof::Proven);
+        };
+        let mut cursor = superclasses.walk();
+        for base in superclasses.children(&mut cursor) {
+            if base.kind() == "keyword_argument" || base.kind() == "comment" {
+                // `metaclass=` and other keywords are not bases; a
+                // keyworded header never proves.
+                return PythonChainProof::VetoN1;
+            }
+            if !base.is_named() {
+                continue;
+            }
+            let text = ctx.source[base.byte_range()].trim();
+            if text.starts_with("**") {
+                // `**` unpacking never proves.
+                return PythonChainProof::VetoN1;
+            }
+            if text.starts_with('*') {
+                // `*` unpacking never proves.
+                return PythonChainProof::VetoN1;
+            }
+            if base.kind() != "identifier" {
+                // Calls, subscripts, attributes: fail closed.
+                return PythonChainProof::VetoN1;
+            }
+            if text == "object" {
+                // Innermost first: a non-class binding in an
+                // enclosing function refuses (B2); otherwise only a
+                // module binding of `object` refuses (N1).
+                if Self::python_enclosing_binds(ctx.root, ctx.source, ctx.cap_at, text) {
+                    return PythonChainProof::VetoB2;
+                }
+                if Self::python_module_binds(ctx.root, ctx.source, "object") {
+                    return PythonChainProof::VetoN1;
+                }
+                continue;
+            }
+            if Self::python_import_only(ctx.root, ctx.source, text) {
+                continue;
+            }
+            // Same-file class: innermost-first; a non-class binding
+            // in an enclosing function refuses (B2).
+            if Self::python_enclosing_binds(ctx.root, ctx.source, ctx.cap_at, text) {
+                return PythonChainProof::VetoB2;
+            }
+            match Self::python_base_chain_proves(ctx, text, budget - 1, memo, evals) {
+                PythonChainProof::Proven(_) => continue,
+                PythonChainProof::Abstain => return PythonChainProof::Abstain,
+                other => return other,
+            }
+        }
+        Self::python_chain_qualified(ctx.built, ctx.root, ctx.source, rhs, def)
+            .map_or(PythonChainProof::VetoN1, PythonChainProof::Proven)
+    }
+
+    /// The base chain proves one spelling: every link plain, every
+    /// base resolved, depth within budget. Several definitions
+    /// Abstain to R3; the memo shares pass/fail across links, keyed
+    /// by definition identity with the remaining budget.
+    fn python_base_chain_proves(
+        ctx: &PythonChainCtx,
+        rhs: &str,
+        budget: i64,
+        memo: &mut std::collections::HashMap<(usize, i64), bool>,
+        evals: &mut u64,
+    ) -> PythonChainProof {
+        if budget <= 0 {
+            return PythonChainProof::VetoN1;
+        }
+        let mut defs = Vec::new();
+        Self::python_class_defs(ctx.root, ctx.source, rhs, &mut defs);
+        if defs.len() != 1 {
+            return PythonChainProof::Abstain;
+        }
+        let def = defs[0];
+        if let Some(hit) = memo.get(&(def.id(), budget)) {
+            return if *hit {
+                Self::python_chain_qualified(ctx.built, ctx.root, ctx.source, rhs, def)
+                    .map_or(PythonChainProof::VetoN1, PythonChainProof::Proven)
+            } else {
+                PythonChainProof::VetoN1
+            };
+        }
+        *evals += 1;
+        let proof = Self::python_class_link_proves(ctx, rhs, def, budget, memo, evals);
+        // B2 and N1 share the memo: both refuse the same shape.
+        // The veto kind is recomputed below; the memo stores only
+        // pass or fail.
+        let passed = matches!(proof, PythonChainProof::Proven(_));
+        memo.insert((def.id(), budget), passed);
+        proof
+    }
+
+    /// Collect class definitions spelling one name, file-wide.
+    fn python_class_defs<'a>(
+        node: tree_sitter::Node<'a>,
+        source: &str,
+        rhs: &str,
+        out: &mut Vec<tree_sitter::Node<'a>>,
+    ) {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if current.kind() == "class_definition"
+                && current
+                    .child_by_field_name("name")
+                    .is_some_and(|id| source[id.byte_range()].trim() == rhs)
+            {
+                out.push(current);
+            }
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+
+    /// The qualified owner of one class definition: the innermost
+    /// scope table spelling it, read straight from the scope-class
+    /// maps.
+    fn python_chain_qualified(
+        built: &PythonCallScopes,
+        root: tree_sitter::Node,
+        _source: &str,
+        rhs: &str,
+        def: tree_sitter::Node,
+    ) -> Option<String> {
+        let mut best: Option<(usize, String)> = None;
+        for (idx, map) in built.scope_classes.iter() {
+            if let Some(qualified) = map.get(rhs) {
+                let (start, end) = idx.map_or((root.start_byte(), root.end_byte()), |i| {
+                    built
+                        .scopes
+                        .get(i)
+                        .map_or((root.start_byte(), root.end_byte()), |(s, e, _, _)| {
+                            (*s, *e)
+                        })
+                });
+                if def.start_byte() >= start && def.end_byte() <= end {
+                    let len = end - start;
+                    let narrower = match &best {
+                        None => true,
+                        Some((held, _)) => len < *held,
+                    };
+                    if narrower {
+                        best = Some((len, qualified.clone()));
+                    }
+                }
+            }
+        }
+        best.map(|(_, qualified)| qualified)
+    }
+
+    /// Whether an enclosing function of one byte binds the name as
+    /// anything but a class: parameters, writes, imports, def names.
+    /// Innermost first; the module belongs to N1.
+    fn python_enclosing_binds(
+        root: tree_sitter::Node,
+        source: &str,
+        cap_at: usize,
+        name: &str,
+    ) -> bool {
+        let mut func = Self::python_function_at(root, cap_at);
+        while let Some(node) = func {
+            let body = node.child_by_field_name("body");
+            if let Some(body) = body {
+                if Self::python_nonclass_binds(body, source, name) {
+                    return true;
+                }
+            }
+            let start = node.start_byte();
+            if start == 0 {
+                break;
+            }
+            func = Self::python_function_at(root, start - 1);
+        }
+        false
+    }
+
+    /// Non-class bindings of one name in one body (nested scopes
+    /// opaque): parameters, writes, imports, def names.
+    fn python_nonclass_binds(body: tree_sitter::Node, source: &str, name: &str) -> bool {
+        // Parameters bind the scope itself.
+        if let Some(func) = body.parent() {
+            if func.kind() == "function_definition"
+                && func
+                    .child_by_field_name("parameters")
+                    .is_some_and(|params| {
+                        let mut cursor = params.walk();
+                        let mut found = false;
+                        for child in params.children(&mut cursor) {
+                            if child.kind() == "identifier"
+                                && source[child.byte_range()].trim() == name
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    })
+            {
+                return true;
+            }
+        }
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            let kind = node.kind();
+            if matches!(kind, "function_definition" | "class_definition" | "lambda")
+                && node.id() != body.id()
+            {
+                // A nested def name binds here; class names bind
+                // classes (B2 only refuses the rest). Anything deeper
+                // is opaque.
+                if kind == "function_definition"
+                    && node
+                        .child_by_field_name("name")
+                        .is_some_and(|id| source[id.byte_range()].trim() == name)
+                {
+                    return true;
+                }
+                // Headers still bind here.
+                if !Self::python_header_walruses(node, source, name).is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            match kind {
+                "assignment" | "augmented_assignment" => {
+                    if node.child_by_field_name("left").is_some_and(|left| {
+                        (left.kind() == "identifier" && source[left.byte_range()].trim() == name)
+                            || Self::python_target_binds(left, source, name)
+                    }) {
+                        return true;
+                    }
+                }
+                "named_expression" => {
+                    if node.child_by_field_name("name").is_some_and(|target| {
+                        target.kind() == "identifier" && source[target.byte_range()].trim() == name
+                    }) {
+                        return true;
+                    }
+                }
+                "import_statement" | "import_from_statement" => {
+                    if Self::python_import_binds(node, source, name) > 0 {
+                        return true;
+                    }
+                }
+                "for_statement" | "for_in_clause"
+                    if node
+                        .child_by_field_name("left")
+                        .is_some_and(|left| Self::python_target_binds(left, source, name)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether the module binds a name at top level (or through a
+    /// star, which binds everything).
+    fn python_module_binds(root: tree_sitter::Node, source: &str, name: &str) -> bool {
+        if Self::python_has_wildcard(root) {
+            return true;
+        }
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            if matches!(child.kind(), "function_definition" | "class_definition") {
+                continue;
+            }
+            if Self::python_count_writes(child, source, name, true, PythonCountMode::Rhs) > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a name's module-top-level bindings are imports alone.
+    fn python_import_only(root: tree_sitter::Node, source: &str, name: &str) -> bool {
+        let mut imported = false;
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            if matches!(child.kind(), "function_definition" | "class_definition") {
+                continue;
+            }
+            if matches!(child.kind(), "import_statement" | "import_from_statement") {
+                if Self::python_import_binds(child, source, name) > 0 {
+                    imported = true;
+                }
+                continue;
+            }
+            if child.kind() == "wildcard_import" {
+                return false;
+            }
+            if Self::python_count_writes(child, source, name, true, PythonCountMode::Rhs) > 0 {
+                return false;
+            }
+        }
+        imported
+    }
+
+    /// Whether the capture scope reads the name anywhere but the
+    /// judged use: nested definitions count (their headers read at
+    /// definition time), comprehensions stay transparent, and the
+    /// judged use never vetoes itself. Bodies-only scans def and
+    /// lambda bodies, never headers; skip-lambda prunes lambdas.
+    fn python_nested_load(
+        scope_body: tree_sitter::Node,
+        source: &str,
+        assign: tree_sitter::Node,
+        name: &str,
+        use_byte: usize,
+        bodies_only: bool,
+        skip_lambda: bool,
+    ) -> bool {
+        fn loads(
+            node: tree_sitter::Node,
+            source: &str,
+            name: &str,
+            assign: tree_sitter::Node,
+            use_byte: usize,
+            exempt: &[(usize, usize)],
+            scope_body: tree_sitter::Node,
+        ) -> bool {
+            use unicode_normalization::UnicodeNormalization;
+            let mut stack = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+            while let Some(current) = stack.pop() {
+                if current.id() == assign.id() {
+                    continue;
+                }
+                if current.kind() == "nonlocal_statement" || current.kind() == "global_statement" {
+                    // Declarations, not reads.
+                    continue;
+                }
+                if current.kind() == "identifier" {
+                    // The judged use never vetoes itself.
+                    if current.start_byte() == use_byte {
+                        continue;
+                    }
+                    let text = source[current.byte_range()].trim();
+                    let in_exempt =
+                        exempt.iter().any(|(start, end)| {
+                            current.start_byte() >= *start && current.end_byte() <= *end
+                        }) && !TreeSitterAnalyzer::python_in_deferred_scope(current, scope_body);
+                    if !in_exempt && text.nfkc().eq(name.nfkc()) && !is_write_position(current) {
+                        return true;
+                    }
+                    continue;
+                }
+                if matches!(
+                    current.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                ) {
+                    continue;
+                }
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            return false;
+            fn is_write_position(node: tree_sitter::Node) -> bool {
+                let Some(parent) = node.parent() else {
+                    return false;
+                };
+                match parent.kind() {
+                    "assignment" | "augmented_assignment" => parent
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left.id() == node.id()),
+                    "named_expression" => parent
+                        .child_by_field_name("name")
+                        .is_some_and(|target| target.id() == node.id()),
+                    "for_statement" | "for_in_clause" => {
+                        parent.child_by_field_name("left").is_some_and(|left| {
+                            left.id() == node.id()
+                                || left
+                                    .descendant_for_byte_range(node.start_byte(), node.end_byte())
+                                    .is_some_and(|found| found.id() == node.id())
+                        })
+                    }
+                    _ => false,
+                }
+            }
+        }
+        fn binds(node: tree_sitter::Node, source: &str, name: &str) -> bool {
+            use unicode_normalization::UnicodeNormalization;
+            if node.kind() == "lambda"
+                && node
+                    .child_by_field_name("parameters")
+                    .is_some_and(|params| {
+                        let mut cursor = params.walk();
+                        let mut found = false;
+                        for child in params.children(&mut cursor) {
+                            if child.kind() == "identifier"
+                                && source[child.byte_range()].trim().nfkc().eq(name.nfkc())
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    })
+            {
+                return true;
+            }
+            if node.kind() == "for_in_clause"
+                && node
+                    .child_by_field_name("left")
+                    .is_some_and(|left| TreeSitterAnalyzer::python_target_binds(left, source, name))
+            {
+                return true;
+            }
+            if matches!(node.kind(), "function_definition" | "class_definition")
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|id| source[id.byte_range()].trim().nfkc().eq(name.nfkc()))
+            {
+                return true;
+            }
+            false
+        }
+        // Body-use positions: decorators, default values and
+        // non-generic bases of defs and classes directly in the
+        // capture body run there, so loads inside them never veto,
+        // except beneath a lambda or genexp, including its eager
+        // parts.
+        let exempt = Self::python_body_use_ranges(scope_body);
+        let mut stack = vec![scope_body];
+        while let Some(node) = stack.pop() {
+            let kind = node.kind();
+            let boundary = if bodies_only {
+                matches!(kind, "function_definition" | "lambda")
+            } else {
+                matches!(
+                    kind,
+                    "function_definition"
+                        | "lambda"
+                        | "class_definition"
+                        | "generator_expression"
+                        | "type_alias_statement"
+                )
+            };
+            if boundary && node.id() != scope_body.id() {
+                if kind == "lambda" && skip_lambda {
+                    continue;
+                }
+                if binds(node, source, name) {
+                    continue;
+                }
+                // Bodies-only scans a def or lambda body, never
+                // its header: annotations, bounds and defaults there
+                // read at definition time.
+                let target = if bodies_only && matches!(kind, "function_definition" | "lambda") {
+                    node.child_by_field_name("body").unwrap_or(node)
+                } else {
+                    node
+                };
+                if loads(target, source, name, assign, use_byte, &exempt, scope_body) {
+                    return true;
+                }
+                // Descend: nested boundaries earn their own scan, so
+                // a reader two scopes down still vetoes.
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+                continue;
+            }
+            if matches!(
+                kind,
+                "list_comprehension"
+                    | "set_comprehension"
+                    | "dictionary_comprehension"
+                    | "comprehension_clause"
+                    | "for_in_clause"
+            ) {
+                // Transparent: contents read at body level.
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Whether a load sits inside a lambda or genexp below the
+    /// capture scope. Their bodies run later and may close over
+    /// the cell; their eager parts (lambda defaults, the first
+    /// iterable) are refused too, so one rule covers the whole
+    /// boundary, as it already does in the body.
+    fn python_in_deferred_scope(node: tree_sitter::Node, stop: tree_sitter::Node) -> bool {
+        let mut up = node.parent();
+        while let Some(above) = up {
+            if above.id() == stop.id() {
+                break;
+            }
+            if matches!(above.kind(), "lambda" | "generator_expression") {
+                return true;
+            }
+            up = above.parent();
+        }
+        false
+    }
+
+    /// Byte ranges of the capture body's definition-time positions:
+    /// decorators and default values of directly nested defs, and
+    /// the bases of directly nested non-generic classes. Loads
+    /// there run where the capture runs, so they never veto unless
+    /// a lambda or genexp wraps them.
+    fn python_body_use_ranges(scope_body: tree_sitter::Node) -> Vec<(usize, usize)> {
+        fn defaults(node: tree_sitter::Node, out: &mut Vec<(usize, usize)>) {
+            let mut stack = vec![node];
+            while let Some(current) = stack.pop() {
+                if matches!(
+                    current.kind(),
+                    "default_parameter" | "typed_default_parameter"
+                ) {
+                    if let Some(value) = current.child_by_field_name("value") {
+                        out.push((value.start_byte(), value.end_byte()));
+                    }
+                    continue;
+                }
+                if current.id() != node.id()
+                    && matches!(
+                        current.kind(),
+                        "function_definition" | "class_definition" | "lambda"
+                    )
+                {
+                    continue;
+                }
+                let mut cursor = current.walk();
+                for child in current.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut cursor = scope_body.walk();
+        for child in scope_body.children(&mut cursor) {
+            // Decorated defs and classes wrap in decorated_definition.
+            let mut target = child;
+            if target.kind() == "decorated_definition" {
+                let mut inner = target.walk();
+                for decorator in target.children(&mut inner) {
+                    if decorator.kind() == "decorator" {
+                        out.push((decorator.start_byte(), decorator.end_byte()));
+                    }
+                    if matches!(decorator.kind(), "function_definition" | "class_definition") {
+                        target = decorator;
+                    }
+                }
+            }
+            if target.kind() == "function_definition" {
+                if let Some(params) = target.child_by_field_name("parameters") {
+                    defaults(params, &mut out);
+                }
+            }
+            if target.kind() == "class_definition" {
+                let generic = target.child_by_field_name("type_parameters").is_some();
+                if !generic {
+                    if let Some(bases) = target.child_by_field_name("superclasses") {
+                        out.push((bases.start_byte(), bases.end_byte()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the use sits in a class suite smaller than any
+    /// function body around it: such a use reads the suite, never
+    /// an enclosing alias.
+    fn python_in_class_suite(root: tree_sitter::Node, byte: usize) -> bool {
+        fn smallest_body(
+            root: tree_sitter::Node,
+            byte: usize,
+            kind: &str,
+        ) -> Option<(usize, usize)> {
+            let mut best: Option<(usize, usize)> = None;
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if node.kind() == kind {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        if byte >= body.start_byte() && byte < body.end_byte() {
+                            let span = (body.start_byte(), body.end_byte());
+                            if best.is_none_or(|held| span.1 - span.0 < held.1 - held.0) {
+                                best = Some(span);
+                            }
+                        }
+                    }
+                    // Still descend: nested classes nest bodies.
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            best
+        }
+        match (
+            smallest_body(root, byte, "function_definition"),
+            smallest_body(root, byte, "class_definition"),
+        ) {
+            (Some(f), Some(c)) => (c.1 - c.0) < (f.1 - f.0),
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+    /// The qualified class a bare name spells at one byte, through
+    /// the same scope chain other names resolve through: the
+    /// innermost function scope holding the name wins, then the
+    /// module. A name bound anywhere else — a parameter, a stamped
+    /// statement, a declaration — is found by the binding lookup
+    /// first and never reaches here, so this answers class or
+    /// nothing. Class bodies do not participate: a method body
+    /// cannot see them. Reads positioned for class-scope evaluation
+    /// instead — default values, decorators, and code directly in a
+    /// class body — consult the innermost enclosing class body,
+    /// order-checked, then fall back to the module. Flow-insensitive
+    /// within function and module scopes: a body runs after its
+    /// scope finishes loading, so a later definition is in place;
+    /// the only false proof is a read before the definition in the
+    /// same straight-line scope, which fails at runtime anyway. A
+    /// conditional definition stays visible.
+    fn python_class_lookup(
+        scopes: &[AccessScope],
+        scope_classes: &HashMap<Option<usize>, HashMap<String, String>>,
+        body_classes: &[(usize, usize, PythonBodyClasses)],
+        byte: usize,
+        name: &str,
+    ) -> Option<String> {
+        let mut chain: Vec<(usize, usize)> = scopes
+            .iter()
+            .enumerate()
+            .filter(|(_, (start, end, _, _))| byte >= *start && byte < *end)
+            .map(|(index, (start, end, _, _))| (end - start, index))
+            .collect();
+        chain.sort();
+        if !chain.is_empty() {
+            for (_, index) in &chain {
+                if let Some(hit) = scope_classes
+                    .get(&Some(*index))
+                    .and_then(|defined| defined.get(name))
+                {
+                    return Some(hit.clone());
+                }
+            }
+        } else {
+            let mut best: Option<&(usize, usize, PythonBodyClasses)> = None;
+            for body in body_classes {
+                if byte >= body.0
+                    && byte < body.1
+                    && best.is_none_or(|held| (body.1 - body.0) < (held.1 - held.0))
+                {
+                    best = Some(body);
+                }
+            }
+            if let Some((_, _, defs)) = best {
+                if let Some((_, qualified, def_at, _, _)) =
+                    defs.iter().find(|(known, _, _, _, _)| known == name)
+                {
+                    if *def_at <= byte {
+                        return Some(qualified.clone());
+                    }
+                }
+            }
+        }
+        scope_classes
+            .get(&None)
+            .and_then(|defined| defined.get(name))
+            .cloned()
+    }
+    /// What one scope's stamped timeline proves about a bare name at
+    /// one byte: the latest binding at or before the byte wins, and a
+    /// killing event before it unproves, whether or not a binding
+    /// timestamps the name. `None` means the scope never binds the
+    /// name — fall through to the outer scope. `Some` is the binding,
+    /// `None` inside it a name bound but unproven: a parameter or an
+    /// earlier statement shadows the outer scope whether or not it
+    /// proves a type. The answer pairs the winning write's type with
+    /// its value origin, or `None` where no write answers. Loop-back
+    /// reads stay a residual: a write later in the same loop is not
+    /// while the overlay walks, so a factory head shadowed only
+    /// after the read misproves, and the site pass kills reads of
+    /// rebound names, not of names their derivation read.
+    fn python_timeline_lookup(
+        bindings: &[PythonBinding],
+        events: &[(usize, Option<String>)],
+        byte: usize,
+        name: &str,
+    ) -> PythonResolved {
+        let mut latest: Option<(&Option<String>, &Option<PythonValueOrigin>)> = None;
+        for (at, known, proven, origin) in bindings {
+            if known == name && *at <= byte {
+                latest = Some((proven, origin));
+            }
+        }
+        // A killing event unproves even where a binding timestamps the
+        // name: loop-body writes stamp nothing, and conditional writes
+        // stamp only a conditional binding, but the name may still hold
+        // anything where the class table or a copy would read it. Kill
+        // records carry the name, never the right-hand side's type.
+        if events.iter().any(|(at, rebound)| {
+            *at < byte && rebound.as_deref().is_none_or(|rebound| rebound == name)
+        }) {
+            return Some((None, None));
+        }
+        latest.map(|(proven, origin)| (proven.clone(), *origin))
+    }
+
+    /// One rebinding statement into a scope's timeline, with its textual
+    /// event: an unannotated plain assignment proves what its
+    /// right-hand side proves, an annotation governs, and every other
+    /// binding form stamps unknown. The event byte is the end of the
+    /// bound name for plain and augmented assignments — the right-hand
+    /// side reads what the bind has not yet replaced — and the
+    /// statement start for everything else.
+    /// Returns whether the walk recurses: binding forms never nest a
+    /// scope, so only loop and conditional bodies do.
+    fn python_overlay_visit(
+        node: tree_sitter::Node,
+        source: &str,
+        resolve: &dyn Fn(usize, &str) -> PythonResolved,
+        attrs: &mut HashMap<String, HashMap<String, Option<String>>>,
+        ctx: PythonRebindCtx,
+        read: &PythonScopeRead<'_>,
+        write: &mut PythonScopeWrite<'_>,
+    ) -> bool {
+        // In a loop body the loop's head event owns every rebinding:
+        // stamping here would claim values the next iteration replaces.
+        // The loop walk records those events beside the loop itself.
+        let conditional = ctx == PythonRebindCtx::Conditional;
+        let in_loop = ctx == PythonRebindCtx::Loop;
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => false,
+            "assignment" => {
+                let Some(left) = node.child_by_field_name("left") else {
+                    return false;
+                };
+                // A walrus in the right-hand side binds at its own end,
+                // the way a visited one does: later reads see unknown.
+                // The arm never descends, so the prune sites above never
+                // see it either — this covers every target shape,
+                // including attribute stores, which bind nothing
+                // themselves. Recorded before the target's own stamps
+                // below, the way source order reads: the timeline takes
+                // the last binding recorded at or before the read.
+                if !in_loop {
+                    if let Some(right) = node.child_by_field_name("right") {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(right, source, &mut targets);
+                        let mut nested: Vec<(usize, String)> = Vec::new();
+                        let mut kept: Vec<(usize, String)> = Vec::new();
+                        Self::python_walrus_nested_store_targets(
+                            right,
+                            source,
+                            &mut nested,
+                            &mut kept,
+                        );
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            // A nested store binds its target when it
+                            // runs, after the value reads: those stamp
+                            // at the statement end, unless the nested
+                            // target reads the name again. The rest
+                            // stamp where they stand. A kept pair
+                            // stamps at the value start instead.
+                            let at = if kept.contains(&(at, name.clone())) {
+                                right.start_byte()
+                            } else if nested.contains(&(at, name.clone())) {
+                                node.end_byte()
+                            } else {
+                                at
+                            };
+                            Self::python_stamp_binding(
+                                at,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                if left.kind() == "attribute" {
+                    // A walrus in the attribute's object binds when the
+                    // target evaluates, after the right-hand side: the
+                    // statement-end stamp stays invisible to the
+                    // right-hand side's own reads and kills later ones.
+                    // A read of the same name later inside the object
+                    // stamps at the walrus end instead, the way a
+                    // subscript target's does.
+                    if !in_loop {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(left, source, &mut targets);
+                        let right = node.child_by_field_name("right");
+                        for (wat, name) in &targets {
+                            if read.skip.contains(name) {
+                                continue;
+                            }
+                            let at = if Self::python_target_has_later_read(
+                                left, right, source, name, *wat,
+                            ) {
+                                *wat
+                            } else {
+                                node.end_byte()
+                            };
+                            Self::python_stamp_binding(
+                                at,
+                                name.clone(),
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                            // A branch reading through a condition-bound
+                            // walrus needs its own stamp where the
+                            // branches sit: the condition runs first.
+                            if let Some(extra) =
+                                Self::python_cond_branch_stamp(left, source, name, *wat)
+                            {
+                                Self::python_stamp_binding(
+                                    extra,
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                            // A filter reading through a filter-bound
+                            // walrus needs its own stamp where the
+                            // element sits: the filter runs first.
+                            if let Some(extra) =
+                                Self::python_comp_filter_stamp(left, source, name, *wat)
+                            {
+                                Self::python_stamp_binding(
+                                    extra,
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                            // Deferred and loop-carried reads need the
+                            // statement-start stamp too, the way the
+                            // bound path keeps it.
+                            if Self::python_keep_start_stamp(left, right, source, name, &targets) {
+                                Self::python_stamp_binding(
+                                    node.start_byte(),
+                                    name.clone(),
+                                    None,
+                                    conditional,
+                                    None,
+                                    write.bindings,
+                                    &mut *write.events,
+                                );
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if left.kind() == "identifier" {
+                    let name = source[left.byte_range()].trim().to_string();
+                    if read.skip.contains(&name) {
+                        return false;
+                    }
+                    if in_loop {
+                        return false;
+                    }
+                    // The proven value governs: an assignment
+                    // overwrites whatever the annotation promised. An
+                    // annotation governs only where the value proves
+                    // nothing — an annotated-but-unprovable name still
+                    // binds, and the timestamp shadows the outer scope
+                    // with unknown.
+                    let annotation = node
+                        .child_by_field_name("type")
+                        .and_then(|type_node| Self::python_type_name(type_node, source));
+                    let right = node.child_by_field_name("right");
+                    let (rhs_proven, rhs_ident_origin) = right
+                        .map(|right| {
+                            // The timeline stamped so far shadows the
+                            // declarations: a parameter or an earlier
+                            // statement binds the name, whatever the
+                            // outer scope says. Only an unbound name
+                            // falls through to it. A proven copy still
+                            // consults a straight class past its winning
+                            // write, the way a direct read does.
+                            let lookup = |proven_name: &str| match Self::python_timeline_lookup(
+                                write.bindings,
+                                write.events,
+                                right.start_byte(),
+                                proven_name,
+                            ) {
+                                Some((ty, origin)) if ty.is_some() => match read
+                                    .class_scopes
+                                    .scopes
+                                    .iter()
+                                    .filter(|(start, end, _, _)| {
+                                        right.start_byte() >= *start && right.start_byte() < *end
+                                    })
+                                    .min_by_key(|(start, end, _, _)| *end - *start)
+                                {
+                                    Some((holder_start, holder_end, _, _)) => {
+                                        let winner = Self::python_winning_at(
+                                            write.bindings,
+                                            right.start_byte(),
+                                            proven_name,
+                                        )
+                                        .unwrap_or(*holder_start);
+                                        match Self::python_winning_class_at(
+                                            read.class_scopes.body_classes,
+                                            *holder_start,
+                                            *holder_end,
+                                            right.start_byte(),
+                                            winner,
+                                            proven_name,
+                                        ) {
+                                            Some((at, qualified, true, in_loop))
+                                                if Self::python_class_proves(
+                                                    in_loop,
+                                                    write.bindings,
+                                                    write.events,
+                                                    proven_name,
+                                                    at,
+                                                ) =>
+                                            {
+                                                Some((
+                                                    Some(qualified),
+                                                    Some(PythonValueOrigin::Class),
+                                                ))
+                                            }
+                                            Some(_) => Some((None, None)),
+                                            None => Some((ty, origin)),
+                                        }
+                                    }
+                                    None => Some((ty, origin)),
+                                },
+                                Some((ty, origin)) => Some((ty, origin)),
+                                None => resolve(right.start_byte(), proven_name),
+                            };
+                            // An identifier right-hand side resolves once: the
+                            // lookup reports the type and where the value
+                            // came from together — the class-table override
+                            // and the cross-scope resolve included — never a
+                            // second query or a re-derived predicate. Any
+                            // other right-hand side goes through the
+                            // value-type query, whose adapter keeps unbound
+                            // names unbound.
+                            if right.kind() == "identifier" {
+                                let copied = source[right.byte_range()].trim();
+                                let (ty, origin) = if copied.is_ascii() {
+                                    lookup(copied).unwrap_or((None, None))
+                                } else {
+                                    (None, None)
+                                };
+                                let ident_origin = ty.clone().and(origin);
+                                (ty, ident_origin)
+                            } else {
+                                let proven = Self::python_value_type(
+                                    right,
+                                    source,
+                                    &|head| lookup(head).map(|(ty, _)| ty),
+                                    &|head| {
+                                        Self::python_class_lookup(
+                                            read.class_scopes.scopes,
+                                            read.class_scopes.scope_classes,
+                                            read.class_scopes.body_classes,
+                                            right.start_byte(),
+                                            head,
+                                        )
+                                    },
+                                    true,
+                                );
+                                (proven, None)
+                            }
+                        })
+                        .unwrap_or((None, None));
+                    // Origin of the proven value, stamped beside it: a
+                    // proven call builds an instance; a proven copy keeps
+                    // the lookup's reported origin; an annotation governs
+                    // an instance type. Unknown stays unknown: an unknown
+                    // origin still files the edge.
+                    let origin = match right.map(|right| right.kind()) {
+                        Some("call") => rhs_proven.as_ref().map(|_| PythonValueOrigin::Instance),
+                        Some("identifier") => rhs_ident_origin,
+                        _ => annotation.as_ref().map(|_| PythonValueOrigin::Instance),
+                    };
+                    let ty = rhs_proven.or(annotation);
+                    Self::python_stamp_binding(
+                        node.end_byte(),
+                        name,
+                        ty,
+                        conditional,
+                        origin,
+                        write.bindings,
+                        &mut *write.events,
+                    );
+                    return false;
+                }
+                let mut bound = Vec::new();
+                Self::python_left_binds(left, source, &mut bound, false);
+                // Walrus targets in the target bind at the statement
+                // end (below), so they skip the statement-start stamp:
+                // the right-hand side reads what the bind has not yet
+                // replaced. Names that keep the stamp (below) still
+                // take it.
+                let mut target_walrus = Vec::new();
+                Self::python_walrus_targets(left, source, &mut target_walrus);
+                let right = node.child_by_field_name("right");
+                for name in bound {
+                    if read.skip.contains(&name) {
+                        continue;
+                    }
+                    if in_loop {
+                        continue;
+                    }
+                    if target_walrus.iter().any(|(_, held)| held == &name)
+                        && !Self::python_keep_start_stamp(
+                            left,
+                            right,
+                            source,
+                            &name,
+                            &target_walrus,
+                        )
+                    {
+                        continue;
+                    }
+                    Self::python_stamp_binding(
+                        node.start_byte(),
+                        name,
+                        None,
+                        conditional,
+                        None,
+                        write.bindings,
+                        &mut *write.events,
+                    );
+                }
+                // A walrus in an assignment target binds at the
+                // statement end: the right-hand side reads what the
+                // bind has not yet replaced. A read of the same name
+                // later inside the target sees the walrus value
+                // instead, so it stamps at the walrus end: that keeps
+                // `d[x := w] = x.m()` on the old value while silencing
+                // `d[(x := w), x.m()]` and `d[x := w][x.m()]`.
+                if !in_loop {
+                    for (wat, name) in target_walrus {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        let at = if Self::python_target_has_later_read(
+                            left, right, source, &name, wat,
+                        ) {
+                            wat
+                        } else {
+                            node.end_byte()
+                        };
+                        Self::python_stamp_binding(
+                            at,
+                            name.clone(),
+                            None,
+                            conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                        // A branch reading through a condition-bound
+                        // walrus needs its own stamp where the branches
+                        // sit: the condition runs first. A same-name
+                        // value read may go silent with it — no one
+                        // stamp serves both.
+                        if let Some(extra) =
+                            Self::python_cond_branch_stamp(left, source, &name, wat)
+                        {
+                            Self::python_stamp_binding(
+                                extra,
+                                name.clone(),
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                        // A filter reading through a filter-bound walrus
+                        // needs its own stamp where the element sits:
+                        // the filter runs first.
+                        if let Some(extra) =
+                            Self::python_comp_filter_stamp(left, source, &name, wat)
+                        {
+                            Self::python_stamp_binding(
+                                extra,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            "augmented_assignment" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "identifier" {
+                        let name = source[left.byte_range()].trim().to_string();
+                        if !read.skip.contains(&name) && !in_loop {
+                            // The read-modify-write completes at the
+                            // statement end: right-hand reads keep the
+                            // pre-statement value.
+                            Self::python_stamp_binding(
+                                node.end_byte(),
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    } else if !in_loop {
+                        // An augmented store evaluates its target first:
+                        // a walrus there binds at its own end, before the
+                        // right-hand side runs. Recorded before the
+                        // right-hand side's own below, the way source
+                        // order reads.
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(left, source, &mut targets);
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            Self::python_stamp_binding(
+                                at,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                // A walrus in the right-hand side binds at its own end,
+                // the way a visited one does; the arm never descends.
+                // (No nested-store partition here: an augmented value
+                // is an expression, which holds no assignment.)
+                if !in_loop {
+                    if let Some(right) = node.child_by_field_name("right") {
+                        let mut targets = Vec::new();
+                        Self::python_walrus_targets(right, source, &mut targets);
+                        for (at, name) in targets {
+                            if read.skip.contains(&name) {
+                                continue;
+                            }
+                            Self::python_stamp_binding(
+                                at,
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            // A loop binds its targets before its body runs, so the
+            // event sits at the loop head: reads before the loop keep
+            // the outer value, reads in and after it do not. The loop
+            // walk records those events beside the loop itself.
+            "for_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::python_poison_target_attr(left, source, read.declared, attrs);
+                    // (Target-name stamps live in the block walker,
+                    // which owns `for_statement` nodes directly.)
+                }
+                true
+            }
+            "as_pattern_target" => {
+                // A parenthesized target binds its leaves, the way a
+                // `for` target does: collect them with `left_binds`
+                // so tuple and list leaves stamp too. Subscript parts
+                // are uses, never binds.
+                let mut bound = Vec::new();
+                Self::python_left_binds(node, source, &mut bound, true);
+                for name in bound {
+                    if !read.skip.contains(&name) && !in_loop {
+                        Self::python_stamp_binding(
+                            node.start_byte(),
+                            name,
+                            None,
+                            conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                false
+            }
+            "named_expression" => {
+                if let Some(name_node) = node.named_child(0) {
+                    if name_node.kind() == "identifier" {
+                        let name = source[name_node.byte_range()].trim().to_string();
+                        if !read.skip.contains(&name) && !in_loop {
+                            // The target binds once its value is known:
+                            // value reads keep the pre-expression state.
+                            Self::python_stamp_binding(
+                                node.end_byte(),
+                                name,
+                                None,
+                                conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            "delete_statement" => {
+                Self::python_overlay_delete(
+                    node,
+                    source,
+                    write.bindings,
+                    &mut *write.events,
+                    conditional,
+                    in_loop,
+                    read.skip,
+                );
+                false
+            }
+            "import_statement" | "import_from_statement" => {
+                let (names, star) = Self::python_import_names(node, source);
+                for name in names {
+                    if !read.skip.contains(&name) && !in_loop {
+                        Self::python_stamp_binding(
+                            node.start_byte(),
+                            name,
+                            None,
+                            conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                if star {
+                    write.events.push((node.start_byte(), None));
+                }
+                false
+            }
+            "case_pattern" => {
+                let mut bound = Vec::new();
+                Self::python_pattern_binds(node, source, &mut bound);
+                for name in bound {
+                    if read.skip.contains(&name) {
+                        continue;
+                    }
+                    if in_loop {
+                        continue;
+                    }
+                    Self::python_stamp_binding(
+                        node.start_byte(),
+                        name,
+                        None,
+                        conditional,
+                        None,
+                        write.bindings,
+                        &mut *write.events,
+                    );
+                }
+                false
+            }
+            "global_statement" | "nonlocal_statement" => false,
+            _ => true,
+        }
+    }
+
+    /// The name one splat pattern binds, if it binds one: the
+    /// identifier child, skipping comments, which this grammar
+    /// marks named.
+    fn python_splat_name(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+        // Comments are named nodes, so the name is the
+        // identifier child, never child zero.
+        let count = node.named_child_count();
+        (0..count)
+            .filter_map(|index| node.named_child(index as u32))
+            .find(|held| held.kind() == "identifier")
+    }
+
+    /// Whether one function binds any name outside ASCII: its
+    /// parameters, its own `global` and `nonlocal` declarations, and
+    /// every rebound name or class the loop collector sees — plain and
+    /// augmented targets, walruses, `for` targets, imports, `del`
+    /// leaves, `with` and `except` aliases, match captures, nested
+    /// `def` and class names, and type aliases. Reads never trigger:
+    /// attribute and keyword names, subscript uses, and call heads
+    /// name nothing here.
+    fn python_scope_binds_nonascii(
+        function: tree_sitter::Node,
+        block: tree_sitter::Node,
+        source: &str,
+    ) -> bool {
+        if let Some(parameters) = function.child_by_field_name("parameters") {
+            let mut cursor = parameters.walk();
+            for child in parameters.named_children(&mut cursor) {
+                let name_node = match child.kind() {
+                    "identifier" => Some(child),
+                    "default_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("name")
+                    }
+                    "typed_parameter" => match child.named_child(0) {
+                        // A typed splat wraps its pattern: `*r: int`
+                        // names `r`, never the star or the comment.
+                        Some(held)
+                            if matches!(
+                                held.kind(),
+                                "list_splat_pattern" | "dictionary_splat_pattern"
+                            ) =>
+                        {
+                            Self::python_splat_name(held)
+                        }
+                        held => held,
+                    },
+                    // A splat binds its name only: comments are
+                    // named nodes, so the name is the identifier
+                    // child, never child zero.
+                    "list_splat_pattern" | "dictionary_splat_pattern" => {
+                        Self::python_splat_name(child)
+                    }
+                    _ => None,
+                };
+                if name_node.is_some_and(|held| !source[held.byte_range()].is_ascii()) {
+                    return true;
+                }
+            }
+        }
+        if Self::python_scope_exceptions(function, source)
+            .iter()
+            .any(|name| !name.is_ascii())
+        {
+            return true;
+        }
+        let (names, classes) =
+            Self::python_loop_rebinds(block, source, &std::collections::HashSet::new(), true);
+        names.is_some_and(|names| names.iter().any(|name| !name.is_ascii()))
+            || classes.iter().any(|name| !name.is_ascii())
+    }
+
+    /// The `global` and `nonlocal` names one function declares: writes
+    /// to them rebind another scope, so the rebinding pass skips them
+    /// here and poisons their own scope instead.
+    fn python_scope_exceptions(
+        function: tree_sitter::Node,
+        source: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut skip = std::collections::HashSet::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                "function_definition" | "class_definition" | "lambda" => node.id() == function.id(),
+                "global_statement" | "nonlocal_statement" => {
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            skip.insert(source[child.byte_range()].trim().to_string());
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(function, &mut visit);
+        skip
+    }
+
+    /// Whether a class definition executes unconditionally where it
+    /// stands. Loop bodies don't count against it — the loop head
+    /// owns rebinding uncertainty, and a site the definition reaches
+    /// either sees the class or never runs — but any other
+    /// conditional ancestor does. Mirrors the write-conditional walk,
+    /// including the finally guarantee.
+    fn python_class_def_straight(node: tree_sitter::Node) -> bool {
+        let mut child = node;
+        let mut current = node.parent();
+        let mut under_finally = false;
+        while let Some(parent) = current {
+            if matches!(
+                parent.kind(),
+                "function_definition" | "class_definition" | "lambda" | "module"
+            ) {
+                return true;
+            }
+            match parent.kind() {
+                // A `with` body runs in order when it runs, and the
+                // overlay kills what it binds at the end: a class it
+                // defines counts straight-line for reads inside it.
+                "if_statement" | "match_statement" => return false,
+                "try_statement" => {
+                    if child.kind() != "finally_clause" && !under_finally {
+                        return false;
+                    }
+                    under_finally = false;
+                }
+                "finally_clause" => {
+                    under_finally = true;
+                }
+                _ => {}
+            }
+            child = parent;
+            current = parent.parent();
+        }
+        true
+    }
+
+    /// Whether one class definition sits in a loop body: it rebinds
+    /// every trip, so it proves only where the scope binds its name
+    /// no other way. Walks to the enclosing scope boundary, the way
+    /// the straight-line check does.
+    fn python_class_in_loop(node: tree_sitter::Node) -> bool {
+        let mut current = node.parent();
+        while let Some(parent) = current {
+            if matches!(
+                parent.kind(),
+                "function_definition" | "class_definition" | "lambda" | "module"
+            ) {
+                return false;
+            }
+            if matches!(parent.kind(), "for_statement" | "while_statement") {
+                return true;
+            }
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// The latest class definition of one name in a scope window, if
+    /// any: the latest position decides, since an inner conditional
+    /// definition may or may not overwrite an outer straight one. The
+    /// definition's scope must hold the window's upper bound, so a
+    /// class nested in a sibling subtree never overwrites the name
+    /// read here.
+    fn python_winning_class_at(
+        body_classes: &[(usize, usize, PythonBodyClasses)],
+        holder_start: usize,
+        holder_end: usize,
+        upper: usize,
+        lower: usize,
+        name: &str,
+    ) -> Option<(usize, String, bool, bool)> {
+        let mut won: Option<(usize, String, bool, bool)> = None;
+        for (start, end, defs) in body_classes.iter() {
+            if *start < holder_start || *end > holder_end {
+                continue;
+            }
+            if upper < *start || upper >= *end {
+                continue;
+            }
+            for (known, qualified, def_at, straight, in_loop) in defs.iter() {
+                // The lower bound is exclusive: a definition opening
+                // its holder shares the holder's first byte, and it
+                // still dominates the reads after it. Bindings never
+                // share a byte with a straight definition — those
+                // stamp nothing — so no binding hides behind this.
+                if known != name || *def_at < lower || *def_at > upper {
+                    continue;
+                }
+                let replace = match won {
+                    Some((held, _, _, _)) => *def_at >= held,
+                    None => true,
+                };
+                if replace {
+                    won = Some((*def_at, qualified.clone(), *straight, *in_loop));
+                }
+            }
+        }
+        won
+    }
+
+    /// The latest class definition of one name after the inner
+    /// definition, if any: a class the inner definition predates
+    /// races mid-body invocations but dominates escapes after it.
+    /// The definition's scope must hold the inner definition, so a
+    /// class nested in a sibling subtree never leaks in. `lower`
+    /// bounds the definition from below; the holder end bounds it
+    /// from above.
+    fn python_post_class_at(
+        body_classes: &[(usize, usize, PythonBodyClasses)],
+        holder_start: usize,
+        holder_end: usize,
+        inner_def_byte: usize,
+        lower: usize,
+        name: &str,
+    ) -> Option<(usize, String, bool, bool)> {
+        let mut won: Option<(usize, String, bool, bool)> = None;
+        for (start, end, defs) in body_classes.iter() {
+            if *start < holder_start || *end > holder_end {
+                continue;
+            }
+            if inner_def_byte < *start || inner_def_byte >= *end {
+                continue;
+            }
+            for (known, qualified, def_at, straight, in_loop) in defs.iter() {
+                if known != name || *def_at <= lower.max(inner_def_byte) || *def_at > holder_end {
+                    continue;
+                }
+                let replace = match won {
+                    Some((held, _, _, _)) => *def_at >= held,
+                    None => true,
+                };
+                if replace {
+                    won = Some((*def_at, qualified.clone(), *straight, *in_loop));
+                }
+            }
+        }
+        won
+    }
+
+    /// Whether a straight class still holds at one read: a killing
+    /// event after its definition unproves it, the way any later
+    /// rebinding does. Kills the class dominates — at or before its
+    /// definition — change nothing. A timeless kill counts wherever
+    /// it stands: a `nonlocal` write runs when its function runs, so
+    /// no position dominates it.
+    fn python_class_survives(
+        events: &[(usize, Option<String>)],
+        name: &str,
+        def_at: usize,
+        byte: usize,
+    ) -> bool {
+        !events.iter().any(|(at, rebound)| {
+            (*at == 0 || *at >= def_at)
+                && *at < byte
+                && rebound.as_deref().is_none_or(|rebound| rebound == name)
+        })
+    }
+
+    /// Whether a loop-bodied class proves where it stands: only
+    /// where the scope binds its name no other way. A stamped binding
+    /// vetoes, and so does a killing event before the definition — a
+    /// loop-head kill stands for writes the next iteration makes,
+    /// wherever the definition sits. Straight-line classes always
+    /// prove. Callers pass the class's own definition byte.
+    fn python_class_proves(
+        in_loop: bool,
+        bindings: &[PythonBinding],
+        events: &[(usize, Option<String>)],
+        name: &str,
+        def_at: usize,
+    ) -> bool {
+        if !in_loop {
+            return true;
+        }
+        if bindings.iter().any(|(_, known, _, _)| known == name) {
+            return false;
+        }
+        !events.iter().any(|(at, rebound)| {
+            *at < def_at && rebound.as_deref().is_none_or(|rebound| rebound == name)
+        })
+    }
+
+    /// The latest binding byte at or before one position, if any
+    /// binding timestamps the name there.
+    fn python_winning_at(bindings: &[PythonBinding], byte: usize, name: &str) -> Option<usize> {
+        let mut won: Option<usize> = None;
+        for (at, known, _, _) in bindings.iter() {
+            if known == name && *at <= byte && won.is_none_or(|held| *at >= held) {
+                won = Some(*at);
+            }
+        }
+        won
+    }
+
+    /// (function node, body node) from one function up through its
+    /// enclosing functions, for capture analysis.
+    fn python_func_chain(
+        function: tree_sitter::Node,
+    ) -> Vec<(tree_sitter::Node, tree_sitter::Node)> {
+        let mut chain = Vec::new();
+        let mut current = Some(function);
+        while let Some(node) = current {
+            if node.kind() == "function_definition" {
+                if let Some(body) = node.child_by_field_name("body") {
+                    chain.push((node, body));
+                }
+            }
+            current = node.parent();
+        }
+        chain
+    }
+
+    /// The narrowest function definition holding one byte, if the byte
+    /// sits in any function body.
+    fn python_function_at(root: tree_sitter::Node, byte: usize) -> Option<tree_sitter::Node> {
+        fn descend<'a>(
+            node: tree_sitter::Node<'a>,
+            byte: usize,
+            best: &mut Option<tree_sitter::Node<'a>>,
+        ) {
+            if byte < node.start_byte() || byte >= node.end_byte() {
+                return;
+            }
+            if node.kind() == "function_definition" {
+                *best = Some(node);
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                descend(child, byte, best);
+            }
+        }
+        let mut best = None;
+        descend(root, byte, &mut best);
+        best
+    }
+
+    /// How the inner function is used inside the outer body, outside
+    /// the inner function's own body block: whether any use can invoke
+    /// it before the enclosing state is final, and where it escapes
+    /// for later invocation. Sibling function bodies count for
+    /// invocation — they run on unknown timing — and a return or
+    /// yield inside one positions an escape at its own byte, since
+    /// the sibling leaks only through positions at or after itself.
+    /// Bare containment is a gate: any
+    /// mention of the inner name or its aliases before the last
+    /// write enables an invocation that predates it, so the vote
+    /// must decide. The third return is the earliest such mention
+    /// byte, or `usize::MAX` where none exists.
+    fn python_capture_use(
+        outer_body: tree_sitter::Node,
+        inner_body: tree_sitter::Node,
+        inner_name: &str,
+        source: &str,
+    ) -> (bool, Vec<usize>, usize) {
+        let mut aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Aliases chain (`a = inner; b = a`): close over the chain
+        // to a fixpoint. The mention gate subsumes chained calls on
+        // sound code, but escapes and the gate itself read this set:
+        // a returned second link must count as an escape wherever
+        // it stands. Each round adds at least one name or stops, so
+        // the loop terminates.
+        let mut wanted: std::collections::HashSet<String> =
+            std::iter::once(inner_name.to_string()).collect();
+        loop {
+            {
+                let mut collect = |node: tree_sitter::Node| -> bool {
+                    if node.id() == inner_body.id() {
+                        return false;
+                    }
+                    if node.kind() == "assignment" {
+                        if let (Some(left), Some(right)) = (
+                            node.child_by_field_name("left"),
+                            node.child_by_field_name("right"),
+                        ) {
+                            if left.kind() == "identifier" && right.kind() == "identifier" {
+                                let alias = source[left.byte_range()].trim().to_string();
+                                if !alias.is_empty()
+                                    && wanted.contains(source[right.byte_range()].trim())
+                                {
+                                    aliases.insert(alias);
+                                }
+                            }
+                        }
+                    }
+                    true
+                };
+                preorder_prune(outer_body, &mut collect);
+            }
+            let mut grown = false;
+            for alias in aliases.iter() {
+                grown |= wanted.insert(alias.clone());
+            }
+            if !grown {
+                break;
+            }
+        }
+        let in_set = |text: &str| text == inner_name || aliases.contains(text);
+        let mut invoked = false;
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            if node.id() == inner_body.id() || invoked {
+                return false;
+            }
+            if node.kind() == "call" {
+                if let Some(head) = node.child_by_field_name("function") {
+                    if head.kind() == "identifier" && in_set(source[head.byte_range()].trim()) {
+                        invoked = true;
+                        return false;
+                    }
+                    // A method call on the name invokes it too: the
+                    // head spells `obj.inner`, not `inner`.
+                    if head.kind() == "attribute" {
+                        if let Some(attr) = head.child_by_field_name("attribute") {
+                            if attr.kind() == "identifier"
+                                && in_set(source[attr.byte_range()].trim())
+                            {
+                                invoked = true;
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            if node.kind() != "identifier" {
+                return true;
+            }
+            let text = source[node.byte_range()].trim();
+            if !in_set(text) {
+                return true;
+            }
+            if let Some(parent) = node.parent() {
+                // Definition names bind, never invoke.
+                if (parent.kind() == "function_definition" || parent.kind() == "class_definition")
+                    && parent
+                        .child_by_field_name("name")
+                        .is_some_and(|held| held.id() == node.id())
+                {
+                    return true;
+                }
+                // Assignment targets store, never invoke.
+                if parent.kind() == "assignment"
+                    && parent
+                        .child_by_field_name("left")
+                        .is_some_and(|held| held.id() == node.id())
+                {
+                    return true;
+                }
+                // A plain store copies without invoking.
+                if parent.kind() == "assignment"
+                    && parent
+                        .child_by_field_name("right")
+                        .is_some_and(|held| held.id() == node.id())
+                    && parent
+                        .child_by_field_name("left")
+                        .is_some_and(|held| held.kind() == "identifier")
+                {
+                    return true;
+                }
+                // Awaiting runs whatever it waits on, but the
+                // awaited name is a mention like any other: the
+                // mention gate below forces the vote where it stands
+                // early, and a late await sees the final state.
+            }
+            // Anything else classifies by position: an argument or a
+            // signature mention can invoke on unknown timing; a bare
+            // `@inner` names its decorator without calling it; body
+            // mentions are escapes or noise, handled elsewhere.
+            let mut current = node.parent();
+            let mut crossed_args = false;
+            while let Some(parent) = current {
+                match parent.kind() {
+                    "block" => return true,
+                    "argument_list" | "keyword_argument" => {
+                        crossed_args = true;
+                    }
+                    "call" => {
+                        if crossed_args {
+                            invoked = true;
+                            return false;
+                        }
+                        return true;
+                    }
+                    "parameters" | "function_definition" => {
+                        invoked = true;
+                        return false;
+                    }
+                    "decorator" => {
+                        // Applying a decorator invokes it at definition
+                        // time, bare `@inner` included.
+                        invoked = true;
+                        return false;
+                    }
+                    _ => {
+                        if parent.kind().ends_with("statement") {
+                            return true;
+                        }
+                    }
+                }
+                current = parent.parent();
+            }
+            true
+        };
+        preorder_prune(outer_body, &mut visit);
+        let mut escapes: Vec<usize> = Vec::new();
+        {
+            let mut collect = |node: tree_sitter::Node| -> bool {
+                if node.id() == inner_body.id() {
+                    return false;
+                }
+                if node.kind() != "return_statement"
+                    && node.kind() != "yield"
+                    && node.kind() != "yield_expression"
+                {
+                    return true;
+                }
+                // A return or yield smuggles the name wherever it
+                // stands, nested or not: a nested definition leaks
+                // only through positions at or after itself, so its
+                // byte orders the escape the way an outer one does.
+                // The mention gate below agrees where it stands early.
+                let mut found = false;
+                let mut scan = |leaf: tree_sitter::Node| -> bool {
+                    if leaf.kind() == "identifier" {
+                        let text = source[leaf.byte_range()].trim();
+                        if text == inner_name || aliases.contains(text) {
+                            found = true;
+                            return false;
+                        }
+                    }
+                    !found
+                };
+                preorder_prune(node, &mut scan);
+                if found {
+                    escapes.push(node.start_byte());
+                }
+                false
+            };
+            preorder_prune(outer_body, &mut collect);
+        }
+        // The earliest mention of the inner name or any alias: a
+        // store, a container slot, a call head, an escape. Definition
+        // names bind rather than mention, and the inner body recurse
+        // rather than escapes, so both prune.
+        let mut min_mention = usize::MAX;
+        {
+            let mut scan = |node: tree_sitter::Node| -> bool {
+                if node.id() == inner_body.id() {
+                    return false;
+                }
+                if node.kind() == "identifier" {
+                    let text = source[node.byte_range()].trim();
+                    if in_set(text) {
+                        let binds = node.parent().is_some_and(|parent| {
+                            (parent.kind() == "function_definition"
+                                || parent.kind() == "class_definition")
+                                && parent
+                                    .child_by_field_name("name")
+                                    .is_some_and(|held| held.id() == node.id())
+                        });
+                        if !binds {
+                            min_mention = min_mention.min(node.start_byte());
+                        }
+                    }
+                    return false;
+                }
+                true
+            };
+            preorder_prune(outer_body, &mut scan);
+        }
+        (invoked, escapes, min_mention)
+    }
+
+    /// invocation-safe capture state for one enclosing scope: what a
+    /// nested function may read through a name bound outside it. Where
+    /// the nested function can run before the enclosing state is
+    /// final — invoked inside the body, escaped before the last
+    /// write, or smuggled through a sibling — the definition-time
+    /// state and every later write must agree, or the capture stays
+    /// unknown. Where every invocation provably sees the final state,
+    /// the latest binding overall wins, unless a kill at or after it
+    /// keeps the value uncertain. A straight-line class after the
+    /// winning write takes the name only where every escape follows
+    /// it; earlier escapes race it, and mid-body invocations always
+    /// do. `None` falls through to the next outer scope.
+    fn python_capture_state(
+        class_scopes: &PythonClassScopes,
+        entry: &PythonEnclosingTimeline,
+        func_chain: &[(tree_sitter::Node, tree_sitter::Node)],
+        inner_def_byte: usize,
+        name: &str,
+        source: &str,
+    ) -> PythonResolved {
+        let scopes = class_scopes.scopes;
+        let body_classes = class_scopes.body_classes;
+        let scope_idx = entry.1;
+        let bindings = &entry.2;
+        let events = &entry.3;
+        let holder_start = scopes[scope_idx].0;
+        let holder_end = scopes[scope_idx].1;
+        let use_info = (|| {
+            let pos = func_chain.iter().position(|(_, body)| {
+                body.start_byte() == holder_start && body.end_byte() == holder_end
+            })?;
+            if pos == 0 {
+                return None;
+            }
+            let (inner_func, inner_body) = &func_chain[pos - 1];
+            let (_, outer_body) = &func_chain[pos];
+            let name_node = inner_func.child_by_field_name("name")?;
+            if name_node.kind() != "identifier" {
+                return None;
+            }
+            // A decorated definition runs its decorator at definition
+            // time, and a method runs whenever its instance does: both
+            // may invoke before the enclosing state is final, so the
+            // definition itself counts as a mention for the gate. The
+            // walk climbs past block structure to the enclosing body —
+            // a method under an `if` in its class counts the same as a
+            // direct one.
+            let hosted = {
+                let mut hosted = false;
+                let mut current = inner_func.parent();
+                while let Some(node) = current {
+                    if node.id() == outer_body.id() {
+                        break;
+                    }
+                    if matches!(node.kind(), "class_definition" | "decorated_definition") {
+                        hosted = true;
+                        break;
+                    }
+                    current = node.parent();
+                }
+                hosted
+            };
+            Some((
+                Self::python_capture_use(
+                    *outer_body,
+                    *inner_body,
+                    source[name_node.byte_range()].trim(),
+                    source,
+                ),
+                hosted,
+            ))
+        })();
+        let ((invoked, escapes, min_mention), hosted) =
+            use_info.unwrap_or(((true, Vec::new(), 0), false));
+        let min_mention = if hosted {
+            min_mention.min(inner_def_byte)
+        } else {
+            min_mention
+        };
+        let mut latest: Option<(usize, Option<String>, Option<PythonValueOrigin>)> = None;
+        for (at, known, proven, origin) in bindings.iter() {
+            if known == name {
+                let replace = match latest {
+                    Some((held, _, _)) => *at >= held,
+                    None => true,
+                };
+                if replace {
+                    latest = Some((*at, proven.clone(), *origin));
+                }
+            }
+        }
+        // A class definition positioned after the winning write takes
+        // the name where it is straight-line; a conditional one in the
+        // same window kills instead. The window closes at the inner
+        // definition for mid-body calls, which race anything later;
+        // escapes carry positions, so later classes gate on them
+        // where the branches below look past the definition.
+        let supersede = |lower: usize| match Self::python_winning_class_at(
+            body_classes,
+            holder_start,
+            holder_end,
+            inner_def_byte,
+            lower,
+            name,
+        ) {
+            Some((at, qualified, true, in_loop)) => {
+                if Self::python_class_proves(in_loop, bindings, events, name, at)
+                    && Self::python_class_survives(events, name, at, holder_end)
+                {
+                    Some((Some(qualified), Some(PythonValueOrigin::Class)))
+                } else {
+                    // The class loses to a binding, a kill, or a later
+                    // write the loop will make.
+                    Some((None, None))
+                }
+            }
+            // A conditional definition kills, and so does a
+            // loop-bodied one where the name binds elsewhere.
+            Some(_) => Some((None, None)),
+            None => None,
+        };
+        let Some((latest_at, proven, latest_origin)) = latest else {
+            // No binding: a kill anywhere in the scope shadows, and a
+            // declaration answers after that. A class after the inner
+            // definition binds the name where nothing else does.
+            match Self::python_post_class_at(
+                body_classes,
+                holder_start,
+                holder_end,
+                inner_def_byte,
+                holder_start,
+                name,
+            ) {
+                Some((at, qualified, true, in_loop))
+                    if !escapes.is_empty() && escapes.iter().all(|e| *e > at) =>
+                {
+                    // A kill at or after the definition unproves the
+                    // class the way any later rebinding does, however
+                    // timeless the kill.
+                    if Self::python_class_proves(in_loop, bindings, events, name, at)
+                        && Self::python_class_survives(events, name, at, holder_end)
+                    {
+                        return Some((Some(qualified), Some(PythonValueOrigin::Class)));
+                    }
+                    return Some((None, None));
+                }
+                Some(_) if !escapes.is_empty() => {
+                    return Some((None, None));
+                }
+                _ => {}
+            }
+            if events
+                .iter()
+                .any(|(_, rebound)| rebound.as_deref().is_none_or(|rebound| rebound == name))
+            {
+                return Some((None, None));
+            }
+            return match scopes[scope_idx].2.get(name) {
+                None => None,
+                Some(ty) => match supersede(holder_start) {
+                    Some((Some(qualified), _)) => {
+                        Some((Some(qualified), Some(PythonValueOrigin::Class)))
+                    }
+                    Some((None, _)) => Some((None, None)),
+                    None => Some((ty.clone(), None)),
+                },
+            };
+        };
+        // The mention gate compares against the last write
+        // including classes: a class rebinds the name the way an
+        // assignment does, so a mention before it enables an
+        // invocation that predates it.
+        let mut class_at = 0usize;
+        for (start, end, defs) in body_classes.iter() {
+            if *start < holder_start || *end > holder_end {
+                continue;
+            }
+            if inner_def_byte < *start || inner_def_byte >= *end {
+                continue;
+            }
+            for (known, _, def_at, _, _) in defs.iter() {
+                if known == name {
+                    class_at = class_at.max(*def_at);
+                }
+            }
+        }
+        if !invoked
+            && !escapes.iter().any(|at| *at < latest_at)
+            && min_mention >= latest_at.max(class_at)
+        {
+            // Every invocation sees the final state. A straight-line
+            // class after the winning write takes the name; an escape
+            // straddling the definition sees the old value instead.
+            let class_win = Self::python_winning_class_at(
+                body_classes,
+                holder_start,
+                holder_end,
+                inner_def_byte,
+                latest_at,
+                name,
+            );
+            let (mut effective_at, mut effective, mut effective_origin) = match &class_win {
+                Some((at, qualified, true, in_loop))
+                    if Self::python_class_proves(*in_loop, bindings, events, name, *at) =>
+                {
+                    (*at, Some(qualified.clone()), Some(PythonValueOrigin::Class))
+                }
+                _ => (latest_at, proven, latest_origin),
+            };
+            // A conditional definition kills instead of proving. A
+            // loop-bodied class kills where the name binds elsewhere.
+            // An escape straddling a straight in-window class cannot
+            // happen in sound code — the escape would mention a name
+            // defined only below it — so the post-definition arm
+            // below owns every reachable straddle.
+            if matches!(class_win, Some((_, _, false, _)))
+                || matches!(class_win, Some((at, _, true, in_loop)) if in_loop && !Self::python_class_proves(true, bindings, events, name, at))
+            {
+                return Some((None, None));
+            }
+            // A class after the inner definition dominates escapes
+            // after it and races earlier ones: every mid-body call
+            // already ruled this branch out, so escapes decide.
+            match Self::python_post_class_at(
+                body_classes,
+                holder_start,
+                holder_end,
+                inner_def_byte,
+                latest_at,
+                name,
+            ) {
+                Some((at, qualified, true, in_loop))
+                    if !escapes.is_empty() && escapes.iter().all(|e| *e > at) =>
+                {
+                    // The class loses to a binding, a kill, or a later
+                    // write the loop will make; escapes decide the rest.
+                    if Self::python_class_proves(in_loop, bindings, events, name, at) {
+                        effective_at = at;
+                        effective = Some(qualified);
+                        effective_origin = Some(PythonValueOrigin::Class);
+                    } else {
+                        return Some((None, None));
+                    }
+                }
+                Some(_) if !escapes.is_empty() => {
+                    return Some((None, None));
+                }
+                _ => {}
+            }
+            // A kill at or after the winning write unproves it,
+            // however timeless the kill.
+            if !Self::python_class_survives(events, name, effective_at, holder_end) {
+                return Some((None, None));
+            }
+            return Some((effective, effective_origin));
+        }
+        // The invocation timing is uncertain: every value the name can
+        // hold must agree.
+        let mut votes: Vec<(Option<String>, usize, Option<PythonValueOrigin>)> = Vec::new();
+        let mut mentioned = false;
+        match Self::python_timeline_lookup(bindings, events, inner_def_byte, name) {
+            None => {}
+            Some((ty, origin)) => {
+                mentioned = true;
+                let at = Self::python_winning_at(bindings, inner_def_byte, name)
+                    .unwrap_or(inner_def_byte);
+                votes.push((ty, at, origin));
+            }
+        }
+        if votes.is_empty() {
+            if let Some(ty) = scopes[scope_idx].2.get(name) {
+                mentioned = true;
+                votes.push((ty.clone(), holder_start, None));
+            }
+        }
+        for (at, known, proven, origin) in bindings.iter() {
+            if known == name && *at > inner_def_byte {
+                mentioned = true;
+                votes.push((proven.clone(), *at, *origin));
+            }
+        }
+        for (at, rebound) in events.iter() {
+            if *at > inner_def_byte && rebound.as_deref().is_none_or(|rebound| rebound == name) {
+                mentioned = true;
+                votes.push((None, *at, None));
+            }
+        }
+        // A class after the inner definition races every mid-body
+        // invocation, whose timing the analysis never knows: where
+        // the name is otherwise known here, it contributes
+        // uncertainty, whatever it proves. The race check starts at
+        // the definition itself, not at the newest vote: a later
+        // same-type rewrite must not hide a class it raced past.
+        if mentioned {
+            if let Some((at, _, _, _)) = Self::python_post_class_at(
+                body_classes,
+                holder_start,
+                holder_end,
+                inner_def_byte,
+                inner_def_byte,
+                name,
+            ) {
+                votes.push((None, at, None));
+            }
+        }
+        if !mentioned {
+            return None;
+        }
+        let mut distinct = std::collections::HashSet::new();
+        let mut unknown = false;
+        let mut maxbyte = 0usize;
+        // The class verdict follows the origins: an explicit Instance
+        // anywhere in the agreeing votes drops it, while the agreed
+        // type still answers — so receivers keep their type where
+        // `__init__` edges drop. Unknown origins abstain: the edge is
+        // filed where nothing is known.
+        let mut instance_seen = false;
+        let mut class_seen = false;
+        for (vote, at, origin) in votes {
+            maxbyte = maxbyte.max(at);
+            match vote {
+                Some(ty) => {
+                    distinct.insert(ty);
+                }
+                None => unknown = true,
+            }
+            match origin {
+                Some(PythonValueOrigin::Instance) => instance_seen = true,
+                Some(PythonValueOrigin::Class) => class_seen = true,
+                None => {}
+            }
+        }
+        if unknown || distinct.len() != 1 {
+            return Some((None, None));
+        }
+        let ty = distinct.into_iter().next();
+        let verdict_origin = if instance_seen {
+            Some(PythonValueOrigin::Instance)
+        } else if class_seen {
+            Some(PythonValueOrigin::Class)
+        } else {
+            None
+        };
+        match supersede(maxbyte) {
+            Some((Some(qualified), _)) => Some((Some(qualified), Some(PythonValueOrigin::Class))),
+            Some((None, _)) => Some((None, None)),
+            None => Some((ty, verdict_origin)),
+        }
+    }
+
+    /// Walk one function body stamping rebinding into its timeline.
+    /// Straight-line code stamps; conditionals stamp with a killing
+    /// event; loop bodies stamp nothing — the loop's head event owns
+    /// them. Comprehensions prune: their write.bindings never leak, except
+    /// a walrus inside one, which stamps unknown in the enclosing scope.
+    fn python_overlay_block(
+        node: tree_sitter::Node,
+        source: &str,
+        resolve: &dyn Fn(usize, &str) -> PythonResolved,
+        attrs: &mut HashMap<String, HashMap<String, Option<String>>>,
+        ctx: PythonRebindCtx,
+        read: &PythonScopeRead<'_>,
+        write: &mut PythonScopeWrite<'_>,
+    ) {
+        match node.kind() {
+            // A lambda's parameters and a comprehension's targets bind
+            // nothing here: a use inside one reads the outer binding,
+            // even where the inner name shadows it. Zero stdlib sites
+            // hit this, so it stays a stated gap rather than a scope
+            // model: span-bounded shadowing needs range-aware
+            // resolution, which the timeline does not do.
+            "function_definition" => {
+                // A nested definition rebinds its name to something no
+                // call can prove: stamp it, then prune (its body gets
+                // its own walk). A `def K` shadows a class K the same
+                // way a module-level one does. Walruses in the headers
+                // bind here, so they stamp unknown the way visited ones
+                // do; the body stays pruned.
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    if name_node.kind() == "identifier" {
+                        let name = source[name_node.byte_range()].trim().to_string();
+                        if !name.is_empty()
+                            && !read.skip.contains(&name)
+                            && ctx != PythonRebindCtx::Loop
+                        {
+                            Self::python_stamp_binding(
+                                node.start_byte(),
+                                name,
+                                None,
+                                ctx == PythonRebindCtx::Conditional,
+                                None,
+                                write.bindings,
+                                &mut *write.events,
+                            );
+                        }
+                    }
+                }
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (at, name) in headers {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                return;
+            }
+            "class_definition" => {
+                // A conditional definition may or may not rebind its
+                // name: kill it the way a conditional write kills. A
+                // straight-line one needs no stamp — the class table
+                // reads it, and the capture resolver orders it after
+                // earlier bindings itself. Walruses in the bases bind
+                // here either way, so they stamp unknown — except a
+                // same-name one, whose value the class rebind kills.
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    let defined = node
+                        .child_by_field_name("name")
+                        .filter(|held| held.kind() == "identifier")
+                        .map(|held| source[held.byte_range()].trim().to_string());
+                    for (at, name) in headers {
+                        if defined.as_ref().is_some_and(|held| held == &name) {
+                            continue;
+                        }
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                if Self::python_class_def_straight(node) {
+                    return;
+                }
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    if name_node.kind() == "identifier" {
+                        let name = source[name_node.byte_range()].trim().to_string();
+                        if !name.is_empty() && !read.skip.contains(&name) {
+                            write.events.push((node.start_byte(), Some(name)));
+                        }
+                    }
+                }
+                return;
+            }
+            "lambda"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                // The subtree binds nothing itself, but a walrus in it
+                // binds the enclosing scope: stamp those targets unknown
+                // and prune the rest.
+                if ctx != PythonRebindCtx::Loop {
+                    let mut headers = Vec::new();
+                    Self::python_walrus_targets(node, source, &mut headers);
+                    for (at, name) in headers {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            at,
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                return;
+            }
+            "if_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() == "comment" {
+                        continue;
+                    }
+                    if child.kind() == "condition"
+                        || node
+                            .child_by_field_name("condition")
+                            .is_some_and(|condition| condition.id() == child.id())
+                    {
+                        Self::python_overlay_block(child, source, resolve, attrs, ctx, read, write);
+                    } else {
+                        Self::python_overlay_block(
+                            child,
+                            source,
+                            resolve,
+                            attrs,
+                            PythonRebindCtx::Conditional,
+                            read,
+                            write,
+                        );
+                    }
+                }
+                return;
+            }
+            "for_statement" => {
+                // The loop walk owns the targets; the iterable reads
+                // what holds before the loop runs.
+                if let Some(left) = node.child_by_field_name("left") {
+                    Self::python_poison_target_attr(left, source, read.declared, attrs);
+                    // The target binds before each body run, unproven:
+                    // stamp it so the class table never reads through a
+                    // loop variable.
+                    let mut bound = Vec::new();
+                    Self::python_left_binds(left, source, &mut bound, false);
+                    for name in bound {
+                        if read.skip.contains(&name) {
+                            continue;
+                        }
+                        Self::python_stamp_binding(
+                            node.start_byte(),
+                            name,
+                            None,
+                            ctx == PythonRebindCtx::Conditional,
+                            None,
+                            write.bindings,
+                            &mut *write.events,
+                        );
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if node
+                        .child_by_field_name("left")
+                        .is_some_and(|left| left.id() == child.id())
+                    {
+                        continue;
+                    }
+                    let next = if child.kind() == "block" {
+                        PythonRebindCtx::Loop
+                    } else if child.kind() == "else_clause" {
+                        PythonRebindCtx::Conditional
+                    } else {
+                        ctx
+                    };
+                    Self::python_overlay_block(child, source, resolve, attrs, next, read, write);
+                }
+                return;
+            }
+            "while_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    let next = if node
+                        .child_by_field_name("condition")
+                        .is_some_and(|condition| condition.id() == child.id())
+                    {
+                        ctx
+                    } else if child.kind() == "block" {
+                        PythonRebindCtx::Loop
+                    } else {
+                        PythonRebindCtx::Conditional
+                    };
+                    Self::python_overlay_block(child, source, resolve, attrs, next, read, write);
+                }
+                return;
+            }
+            "try_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    let next = if child.kind() == "finally_clause" {
+                        ctx
+                    } else {
+                        PythonRebindCtx::Conditional
+                    };
+                    Self::python_overlay_block(child, source, resolve, attrs, next, read, write);
+                }
+                return;
+            }
+            "with_statement" => {
+                // A `with` body runs top-to-bottom when it runs, so
+                // its writes stamp in the incoming context and reads
+                // inside the body keep the writes above them. But the
+                // body may never run at all, so every name it binds —
+                // and every class it defines — dies at the end for
+                // later reads. The context expressions themselves
+                // always evaluate.
+                let from = write.bindings.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_overlay_block(child, source, resolve, attrs, ctx, read, write);
+                }
+                let mut killed: Vec<String> = Vec::new();
+                for (_, name, _, _) in write.bindings[from..].iter() {
+                    if !killed.iter().any(|held| held == name) {
+                        killed.push(name.clone());
+                    }
+                }
+                {
+                    let mut collect = |node: tree_sitter::Node| -> bool {
+                        match node.kind() {
+                            "function_definition" | "lambda" => return false,
+                            "class_definition" => {
+                                if let Some(name_node) = node.child_by_field_name("name") {
+                                    if name_node.kind() == "identifier" {
+                                        let name =
+                                            source[name_node.byte_range()].trim().to_string();
+                                        if !name.is_empty()
+                                            && !killed.iter().any(|held| held == &name)
+                                        {
+                                            killed.push(name);
+                                        }
+                                    }
+                                }
+                                return false;
+                            }
+                            _ => {}
+                        }
+                        true
+                    };
+                    preorder_prune(node, &mut collect);
+                }
+                for name in killed {
+                    write.events.push((node.end_byte(), Some(name)));
+                }
+                return;
+            }
+            "match_statement" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    let next = if node
+                        .child_by_field_name("subject")
+                        .is_some_and(|subject| subject.id() == child.id())
+                    {
+                        ctx
+                    } else {
+                        PythonRebindCtx::Conditional
+                    };
+                    Self::python_overlay_block(child, source, resolve, attrs, next, read, write);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if Self::python_overlay_visit(node, source, resolve, attrs, ctx, read, write) {
+            let mut cursor = node.walk();
+            let children: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
+            for child in children {
+                Self::python_overlay_block(child, source, resolve, attrs, ctx, read, write);
+            }
+        }
+    }
+    /// The scope index whose body span is exactly this block, for the
+    /// parameter seeding, the constructor timelines, and the class
+    /// names: three readers, one matcher.
+    fn python_scope_index(scopes: &[AccessScope], start: usize, end: usize) -> Option<usize> {
+        scopes
+            .iter()
+            .position(|(scope_start, scope_end, _, _)| *scope_start == start && *scope_end == end)
+    }
+
+    /// Strict rebinding timeline for one function body: parameters seed
+    /// it with what the declaration pass proves, then the body walk
+    /// stamps every rebinding in source order. A loop records its head
+    /// event beside itself, so reads in and after it lose the outer
+    /// value while reads before it keep going.
+    fn python_overlay_function(
+        function: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        snapshot: &PythonCallScopes,
+        built: &mut PythonCallScopes,
+    ) {
+        let Some(block) = function.child_by_field_name("body") else {
+            return;
+        };
+        let (start, end) = (block.start_byte(), block.end_byte());
+        let Some(index) = Self::python_scope_index(&built.scopes, start, end) else {
+            return;
+        };
+        let skip = Self::python_scope_exceptions(function, source);
+        // A function binding a name outside ASCII proves nothing in
+        // its body: no spelling says which name the read means, so a
+        // timeless kill-all lands before the walks.
+        if Self::python_scope_binds_nonascii(function, block, source) {
+            built.flow.events[index].push((0, None));
+        }
+        // Finished enclosing timelines: outer walks complete before
+        // inner ones start, so a copy reads the value that actually
+        // reaches it, not the declaration's stale type. A scope that
+        // never binds the name falls through; a bound-but-killed one
+        // shadows, and declarations answer after that.
+        let mut enclosing: Vec<PythonEnclosingTimeline> = Vec::new();
+        for (other, (other_start, other_end, _, _)) in built.scopes.iter().enumerate() {
+            if other != index && *other_start <= start && *other_end >= end {
+                enclosing.push((
+                    other_end - other_start,
+                    other,
+                    built.flow.bindings[other].clone(),
+                    built.flow.events[other].clone(),
+                ));
+            }
+        }
+        enclosing.sort_by_key(|(span, _, _, _)| *span);
+        let def_byte = function.start_byte();
+        let func_chain = Self::python_func_chain(function);
+        let resolve = |byte: usize, name: &str| -> PythonResolved {
+            for entry in enclosing.iter() {
+                if let Some(verdict) = Self::python_capture_state(
+                    &PythonClassScopes {
+                        scopes: &built.scopes,
+                        scope_classes: &built.scope_classes,
+                        body_classes: &built.body_classes,
+                        globals: Some(&built.globals),
+                    },
+                    entry,
+                    &func_chain,
+                    def_byte,
+                    name,
+                    source,
+                ) {
+                    // Cross-scope copies keep the resolved type and its
+                    // origin together, so a deeper closure reads the
+                    // value the outer scope actually holds. Module-scope
+                    // captures carry no origin yet — module statements
+                    // are never overlaid (nothing overlays module scope) — so a
+                    // copy out of the module still files the edge.
+                    return Some(verdict);
+                }
+            }
+            Self::python_lookup_declared(snapshot, byte, name).map(|ty| (ty, None))
+        };
+        // Parameters seed the timeline: each annotated parameter
+        // resolves its own annotation where the function is defined
+        // and stores the qualified name, so copies and reads keep the
+        // definition's class instead of re-resolving the spelling where
+        // they stand. Anything unannotated seeds unknown — which still
+        // shadows the outer scope correctly. Body annotations never
+        // seed parameters: they evaluate inside the body, and the
+        // declaration fallback reads them at use scope.
+        if let Some(parameters) = function.child_by_field_name("parameters") {
+            let mut cursor = parameters.walk();
+            let mut first_param = true;
+            for child in parameters.named_children(&mut cursor) {
+                let name_node = match child.kind() {
+                    "identifier" => Some(child),
+                    "default_parameter" | "typed_default_parameter" => {
+                        child.child_by_field_name("name")
+                    }
+                    "typed_parameter" => child.named_child(0),
+                    "list_splat_pattern" | "dictionary_splat_pattern" => Some(child),
+                    _ => None,
+                };
+                let Some(name_node) = name_node else {
+                    continue;
+                };
+                let (name, ty, origin) = if name_node.kind() == "identifier" {
+                    let name = source[name_node.byte_range()].trim().to_string();
+                    let annotated = match child.kind() {
+                        "typed_parameter" | "typed_default_parameter" => child
+                            .child_by_field_name("type")
+                            .and_then(|type_node| Self::python_type_name(type_node, source)),
+                        _ => None,
+                    };
+                    let ty = annotated.and_then(|ann| {
+                        Self::python_class_lookup(
+                            &built.scopes,
+                            &built.scope_classes,
+                            &built.body_classes,
+                            start.saturating_sub(1),
+                            ann.as_str(),
+                        )
+                        .or(Some(ann))
+                    });
+                    // Body annotations never seed parameters: a bare
+                    // `x: C` statement binds nothing. The instance (or
+                    // class) parameter still keeps its enclosing
+                    // qualifier, through the same rule declarations
+                    // use, without their body annotations.
+                    let implicit = first_param;
+                    first_param = false;
+                    let ty = ty.or_else(|| {
+                        if implicit {
+                            Self::python_implicit_first_param(function, source, file, &name)
+                        } else {
+                            None
+                        }
+                    });
+                    // Origins are named by method, not by spelling: a
+                    // classmethod's first parameter binds its class
+                    // whatever it is called; every other proven
+                    // parameter binds an instance.
+                    let origin = ty.as_ref().map(|_| {
+                        if implicit && Self::python_is_classmethod(function, source) {
+                            PythonValueOrigin::Class
+                        } else {
+                            PythonValueOrigin::Instance
+                        }
+                    });
+
+                    (name, ty, origin)
+                } else {
+                    let mut cursor = name_node.walk();
+                    let Some(id) = name_node
+                        .children(&mut cursor)
+                        .find(|leaf| leaf.kind() == "identifier")
+                    else {
+                        continue;
+                    };
+                    first_param = false;
+                    (source[id.byte_range()].trim().to_string(), None, None)
+                };
+                if name.is_empty() || skip.contains(&name) {
+                    continue;
+                }
+                built.flow.bindings[index].push((start, name, ty, origin));
+            }
+        }
+        // Every loop holds what its subtree can rebind across
+        // iterations, and its head event kills what follows it: reads
+        // before the loop keep the outer value. The events land before
+        // the walk, so copies stamped while walking see the kills the
+        // way later sites do.
+        let mut loops = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                "function_definition" | "class_definition" | "lambda" => {
+                    return node.id() == function.id();
+                }
+                "for_statement" | "while_statement" => {
+                    let (rebinds, class_names) =
+                        Self::python_loop_rebinds(node, source, &skip, false);
+                    match &rebinds {
+                        None => built.flow.events[index].push((node.start_byte(), None)),
+                        Some(names) => {
+                            for name in names {
+                                built.flow.events[index]
+                                    .push((node.start_byte(), Some(name.clone())));
+                            }
+                        }
+                    }
+                    // A class in a loop kills its name only where the
+                    // scope binds it some other way: redefining the
+                    // same class each trip still proves it. The bound
+                    // scan is lazy — loops holding classes are rare —
+                    // and reads the seeded parameters beside a
+                    // holder-level walk, since the stamping walk has
+                    // not run yet. Recorded classes outside this loop
+                    // count too; the loop's own do not. Value-bound
+                    // names die at the head; global-only names die at
+                    // the loop's end, so in-loop reads still prove.
+                    if !class_names.is_empty() {
+                        let mut bound: std::collections::HashSet<String> = built.flow.bindings
+                            [index]
+                            .iter()
+                            .map(|(_, known, _, _)| known.clone())
+                            .collect();
+                        let (names, _) = Self::python_loop_rebinds(block, source, &skip, false);
+                        if let Some(names) = names {
+                            bound.extend(names);
+                        }
+                        let (loop_start, loop_end) = (node.start_byte(), node.end_byte());
+                        for (held_start, held_end, defs) in built.body_classes.iter() {
+                            if *held_start != start || *held_end != end {
+                                continue;
+                            }
+                            for (known, _, def_at, _, _) in defs.iter() {
+                                if *def_at < loop_start || *def_at >= loop_end {
+                                    bound.insert(known.clone());
+                                }
+                            }
+                        }
+                        let kill_all = rebinds.is_none();
+                        // A class the loop also binds by value dies
+                        // every trip: the head kill shadows the whole
+                        // loop. A class over nothing but a module
+                        // global still runs each trip, so in-loop reads
+                        // prove; the exit kill unproves reads past the
+                        // loop — escaping closures included — where
+                        // zero trips keep the global, or leave a
+                        // function-local name unbound.
+                        for name in class_names {
+                            if kill_all || bound.contains(&name) {
+                                built.flow.events[index].push((node.start_byte(), Some(name)));
+                            } else if built.globals.contains_key(&name) {
+                                built.flow.events[index]
+                                    .push((node.end_byte(), Some(name.clone())));
+                                // A loop-else clause runs after the trips
+                                // the way code past the loop does —
+                                // including on zero trips, where the
+                                // global still holds. Its reads sit
+                                // inside the loop's bytes, so the exit
+                                // kill alone never shadows them: a kill
+                                // where the clause starts unproves them
+                                // the same way.
+                                let mut cursor = node.walk();
+                                for child in node.children(&mut cursor) {
+                                    if child.kind() == "else_clause" {
+                                        built.flow.events[index]
+                                            .push((child.start_byte(), Some(name)));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        };
+        preorder_prune(block, &mut loops);
+        // The bindings, attrs, and events borrows never overlap: the
+        // walk touches one scope's facts at a time.
+        {
+            let read = PythonScopeRead {
+                declared: &snapshot.scopes[index].2,
+                skip: &skip,
+                class_scopes: PythonClassScopes {
+                    scopes: &snapshot.scopes,
+                    scope_classes: &snapshot.scope_classes,
+                    body_classes: &snapshot.body_classes,
+                    globals: None,
+                },
+            };
+            let mut write = PythonScopeWrite {
+                bindings: &mut built.flow.bindings[index],
+                events: &mut built.flow.events[index],
+            };
+            // The attrs borrow never overlaps the write borrow: the
+            // walk touches one scope's facts at a time.
+            Self::python_overlay_block(
+                block,
+                source,
+                &resolve,
+                &mut built.attrs,
+                PythonRebindCtx::Straight,
+                &read,
+                &mut write,
+            );
+        }
+    }
+
+    /// One class and its constructor-proved attributes: the qualified
+    /// spelling under the class's own name, the class-body annotations,
+    /// and what `__init__` writes through a receiver the scope proves
+    /// is the instance. Any other method's write to the same attribute
+    /// poisons it: the constructor no longer says what a later read
+    /// finds.
+    /// Record one class definition in the scope that sees it: the
+    /// module, one function body, or the class body holding a nested
+    /// definition. Function and module entries are flow-insensitive
+    /// within their scope: a body runs after its scope finishes
+    /// loading, so a later definition is in place (the only false
+    /// proof is a read before the definition in the same
+    /// straight-line scope, which fails at runtime anyway). A
+    /// conditional definition stays visible. Nested
+    /// definitions record under their class body with their byte, so
+    /// only later reads in that body see them. Same name twice in
+    /// one scope overwrites: if/else alternatives share their path,
+    /// and sequential redefinitions leave the last one standing, as
+    /// at runtime.
+    fn python_record_class(
+        class_node: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        scopes: &[AccessScope],
+        scope_classes: &mut HashMap<Option<usize>, HashMap<String, String>>,
+        body_classes: &mut Vec<(usize, usize, PythonBodyClasses)>,
+    ) {
+        let Some(name_node) = class_node.child_by_field_name("name") else {
+            return;
+        };
+        if name_node.kind() != "identifier" {
+            return;
+        }
+        let name = source[name_node.byte_range()].trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(file) = file else {
+            return;
+        };
+        let Some(enclosing) = Self::python_owner_qualifier(class_node, source, file) else {
+            return;
+        };
+        if enclosing.is_empty() {
+            return;
+        }
+        let qualified = format!("{enclosing}.{name}");
+        let def_at = class_node.start_byte();
+        let straight = Self::python_class_def_straight(class_node);
+        let in_loop = Self::python_class_in_loop(class_node);
+        let mut current = class_node;
+        while let Some(parent) = current.parent() {
+            match parent.kind() {
+                "function_definition" => {
+                    let Some(block) = parent.child_by_field_name("body") else {
+                        return;
+                    };
+                    let Some(index) =
+                        Self::python_scope_index(scopes, block.start_byte(), block.end_byte())
+                    else {
+                        return;
+                    };
+                    scope_classes
+                        .entry(Some(index))
+                        .or_default()
+                        .insert(name.clone(), qualified.clone());
+                    // Ordered reads need the definition's position too:
+                    // share it with the class-body table keyed by the
+                    // same span, so later bindings lose to it.
+                    let (start, end) = (block.start_byte(), block.end_byte());
+                    let straight = Self::python_class_def_straight(class_node);
+                    let in_loop = Self::python_class_in_loop(class_node);
+                    match body_classes
+                        .iter_mut()
+                        .find(|(held_start, held_end, _)| *held_start == start && *held_end == end)
+                    {
+                        Some((_, _, defs)) => {
+                            // Every definition records: the winner is
+                            // picked per read window, so a read between
+                            // two definitions still sees the earlier
+                            // one, and sequential redefinitions leave
+                            // the last one standing, as at runtime.
+                            defs.push((name, qualified, def_at, straight, in_loop));
+                        }
+                        None => body_classes.push((
+                            start,
+                            end,
+                            vec![(name, qualified, def_at, straight, in_loop)],
+                        )),
+                    }
+                    return;
+                }
+                "module" => {
+                    scope_classes
+                        .entry(None)
+                        .or_default()
+                        .insert(name, qualified);
+                    return;
+                }
+                "class_definition" => {
+                    let Some(body) = parent.child_by_field_name("body") else {
+                        return;
+                    };
+                    let (start, end) = (body.start_byte(), body.end_byte());
+                    match body_classes
+                        .iter_mut()
+                        .find(|(held_start, held_end, _)| *held_start == start && *held_end == end)
+                    {
+                        Some((_, _, defs)) => {
+                            // Every definition records (see the
+                            // function-scope arm above).
+                            defs.push((name, qualified, def_at, straight, in_loop));
+                        }
+                        None => body_classes.push((
+                            start,
+                            end,
+                            vec![(name, qualified, def_at, straight, in_loop)],
+                        )),
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            current = parent;
+        }
+    }
+
+    fn python_collect_class(
+        class_node: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        class_scopes: &PythonClassScopes,
+        timelines: &PythonTimelines,
+        out: &mut PythonClassOut,
+    ) {
+        let Some(name_node) = class_node.child_by_field_name("name") else {
+            return;
+        };
+        if name_node.kind() != "identifier" {
+            return;
+        }
+        let name = source[name_node.byte_range()].trim().to_string();
+        // A module-level class body already bound while the module
+        // walk stood at its definition, against the bindings as they
+        // stood: the late pass only merges that base. A decorated
+        // class hides one level up, so the walk looks through it.
+        let top_level = {
+            let mut holder = class_node.parent();
+            while holder.is_some_and(|parent| parent.kind() == "decorated_definition") {
+                holder = holder.and_then(|parent| parent.parent());
+            }
+            holder.is_some_and(|parent| parent.kind() == "module")
+        };
+        let Some(file) = file else {
+            return;
+        };
+        let Some(enclosing) = Self::python_owner_qualifier(class_node, source, file) else {
+            return;
+        };
+        if enclosing.is_empty() {
+            return;
+        }
+        let qualified = format!("{enclosing}.{name}");
+        let class_attrs = out.attrs.entry(qualified.clone()).or_default();
+        // The enclosing function's timeline, for class bodies nested
+        // in one: right-hand sides read its locals at the definition.
+        // The module stamps no flow, so a module holder stays
+        // transparent — module-level bodies arrive ready-made anyway.
+        let timeline_idx = timelines
+            .scopes
+            .iter()
+            .enumerate()
+            .filter(|(_, (start, end, _, _))| {
+                class_node.start_byte() >= *start && class_node.start_byte() < *end
+            })
+            .min_by_key(|(_, (start, end, _, _))| *end - *start)
+            .map(|(index, _)| index)
+            .filter(|index| *index < timelines.bindings.len() && *index < timelines.events.len());
+
+        let Some(body) = class_node.child_by_field_name("body") else {
+            return;
+        };
+        let mut cursor = body.walk();
+        let mut init = None;
+        let mut others = Vec::new();
+        let mut class_assigns = Vec::new();
+        for child in body.children(&mut cursor) {
+            let function = match child.kind() {
+                "function_definition" => Some(child),
+                "decorated_definition" => child
+                    .child_by_field_name("definition")
+                    .filter(|definition| definition.kind() == "function_definition"),
+                _ => None,
+            };
+            if let Some(function) = function {
+                let is_init = function
+                    .child_by_field_name("name")
+                    .is_some_and(|name| source[name.byte_range()].trim() == "__init__");
+                if is_init {
+                    init = Some(function);
+                } else {
+                    others.push(function);
+                }
+                continue;
+            }
+            if child.kind() == "expression_statement" {
+                let mut inner = child.walk();
+                let assignment = child
+                    .children(&mut inner)
+                    .find(|candidate| candidate.kind() == "assignment");
+                if let Some(assignment) = assignment {
+                    class_assigns.push(assignment);
+                }
+            }
+        }
+
+        // The constructor's proofs land first; every other method's
+        // write poisons what shares its name, whatever the order the
+        // file defines them in. Augmented writes prove nothing anywhere
+        // and poison on the spot; deletions record their event, which
+        // keeps the reads before them.
+        if let Some(init) = init {
+            let declared = Self::python_declared_types_in(init, source, Some(file));
+            // The overlay's finished timeline for this constructor:
+            // parameters seeded, every statement stamped, nonlocal
+            // kills applied. A right-hand side shadowed here reads
+            // as the shadow, the way the overlay reads its own.
+            let timeline_index = init
+                .child_by_field_name("body")
+                .and_then(|block| {
+                    Self::python_scope_index(timelines.scopes, block.start_byte(), block.end_byte())
+                })
+                .filter(|index| {
+                    *index < timelines.bindings.len() && *index < timelines.events.len()
+                });
+            let timeline = |byte: usize, name: &str| {
+                timeline_index
+                    .and_then(|index| {
+                        Self::python_timeline_lookup(
+                            &timelines.bindings[index],
+                            &timelines.events[index],
+                            byte,
+                            name,
+                        )
+                    })
+                    .map(|(ty, _)| ty)
+            };
+            // Writes after a return may never run on a completing path.
+            // Positions collect in a separate pass: the prune walk
+            // visits siblings last-first, so an inline flag would set
+            // too late. A raise needs no exit: raising paths never
+            // complete, so a later write runs on every path that does.
+            let mut exits = Vec::new();
+            {
+                let mut collect = |node: tree_sitter::Node| -> bool {
+                    if matches!(
+                        node.kind(),
+                        "function_definition" | "class_definition" | "lambda"
+                    ) {
+                        return node.id() == init.id();
+                    }
+                    if matches!(node.kind(), "return_statement") {
+                        exits.push(node.start_byte());
+                    }
+                    true
+                };
+                if let Some(block) = init.child_by_field_name("body") {
+                    preorder_prune(block, &mut collect);
+                }
+            }
+            let mut visit = |node: tree_sitter::Node| -> bool {
+                if matches!(
+                    node.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                ) {
+                    return node.id() == init.id();
+                }
+                match node.kind() {
+                    "assignment" => {
+                        // A return before the write skips it on some
+                        // path: the attribute keeps whatever it held.
+                        if exits.iter().any(|at| *at < node.start_byte()) {
+                            if let Some(attr) =
+                                Self::python_self_attr(node, source, &qualified, &declared)
+                            {
+                                Self::poison_declared(class_attrs, attr);
+                            }
+                        } else {
+                            Self::python_bind_self_attr(
+                                node,
+                                source,
+                                &qualified,
+                                &declared,
+                                &timeline,
+                                class_attrs,
+                                class_scopes,
+                            )
+                        }
+                    }
+                    "augmented_assignment" => Self::python_poison_self_attr(
+                        node,
+                        source,
+                        &qualified,
+                        &declared,
+                        class_attrs,
+                    ),
+                    "for_statement" => {
+                        if let Some(target) = node.child_by_field_name("left") {
+                            Self::python_poison_self_target(
+                                target,
+                                source,
+                                &qualified,
+                                &declared,
+                                class_attrs,
+                            );
+                        }
+                    }
+                    "delete_statement" => {
+                        if let Some(block) = init.child_by_field_name("body") {
+                            Self::python_record_self_del(
+                                node,
+                                source,
+                                &qualified,
+                                &declared,
+                                (block.start_byte(), block.end_byte()),
+                                out.attr_dels,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            };
+            if let Some(block) = init.child_by_field_name("body") {
+                preorder_prune(block, &mut visit);
+            }
+        }
+        for function in others {
+            let declared = Self::python_declared_types_in(function, source, Some(file));
+            let mut visit = |node: tree_sitter::Node| -> bool {
+                if matches!(
+                    node.kind(),
+                    "function_definition" | "class_definition" | "lambda"
+                ) {
+                    return node.id() == function.id();
+                }
+                match node.kind() {
+                    "assignment" | "augmented_assignment" => Self::python_poison_self_attr(
+                        node,
+                        source,
+                        &qualified,
+                        &declared,
+                        class_attrs,
+                    ),
+                    "for_statement" => {
+                        if let Some(target) = node.child_by_field_name("left") {
+                            Self::python_poison_self_target(
+                                target,
+                                source,
+                                &qualified,
+                                &declared,
+                                class_attrs,
+                            );
+                        }
+                    }
+                    "delete_statement" => {
+                        if let Some(block) = function.child_by_field_name("body") {
+                            Self::python_record_self_del(
+                                node,
+                                source,
+                                &qualified,
+                                &declared,
+                                (block.start_byte(), block.end_byte()),
+                                out.attr_dels,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            };
+            if let Some(block) = function.child_by_field_name("body") {
+                preorder_prune(block, &mut visit);
+            }
+        }
+        // Class-level values are the fallback layer: the constructor
+        // and the other methods already spoke, so what they proved or
+        // poisoned stands, and the class body proves the rest,
+        // last-wins down the body. An unknown write clears rather
+        // than vanishes; a bare annotation proves nothing. Module-level
+        // bodies bound at definition time arrive ready-made.
+        let base: HashMap<String, Option<String>> = if top_level {
+            out.class_bases.remove(&qualified).unwrap_or_default()
+        } else {
+            let (body_globals, body_nonlocals) = Self::python_class_body_decls(body, source);
+            let ns = PythonClassNs {
+                base: &HashMap::new(),
+                later: &std::collections::HashSet::new(),
+                globals: &body_globals,
+                nonlocals: &body_nonlocals,
+                namedtuple: Self::python_class_is_namedtuple(class_node, source),
+                dataclass: Self::python_class_is_dataclass(class_node, source),
+            };
+            Self::python_class_body_base(
+                &class_assigns,
+                source,
+                class_scopes,
+                class_node.start_byte(),
+                Some(timelines),
+                timeline_idx,
+                &ns,
+            )
+        };
+        for (attr, ty) in base {
+            if let Some(ty) = ty {
+                class_attrs.entry(attr).or_insert(Some(ty));
+            }
+        }
+    }
+
+    /// Record what one `del` unproves through the instance, with the
+    /// deleter's function span: reads in the same span keep what sits
+    /// before the `del`, reads anywhere else lose the attribute.
+    /// Nested scopes prune: a deletion inside one runs when it runs, if
+    /// it runs, which no span can say.
+    fn python_record_self_del(
+        node: tree_sitter::Node,
+        source: &str,
+        qualified: &str,
+        declared: &HashMap<String, Option<String>>,
+        deleter: (usize, usize),
+        attr_dels: &mut Vec<(String, String, usize, usize, usize)>,
+    ) {
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => {}
+            "attribute" => {
+                let (Some(object), Some(field)) = (
+                    node.child_by_field_name("object"),
+                    node.child_by_field_name("attribute"),
+                ) else {
+                    return;
+                };
+                if object.kind() != "identifier" || field.kind() != "identifier" {
+                    return;
+                }
+                let object_name = source[object.byte_range()].trim();
+                if declared.get(object_name) == Some(&Some(qualified.to_string())) {
+                    attr_dels.push((
+                        qualified.to_string(),
+                        source[field.byte_range()].trim().to_string(),
+                        deleter.0,
+                        deleter.1,
+                        node.start_byte(),
+                    ));
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    Self::python_record_self_del(
+                        child, source, qualified, declared, deleter, attr_dels,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether one class inherits `NamedTuple`: its bare annotations
+    /// declare fields the instance always carries, so they prove
+    /// where a plain class's bare annotations prove nothing. Matches
+    /// the base's last segment, so `typing.NamedTuple` counts; a
+    /// same-file class literally named `NamedTuple` would count too,
+    /// which no file does.
+    fn python_class_is_namedtuple(class_node: tree_sitter::Node, source: &str) -> bool {
+        let found = std::cell::Cell::new(false);
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                "argument_list" => true,
+                "identifier" => {
+                    if source[node.byte_range()].trim() == "NamedTuple" {
+                        found.set(true);
+                    }
+                    false
+                }
+                "attribute" => {
+                    if node.child_by_field_name("attribute").is_some_and(|field| {
+                        field.kind() == "identifier"
+                            && source[field.byte_range()].trim() == "NamedTuple"
+                    }) {
+                        found.set(true);
+                    }
+                    false
+                }
+                _ => false,
+            }
+        };
+        let mut cursor = class_node.walk();
+        for child in class_node.children(&mut cursor) {
+            if child.kind() != "block" && child.kind() != "identifier" {
+                preorder_prune(child, &mut visit);
+                if found.get() {
+                    return true;
+                }
+            }
+        }
+        found.get()
+    }
+
+    /// Whether one class is a dataclass with a synthesized
+    /// initializer: a `@dataclass` decorator (any spelling, called or
+    /// plain) with no direct `__init__` method. Its bare annotations
+    /// declare fields the initializer always sets, so they prove the
+    /// way `NamedTuple` fields do. An explicit `__init__` wins over
+    /// the synthesized one, so it opts out; `ClassVar` and `InitVar`
+    /// never reach the check, since neither spells a provable type.
+    fn python_class_is_dataclass(class_node: tree_sitter::Node, source: &str) -> bool {
+        let mut decorated = false;
+        let mut holder = class_node.parent();
+        while holder.is_some_and(|parent| parent.kind() == "decorated_definition") {
+            let parent = holder.unwrap();
+            let mut cursor = parent.walk();
+            for child in parent.children(&mut cursor) {
+                if child.kind() != "decorator" {
+                    continue;
+                }
+                let mut target = child;
+                if target.kind() == "decorator" {
+                    let mut inner = target.walk();
+                    target = target
+                        .children(&mut inner)
+                        .find(|candidate| {
+                            candidate.kind() == "identifier"
+                                || candidate.kind() == "attribute"
+                                || candidate.kind() == "call"
+                        })
+                        .unwrap_or(target);
+                }
+                if target.kind() == "call" {
+                    target = target.child_by_field_name("function").unwrap_or(target);
+                }
+                let spelling = if target.kind() == "attribute" {
+                    target
+                        .child_by_field_name("attribute")
+                        .filter(|field| field.kind() == "identifier")
+                        .map(|field| source[field.byte_range()].trim().to_string())
+                        .unwrap_or_default()
+                } else if target.kind() == "identifier" {
+                    source[target.byte_range()].trim().to_string()
+                } else {
+                    String::new()
+                };
+                if spelling == "dataclass" {
+                    decorated = true;
+                    break;
+                }
+            }
+            if decorated {
+                break;
+            }
+            holder = parent.parent();
+        }
+        if !decorated {
+            return false;
+        }
+        let Some(body) = class_node.child_by_field_name("body") else {
+            return false;
+        };
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if child.kind() == "function_definition"
+                && child.child_by_field_name("name").is_some_and(|name| {
+                    name.kind() == "identifier" && source[name.byte_range()].trim() == "__init__"
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The names one class body declares for other scopes: `global`
+    /// names read the module, `nonlocal` names read the enclosing
+    /// function. Nested scopes prune: their declarations are their
+    /// own, visited separately.
+    fn python_class_body_decls(
+        body: tree_sitter::Node,
+        source: &str,
+    ) -> (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    ) {
+        let mut globals = std::collections::HashSet::new();
+        let mut nonlocals = std::collections::HashSet::new();
+        let mut visit = |node: tree_sitter::Node| -> bool {
+            match node.kind() {
+                "function_definition" | "class_definition" | "lambda" => false,
+                "global_statement" | "nonlocal_statement" => {
+                    let into = if node.kind() == "global_statement" {
+                        &mut globals
+                    } else {
+                        &mut nonlocals
+                    };
+                    let mut cursor = node.walk();
+                    for child in node.children(&mut cursor) {
+                        if child.kind() == "identifier" {
+                            let name = source[child.byte_range()].trim().to_string();
+                            if !name.is_empty() {
+                                into.insert(name);
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => true,
+            }
+        };
+        preorder_prune(body, &mut visit);
+        (globals, nonlocals)
+    }
+
+    /// How one class body resolves the names its values read: the
+    /// earlier class-local proofs, the names bound later in the body,
+    /// and the body's own global/nonlocal declarations.
+    /// What one class-body assignment proves about its attribute: a
+    /// proven value overwrites; an unproven value with an annotation
+    /// is governed by it; an unproven value alone clears the proof,
+    /// the way an assignment overwrites whatever stood before. A
+    /// bare annotation assigns nothing and proves nothing — the
+    /// instance never gains the attribute. The annotation qualifies
+    /// where the class is defined, so reads keep it.
+    fn python_class_attr_value(
+        assignment: tree_sitter::Node,
+        source: &str,
+        class_scopes: &PythonClassScopes,
+        class_start: usize,
+        timelines: Option<&PythonTimelines>,
+        timeline_idx: Option<usize>,
+        ns: &PythonClassNs,
+    ) -> Option<(String, Option<String>)> {
+        let left = assignment.child_by_field_name("left")?;
+        if left.kind() != "identifier" {
+            return None;
+        }
+        let annotation = assignment
+            .child_by_field_name("type")
+            .and_then(|type_node| Self::python_type_name(type_node, source))
+            .and_then(|ann| {
+                Self::python_class_lookup(
+                    class_scopes.scopes,
+                    class_scopes.scope_classes,
+                    class_scopes.body_classes,
+                    class_start,
+                    ann.as_str(),
+                )
+                .or(Some(ann))
+            });
+        let right = assignment.child_by_field_name("right");
+        let Some(right) = right else {
+            // A bare annotation assigns nothing: the instance never
+            // gains the attribute, so there is nothing to prove —
+            // unless the class is a `NamedTuple` or a dataclass,
+            // whose bare annotations declare fields the instance
+            // always carries. A later valued write still overwrites,
+            // so a bare field only fills a name nothing earlier proved.
+            if ns.namedtuple || ns.dataclass {
+                let attr = source[left.byte_range()].trim().to_string();
+                if !ns.base.contains_key(&attr) {
+                    return annotation.map(|ann| (attr, Some(ann)));
+                }
+            }
+            return None;
+        };
+        let module = |proven_name: &str| {
+            class_scopes
+                .globals
+                .and_then(|globals| globals.get(proven_name).cloned())
+        };
+        // A name the body declares for another scope never reads the
+        // class or the function: `global` reads the module, `nonlocal`
+        // reads the function authoritatively. An earlier class-local
+        // write proves through the class namespace. A later one
+        // shadows the function — the name loads class-scoped, so only
+        // the module can still answer. Anything else reads the
+        // enclosing function where it binds the name, else the module:
+        // the body runs when the definition runs, not at module load.
+        let lookup = |proven_name: &str| {
+            if ns.globals.contains(proven_name) {
+                return module(proven_name);
+            }
+            if ns.nonlocals.contains(proven_name) {
+                if let (Some(timelines), Some(index)) = (timelines, timeline_idx) {
+                    return Some(
+                        Self::python_timeline_lookup(
+                            &timelines.bindings[index],
+                            &timelines.events[index],
+                            class_start,
+                            proven_name,
+                        )
+                        .map(|(ty, _)| ty)
+                        .unwrap_or(None),
+                    );
+                }
+                return module(proven_name);
+            }
+            if let Some(ty) = ns.base.get(proven_name) {
+                return Some(ty.clone());
+            }
+            if ns.later.contains(proven_name) {
+                return module(proven_name);
+            }
+            if let (Some(timelines), Some(index)) = (timelines, timeline_idx) {
+                let local = timelines.bindings[index]
+                    .iter()
+                    .any(|(_, known, _, _)| known == proven_name)
+                    || timelines.events[index].iter().any(|(_, rebound)| {
+                        rebound
+                            .as_deref()
+                            .is_none_or(|rebound| rebound == proven_name)
+                    });
+                // A class definition in this scope binds the name the
+                // way a write does: reads past it never reach the
+                // module, and an unproven one proves nothing (CA15).
+                let fx_class_def = |idx: usize| {
+                    let (s0, e0) = (timelines.scopes[idx].0, timelines.scopes[idx].1);
+                    s0 != 0
+                        && class_scopes.body_classes.iter().any(|(s, e, defs)| {
+                            *s == s0
+                                && *e == e0
+                                && defs.iter().any(|(known, _, def_at, _, _)| {
+                                    known == proven_name && *def_at >= s0 && *def_at < e0
+                                })
+                        })
+                };
+                if local || fx_class_def(index) {
+                    if !local {
+                        return Some(None);
+                    }
+                    return Some(
+                        Self::python_timeline_lookup(
+                            &timelines.bindings[index],
+                            &timelines.events[index],
+                            class_start,
+                            proven_name,
+                        )
+                        .map(|(ty, _)| ty)
+                        .unwrap_or(None),
+                    );
+                }
+                // An outer scope that binds the name owns it before the
+                // module does: the body reads it through the scope
+                // chain, which no local proof tracks, so it proves
+                // nothing (CA17).
+                for (other, (s0, e0, _, _)) in timelines.scopes.iter().enumerate() {
+                    if other == index || *s0 == 0 || class_start < *s0 || class_start >= *e0 {
+                        continue;
+                    }
+                    if other >= timelines.bindings.len() || other >= timelines.events.len() {
+                        continue;
+                    }
+                    let outer_local = timelines.bindings[other]
+                        .iter()
+                        .any(|(_, known, _, _)| known == proven_name)
+                        || timelines.events[other].iter().any(|(_, rebound)| {
+                            rebound
+                                .as_deref()
+                                .is_none_or(|rebound| rebound == proven_name)
+                        })
+                        || fx_class_def(other);
+                    if outer_local {
+                        return Some(None);
+                    }
+                }
+            }
+            module(proven_name)
+        };
+        let rhs_proven = Self::python_value_type(
+            right,
+            source,
+            &lookup,
+            &|head| {
+                Self::python_class_lookup(
+                    class_scopes.scopes,
+                    class_scopes.scope_classes,
+                    class_scopes.body_classes,
+                    right.start_byte(),
+                    head,
+                )
+            },
+            timeline_idx.is_some(),
+        );
+        Some((
+            source[left.byte_range()].trim().to_string(),
+            rhs_proven.or(annotation),
+        ))
+    }
+
+    /// The class-level attribute proofs of one class body, in order:
+    /// later writes overwrite earlier ones, unknown writes clear,
+    /// and bare annotations prove nothing. Only valued writes bind
+    /// the class namespace — a bare annotation assigns nothing — so
+    /// only they shadow the function for later reads in the body.
+    fn python_class_body_base(
+        assigns: &[tree_sitter::Node],
+        source: &str,
+        class_scopes: &PythonClassScopes,
+        class_start: usize,
+        timelines: Option<&PythonTimelines>,
+        timeline_idx: Option<usize>,
+        ns: &PythonClassNs,
+    ) -> HashMap<String, Option<String>> {
+        let valued: Vec<(usize, String)> = assigns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, assignment)| {
+                let left = assignment.child_by_field_name("left")?;
+                if left.kind() != "identifier" || assignment.child_by_field_name("right").is_none()
+                {
+                    return None;
+                }
+                let name = source[left.byte_range()].trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((i, name))
+            })
+            .collect();
+        let mut base: HashMap<String, Option<String>> = HashMap::new();
+        for (i, assignment) in assigns.iter().enumerate() {
+            let later: std::collections::HashSet<String> = valued
+                .iter()
+                .filter(|(j, _)| *j > i)
+                .map(|(_, name)| name.clone())
+                .collect();
+            let scoped = PythonClassNs {
+                base: &base,
+                later: &later,
+                globals: ns.globals,
+                nonlocals: ns.nonlocals,
+                namedtuple: ns.namedtuple,
+                dataclass: ns.dataclass,
+            };
+            if let Some((attr, ty)) = Self::python_class_attr_value(
+                *assignment,
+                source,
+                class_scopes,
+                class_start,
+                timelines,
+                timeline_idx,
+                &scoped,
+            ) {
+                base.insert(attr, ty);
+            }
+        }
+        base
+    }
+
+    /// The attribute an assignment writes through the instance, if it
+    /// writes one: `self.a` where the scope proves `self` is this class.
+    /// Any other spelling writes something the constructor does not own.
+    fn python_self_attr(
+        assignment: tree_sitter::Node,
+        source: &str,
+        qualified: &str,
+        declared: &HashMap<String, Option<String>>,
+    ) -> Option<String> {
+        let left = assignment.child_by_field_name("left")?;
+        if left.kind() != "attribute" {
+            return None;
+        }
+        let object = left.child_by_field_name("object")?;
+        if object.kind() != "identifier" {
+            return None;
+        }
+        let field = left.child_by_field_name("attribute")?;
+        if field.kind() != "identifier" {
+            return None;
+        }
+        let object_name = source[object.byte_range()].trim();
+        if declared.get(object_name) != Some(&Some(qualified.to_string())) {
+            return None;
+        }
+        Some(source[field.byte_range()].trim().to_string())
+    }
+
+    /// Bind one constructor write through the instance: a provable
+    /// right-hand side infers the type, an annotation states it where
+    /// the value proves nothing, anything else poisons the attribute.
+    fn python_bind_self_attr(
+        assignment: tree_sitter::Node,
+        source: &str,
+        qualified: &str,
+        declared: &HashMap<String, Option<String>>,
+        timeline: &dyn Fn(usize, &str) -> Option<Option<String>>,
+        attrs: &mut HashMap<String, Option<String>>,
+        class_scopes: &PythonClassScopes,
+    ) {
+        let Some(attr) = Self::python_self_attr(assignment, source, qualified, declared) else {
+            return;
+        };
+        // A write that may not run proves nothing: the branch not
+        // taken keeps whatever the attribute held before.
+        if Self::python_write_conditional(assignment) {
+            Self::poison_declared(attrs, attr);
+            return;
+        }
+        let annotation = assignment
+            .child_by_field_name("type")
+            .and_then(|type_node| Self::python_type_name(type_node, source));
+        let right = assignment.child_by_field_name("right");
+        let rhs_proven = right.and_then(|right| {
+            let lookup = |proven_name: &str| match timeline(right.start_byte(), proven_name) {
+                Some(ty) => Some(ty),
+                None => declared.get(proven_name).cloned().or_else(|| {
+                    class_scopes
+                        .globals
+                        .and_then(|globals| globals.get(proven_name).cloned())
+                }),
+            };
+            Self::python_value_type(
+                right,
+                source,
+                &lookup,
+                &|head| {
+                    Self::python_class_lookup(
+                        class_scopes.scopes,
+                        class_scopes.scope_classes,
+                        class_scopes.body_classes,
+                        right.start_byte(),
+                        head,
+                    )
+                },
+                true,
+            )
+        });
+        match rhs_proven.or(annotation) {
+            Some(ty) => Self::insert_declared(attrs, attr, ty),
+            None => {
+                if right.is_some() {
+                    Self::poison_declared(attrs, attr);
+                }
+            }
+        }
+    }
+
+    /// Poison the instance attributes one loop target writes: `for
+    /// self.h in ...` unproves `h` the way any other method's write
+    /// does. Anything off another object is not this class's proof.
+    fn python_poison_self_target(
+        target: tree_sitter::Node,
+        source: &str,
+        qualified: &str,
+        declared: &HashMap<String, Option<String>>,
+        attrs: &mut HashMap<String, Option<String>>,
+    ) {
+        match target.kind() {
+            "attribute" => {
+                let (Some(object), Some(field)) = (
+                    target.child_by_field_name("object"),
+                    target.child_by_field_name("attribute"),
+                ) else {
+                    return;
+                };
+                if object.kind() != "identifier" || field.kind() != "identifier" {
+                    return;
+                }
+                let object_name = source[object.byte_range()].trim();
+                if declared.get(object_name) == Some(&Some(qualified.to_string())) {
+                    Self::poison_declared(attrs, source[field.byte_range()].trim().to_string());
+                }
+            }
+            _ => {
+                let mut cursor = target.walk();
+                for child in target.children(&mut cursor) {
+                    Self::python_poison_self_target(child, source, qualified, declared, attrs);
+                }
+            }
+        }
+    }
+
+    /// Whether one constructor write may not run: under an `if`, a
+    /// `try` outside `finally`, a loop body, or a `match` arm. Mirrors
+    /// the overlay's conditional contexts, so the class pass never
+    /// proves what the timeline would kill. A `with` body is
+    /// straight-line, the way the overlay walks it.
+    fn python_write_conditional(node: tree_sitter::Node) -> bool {
+        let mut child = node;
+        let mut current = node.parent();
+        let mut under_finally = false;
+        while let Some(parent) = current {
+            if parent.kind() == "function_definition" {
+                return false;
+            }
+            match parent.kind() {
+                "if_statement" => {
+                    let is_condition = child.kind() == "condition"
+                        || parent
+                            .child_by_field_name("condition")
+                            .is_some_and(|held| held.id() == child.id());
+                    if !is_condition {
+                        return true;
+                    }
+                }
+                "try_statement" => {
+                    if child.kind() != "finally_clause" && !under_finally {
+                        return true;
+                    }
+                    // The finally guarantee is consumed by its own
+                    // `try`: higher statements stay conditional.
+                    under_finally = false;
+                }
+                "finally_clause" => {
+                    under_finally = true;
+                }
+                "for_statement" | "while_statement" => {
+                    let is_head = parent
+                        .child_by_field_name("left")
+                        .is_some_and(|held| held.id() == child.id())
+                        || parent
+                            .child_by_field_name("condition")
+                            .is_some_and(|held| held.id() == child.id());
+                    if !is_head {
+                        return true;
+                    }
+                }
+                "match_statement" => {
+                    let is_subject = parent
+                        .child_by_field_name("subject")
+                        .is_some_and(|held| held.id() == child.id());
+                    if !is_subject {
+                        return true;
+                    }
+                }
+                // A `with` body may never complete: the context manager
+                // can suppress the exception a failing write raises,
+                // leaving the old value in place.
+                "with_statement" => {
+                    return true;
+                }
+                "function_definition" | "class_definition" | "lambda" => return true,
+                _ => {}
+            }
+            child = parent;
+            current = parent.parent();
+        }
+        false
+    }
+
+    /// Poison one attribute another method writes through the instance.
+    fn python_poison_self_attr(
+        assignment: tree_sitter::Node,
+        source: &str,
+        qualified: &str,
+        declared: &HashMap<String, Option<String>>,
+        attrs: &mut HashMap<String, Option<String>>,
+    ) {
+        if let Some(attr) = Self::python_self_attr(assignment, source, qualified, declared) {
+            Self::poison_declared(attrs, attr);
+        }
+    }
+
+    /// Whether a deletion unproves one attribute at one byte: a `del`
+    /// in the site's own function kills only the reads after it, while
+    /// a `del` anywhere else kills every read — method execution order
+    /// is unknowable statically. The innermost holder decides sameness:
+    /// the narrowest scope holding the site is its function.
+    fn python_attr_deleted(built: &PythonCallScopes, owner: &str, attr: &str, byte: usize) -> bool {
+        let mut holder: Option<(usize, usize, usize)> = None;
+        for (start, end, _, _) in built.scopes.iter() {
+            if byte >= *start && byte < *end {
+                let span = end - start;
+                if holder.is_none_or(|(held_span, _, _)| span < held_span) {
+                    holder = Some((span, *start, *end));
+                }
+            }
+        }
+        built
+            .flow
+            .attr_dels
+            .iter()
+            .any(|(qual, deleted, del_start, del_end, at)| {
+                qual == owner
+                    && deleted == attr
+                    && match holder {
+                        Some((_, start, end)) if *del_start == start && *del_end == end => {
+                            *at < byte
+                        }
+                        _ => true,
+                    }
+            })
+    }
+
+    /// What one site reads through a bare name: the narrowest scope
+    /// textually, then enclosing scopes through invocation-safe
+    /// capture state, then the module. A name a scope shadows stays
+    /// shadowed; only an unbound name falls outward.
+    fn python_site_resolve(
+        built: &PythonCallScopes,
+        root: tree_sitter::Node,
+        source: &str,
+        byte: usize,
+        name: &str,
+    ) -> Option<(String, Option<PythonValueOrigin>)> {
+        if let Some(idx) = built
+            .scopes
+            .iter()
+            .enumerate()
+            .filter(|(_, (start, end, _, _))| byte >= *start && byte < *end)
+            .min_by_key(|(_, (start, end, _, _))| *end - *start)
+            .map(|(idx, _)| idx)
+        {
+            let winner = Self::python_winning_at(&built.flow.bindings[idx], byte, name)
+                .unwrap_or(built.scopes[idx].0);
+            let superseded = Self::python_winning_class_at(
+                &built.body_classes,
+                built.scopes[idx].0,
+                built.scopes[idx].1,
+                byte,
+                winner,
+                name,
+            );
+            match Self::python_timeline_lookup(
+                &built.flow.bindings[idx],
+                &built.flow.events[idx],
+                byte,
+                name,
+            ) {
+                Some((Some(ty), origin)) => match superseded {
+                    Some((at, qualified, true, in_loop))
+                        if Self::python_class_proves(
+                            in_loop,
+                            &built.flow.bindings[idx],
+                            &built.flow.events[idx],
+                            name,
+                            at,
+                        ) =>
+                    {
+                        return Some((qualified, Some(PythonValueOrigin::Class)));
+                    }
+                    // A conditional definition kills, and so does a
+                    // loop-bodied one where the name binds elsewhere.
+                    Some(_) => return None,
+                    None => return Some((ty, origin)),
+                },
+                Some((None, _)) => match superseded {
+                    // A kill after the definition unproves the class
+                    // the way any later rebinding does; only a class
+                    // that dominates every kill still proves.
+                    Some((at, qualified, true, in_loop))
+                        if Self::python_class_proves(
+                            in_loop,
+                            &built.flow.bindings[idx],
+                            &built.flow.events[idx],
+                            name,
+                            at,
+                        ) && Self::python_class_survives(
+                            &built.flow.events[idx],
+                            name,
+                            at,
+                            byte,
+                        ) =>
+                    {
+                        return Some((qualified, Some(PythonValueOrigin::Class)));
+                    }
+                    _ => return None,
+                },
+                None => {}
+            }
+            // Unbound but not shadowed: a straight class in this scope
+            // still proves where it holds at the read, the way it does
+            // for a proven value. A kill past its definition unproves
+            // it — and the module fallback with it. Anything else
+            // falls through to the scopes outside. Module holders
+            // stay out: the module's own bindings own those reads.
+            if (built.scopes[idx].0, built.scopes[idx].1) != (root.start_byte(), root.end_byte()) {
+                if let Some((at, qualified, true, in_loop)) = Self::python_winning_class_at(
+                    &built.body_classes,
+                    built.scopes[idx].0,
+                    built.scopes[idx].1,
+                    byte,
+                    built.scopes[idx].0,
+                    name,
+                ) {
+                    if Self::python_class_proves(
+                        in_loop,
+                        &built.flow.bindings[idx],
+                        &built.flow.events[idx],
+                        name,
+                        at,
+                    ) && Self::python_class_survives(&built.flow.events[idx], name, at, byte)
+                    {
+                        // A name the function declares for another
+                        // scope never proves through a straight-line
+                        // class: its reads belong to that scope, which
+                        // may rebind it through any call (G2). A loop
+                        // class stays with the loop gate, whose head
+                        // and exit kills already encode the trip
+                        // uncertainty (N4e). Anything else the class
+                        // proves.
+                        let declared_elsewhere = Self::python_function_at(root, byte)
+                            .filter(|func| {
+                                func.child_by_field_name("body").is_some_and(|body| {
+                                    (body.start_byte(), body.end_byte())
+                                        == (built.scopes[idx].0, built.scopes[idx].1)
+                                })
+                            })
+                            .is_some_and(|func| {
+                                Self::python_scope_exceptions(func, source).contains(name)
+                            });
+                        if in_loop || !declared_elsewhere {
+                            return Some((qualified, Some(PythonValueOrigin::Class)));
+                        }
+                    } else {
+                        return None;
+                    }
+                } else if built.body_classes.iter().any(|(s, e, defs)| {
+                    *s == built.scopes[idx].0
+                        && *e == built.scopes[idx].1
+                        && defs.iter().any(|(known, _, def_at, _, _)| {
+                            known == name
+                                && *def_at >= built.scopes[idx].0
+                                && *def_at < built.scopes[idx].1
+                        })
+                }) {
+                    // The scope defines the name as a class but none
+                    // holds at the read: a later class races it, so the
+                    // module must not answer.
+                    return None;
+                }
+            }
+            let func_node = Self::python_function_at(root, byte);
+            let def_byte = func_node.map(|node| node.start_byte()).unwrap_or(0);
+            let func_chain = func_node.map(Self::python_func_chain).unwrap_or_default();
+            let (start, end) = (built.scopes[idx].0, built.scopes[idx].1);
+            let mut enclosing: Vec<PythonEnclosingTimeline> = Vec::new();
+            for (other, (other_start, other_end, _, _)) in built.scopes.iter().enumerate() {
+                if other != idx && *other_start <= start && *other_end >= end {
+                    enclosing.push((
+                        other_end - other_start,
+                        other,
+                        built.flow.bindings[other].clone(),
+                        built.flow.events[other].clone(),
+                    ));
+                }
+            }
+            enclosing.sort_by_key(|(span, _, _, _)| *span);
+            for entry in enclosing.iter() {
+                match Self::python_capture_state(
+                    &PythonClassScopes {
+                        scopes: &built.scopes,
+                        scope_classes: &built.scope_classes,
+                        body_classes: &built.body_classes,
+                        globals: Some(&built.globals),
+                    },
+                    entry,
+                    &func_chain,
+                    def_byte,
+                    name,
+                    source,
+                ) {
+                    Some((Some(ty), origin)) => return Some((ty, origin)),
+                    Some((None, _)) => return None,
+                    None => {}
+                }
+            }
+            return Self::python_lookup_declared(built, byte, name)
+                .flatten()
+                .map(|ty| (ty, None));
+        }
+        Self::python_lookup_declared(built, byte, name)
+            .flatten()
+            .map(|ty| (ty, None))
+    }
+
+    /// Give each Python dispatch site the type of its receiver, where
+    /// the file proves one: a bare name reads the scope chain, a class
+    /// name reads the class table, and a one-level attribute off a
+    /// proven class reads the constructor's proof. Anything deeper, or
+    /// off anything unproven, stays untyped for import resolution to
+    /// read later.
+    fn type_python_receivers(
+        root: tree_sitter::Node,
+        source: &str,
+        file: Option<&str>,
+        sites: &mut [RawDispatchSite],
+    ) -> PythonCallScopes {
+        let built = Self::python_call_scopes(root, source, file);
+        for site in sites.iter_mut() {
+            if site.receiver_type.is_some() || site.member.is_empty() {
+                continue;
+            }
+            let Some(receiver) = site.receiver_expr.as_deref() else {
+                continue;
+            };
+            let stripped = Self::strip_python_parens(receiver);
+            // A non-ASCII name read where a function proves it proves
+            // nothing: normalization could mean any spelling. Module
+            // scope keeps the legacy file-scope rows.
+            let in_function = built
+                .scopes
+                .iter()
+                .any(|(start, end, _, _)| site.byte_start >= *start && site.byte_start < *end);
+            if is_plain_name(stripped) {
+                if in_function && !stripped.is_ascii() {
+                    continue;
+                }
+                // A bound name reads as its binding; only an unbound
+                // spelling reaches the class scopes.
+                if !Self::python_name_bound(&built, site.byte_start, stripped) {
+                    if let Some(qualified) = Self::python_class_lookup(
+                        &built.scopes,
+                        &built.scope_classes,
+                        &built.body_classes,
+                        site.byte_start,
+                        stripped,
+                    ) {
+                        site.receiver_type = Some(qualified);
+                        continue;
+                    }
+                }
+                site.receiver_type =
+                    Self::python_site_resolve(&built, root, source, site.byte_start, stripped)
+                        .map(|(ty, _)| ty);
+                // A resolved spelling that names a visible same-file
+                // class records qualified, so the edge meets its
+                // definition; anything else stays as written.
+                if let Some(resolved) = site.receiver_type.clone() {
+                    if let Some(qualified) = Self::python_class_lookup(
+                        &built.scopes,
+                        &built.scope_classes,
+                        &built.body_classes,
+                        site.byte_start,
+                        resolved.as_str(),
+                    ) {
+                        site.receiver_type = Some(qualified);
+                    }
+                }
+                continue;
+            }
+            if !is_dotted_path(stripped) {
+                continue;
+            }
+            let mut segments = stripped.split('.');
+            let base = segments.next().unwrap_or("");
+            let rest: Vec<&str> = segments.collect();
+            if rest.len() != 1 || !is_plain_name(base) {
+                continue;
+            }
+            if in_function && !base.is_ascii() {
+                continue;
+            }
+            // A bound base reads as its binding; only an unbound
+            // spelling reaches the class scopes.
+            let mut base_type = None;
+            if !Self::python_name_bound(&built, site.byte_start, base) {
+                base_type = Self::python_class_lookup(
+                    &built.scopes,
+                    &built.scope_classes,
+                    &built.body_classes,
+                    site.byte_start,
+                    base,
+                );
+            }
+            if base_type.is_none() {
+                base_type = Self::python_site_resolve(&built, root, source, site.byte_start, base)
+                    .map(|(ty, _)| ty);
+            }
+            let Some(base_type) = base_type else {
+                continue;
+            };
+            // A module binding resolves through the import table, not
+            // the class scopes: strip to the path and file the spelled
+            // owner. A head the imports bound (`import a.b` binds `a`)
+            // proves only a spelled submodule (`a.b ∈ known`); a
+            // from-bound head (`x → module:m.x`) takes one forgiven
+            // step with no gate — the documented from-grace. The
+            // stored `known` set tells the two apart: plain and alias
+            // heads always land in it, from-leaves normally do not.
+            if let Some(binding) = base_type.strip_prefix("module:") {
+                if let Some(owner) =
+                    Self::python_module_owner(binding, rest[0], &built.known_submodules)
+                {
+                    site.receiver_type = Some(owner);
+                }
+                continue;
+            }
+            // A spelling that resolves to a same-file class records
+            // qualified; anything else stays as written for the
+            // query-time bridge.
+            let owner = Self::python_class_lookup(
+                &built.scopes,
+                &built.scope_classes,
+                &built.body_classes,
+                site.byte_start,
+                base_type.as_str(),
+            )
+            .unwrap_or(base_type);
+            if let Some(attr_types) = built.attrs.get(owner.as_str()) {
+                site.receiver_type = attr_types.get(rest[0]).cloned().flatten();
+                if site.receiver_type.is_some()
+                    && Self::python_attr_deleted(&built, owner.as_str(), rest[0], site.byte_start)
+                {
+                    site.receiver_type = None;
+                }
+            }
+        }
+        built
+    }
+
+    /// The owner one dotted step through a module binding proves:
+    /// `binding.rest` where the head's binding spells `binding`. A
+    /// head the imports spelled (`import a.b` binds `a`, and `a` with
+    /// every spelled path lands in `known`) proves only a spelled
+    /// submodule; anything else stays unknown, since a submodule the
+    /// file never imported may not exist. A from-bound head
+    /// (`x → module:m.x`) is not in `known` — only its module is —
+    /// so it takes the step ungated: the one-level from-grace.
+    fn python_module_owner(
+        binding: &str,
+        rest: &str,
+        known: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        if binding.is_empty() || rest.is_empty() {
+            return None;
+        }
+        let owner = format!("{binding}.{rest}");
+        if known.contains(binding) && !known.contains(&owner) {
+            return None;
+        }
+        Some(owner)
+    }
+
+    /// Shed parenthesised spellings: `(self).m()` reads its receiver
+    /// through the parentheses, the way the data-access pass reads
+    /// through a splat.
+    fn strip_python_parens(text: &str) -> &str {
+        let mut stripped = text.trim();
+        loop {
+            let inner = stripped.trim();
+            if inner.len() >= 2 && inner.starts_with('(') && inner.ends_with(')') {
+                stripped = inner[1..inner.len() - 1].trim();
+                continue;
+            }
+            return stripped;
+        }
+    }
+
     /// The entity owning a Python definition: the module path plus every
     /// enclosing class and function, in `__qualname__` spelling. A function
     /// nested in a function adds `<locals>`, the way tracebacks spell it:
@@ -9920,7 +21824,7 @@ impl TreeSitterAnalyzer {
     /// and the `.py` gone, so `pkg/mod.py` is `pkg.mod`. A package's
     /// `__init__` is the package itself, the way `mod.rs` is its module in
     /// Rust, and `lib` and `main` stay as written.
-    fn python_module_of(file_path: &str) -> Vec<String> {
+    pub(crate) fn python_module_of(file_path: &str) -> Vec<String> {
         let without_extension = file_path.strip_suffix(".py").unwrap_or(file_path);
         let mut segments: Vec<String> = without_extension
             .split('/')
@@ -11903,6 +23807,123 @@ mod leading_comment_tests {
         );
     }
 
+    fn reexports_of(source: &str) -> Vec<(String, String, String, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        TreeSitterAnalyzer::python_reexports(tree.root_node(), source, "pkg/__init__.py", "h")
+            .into_iter()
+            .map(|row| (row.module, row.name, row.source_module, row.source_name))
+            .collect()
+    }
+
+    #[test]
+    fn reexport_shapes_file_singleton_bindings_only() {
+        assert_eq!(
+            reexports_of("from .sub import Mid\n"),
+            vec![(
+                "pkg".to_string(),
+                "Mid".to_string(),
+                "pkg.sub".to_string(),
+                "Mid".to_string()
+            )]
+        );
+        assert_eq!(
+            reexports_of("from .real import Actual as Shown\n"),
+            vec![(
+                "pkg".to_string(),
+                "Shown".to_string(),
+                "pkg.real".to_string(),
+                "Actual".to_string()
+            )]
+        );
+        // Two sources poison the name; absolute, star, module
+        // bindings, and conditional-only bindings file nothing.
+        assert!(reexports_of(
+            "try:\n    from ._q3a import K\nexcept ImportError:\n    from ._q3b import K\n"
+        )
+        .is_empty());
+        assert!(reexports_of("from os import path\n").is_empty());
+        assert!(reexports_of("from .sub import *\n").is_empty());
+        assert!(reexports_of("from . import sub\n").is_empty());
+        assert!(reexports_of("if X:\n    from .sub import Mid\n").is_empty());
+        // Same source twice (unconditional + guarded) still binds:
+        // one distinct source is what counts, not one statement.
+        assert_eq!(
+            reexports_of(
+                "from .sub import Mid\ntry:\n    from .sub import Mid\nexcept ImportError:\n    pass\n"
+            ),
+            vec![(
+                "pkg".to_string(),
+                "Mid".to_string(),
+                "pkg.sub".to_string(),
+                "Mid".to_string()
+            )]
+        );
+    }
+
+    fn attrs_of(source: &str) -> Vec<(String, String)> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut rows: Vec<(String, String)> = TreeSitterAnalyzer::python_class_attrs(
+            tree.root_node(),
+            source,
+            "shapes.py",
+            "h",
+            Language::Python,
+        )
+        .into_iter()
+        .map(|row| (row.class_dotted, row.name))
+        .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Class-body assignment extraction: plain, annotated-with-
+    /// value, augmented, tuple, walrus, loop targets, and nested
+    /// class names file; bare annotations, `def`s, instance
+    /// attributes, and nested function locals do not.
+    #[test]
+    fn class_attrs_file_class_namespace_bindings_only() {
+        assert_eq!(
+            attrs_of("class C:\n    x = 1\n    y: int = 2\n    z += 3\n    a, b = 4, 5\n"),
+            vec![
+                ("shapes.C".to_string(), "a".to_string()),
+                ("shapes.C".to_string(), "b".to_string()),
+                ("shapes.C".to_string(), "x".to_string()),
+                ("shapes.C".to_string(), "y".to_string()),
+                ("shapes.C".to_string(), "z".to_string()),
+            ]
+        );
+        // Bare annotation binds nothing; `def` is a function row;
+        // `self.q` binds the instance; nested locals stay local.
+        assert!(
+            attrs_of(
+                "class C:\n    x: int\n    def m(self):\n        y = 1\n    def n(self):\n        self.q = 2\n"
+            )
+            .is_empty()
+        );
+        // Nested class names bind here; walrus and loop targets
+        // bind; owner mapping is dotted for nested classes.
+        assert_eq!(
+            attrs_of(
+                "class C:\n    class Inner:\n        v = 1\n    for i in range(3):\n        pass\n    v = (w := 5)\n"
+            ),
+            vec![
+                ("shapes.C".to_string(), "Inner".to_string()),
+                ("shapes.C".to_string(), "i".to_string()),
+                ("shapes.C".to_string(), "v".to_string()),
+                ("shapes.C".to_string(), "w".to_string()),
+                ("shapes.C.Inner".to_string(), "v".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn blank_line_and_prototype_together_stay_transparent() {
         let source = concat!(
@@ -12475,6 +24496,17 @@ mod tests {
                 ("ns::E", "D"),
             ]
         );
+        // Clause order rides along: `C : private B, public A` files
+        // B at zero and A at one, so the walk linearizes faithfully.
+        let mut ordered: Vec<(&str, &str, Option<i64>)> = analysis
+            .base_classes
+            .iter()
+            .map(|row| (row.child.as_str(), row.base.as_str(), row.ordinal))
+            .collect();
+        ordered.sort();
+        assert!(ordered.contains(&("C", "B", Some(0))));
+        assert!(ordered.contains(&("C", "A", Some(1))));
+        assert!(ordered.iter().all(|(_, _, ordinal)| ordinal.is_some()));
     }
 
     #[test]
@@ -13772,7 +25804,8 @@ mod tests {
     #[test]
     fn dispatch_outside_any_function_is_still_recorded() {
         // Python module level and class bodies run code; a site there belongs
-        // to no function, and dropping it is how it stays invisible today.
+        // to no function. The same-file construction `Handler()`
+        // files a `module_bare` `__init__` row beside the member row.
         let (_functions, sites) = analyze(
             "class Handler:\n\
              \tdef handle(self):\n\
@@ -13787,11 +25820,23 @@ mod tests {
             sites.iter().filter(|s| s.caller_name.is_empty()).collect();
         assert_eq!(
             module_level.len(),
-            1,
+            2,
             "expected the module-level dispatch: {sites:?}"
         );
-        assert_eq!(module_level[0].member, "handle");
-        assert_eq!(module_level[0].line, 6);
+        let handle = module_level
+            .iter()
+            .find(|s| s.member == "handle")
+            .unwrap_or_else(|| panic!("member row: {sites:?}"));
+        assert_eq!(handle.line, 6);
+        let init = module_level
+            .iter()
+            .find(|s| s.member == "__init__")
+            .unwrap_or_else(|| panic!("init row: {sites:?}"));
+        assert_eq!(init.receiver_expr.as_deref(), Some("Handler"));
+        assert_eq!(init.receiver_type.as_deref(), Some("test.Handler"));
+        assert_eq!(init.kind, DispatchKind::ModuleBare);
+        assert_eq!(init.byte_start, 50);
+        assert_eq!(init.line, 5);
     }
 
     #[test]
@@ -19500,5 +31545,258 @@ mod kernel_launch_tests {
             "{:?}",
             analysis.argument_functions
         );
+    }
+}
+
+#[cfg(test)]
+mod python_alias_memo_tests {
+    use std::collections::HashMap;
+
+    use super::{PythonAliasVeto, PythonCallScopes, PythonChainProof, TreeSitterAnalyzer};
+
+    fn prove_chain(source: &str, rhs: &str, qualified: &str) -> (PythonChainProof, u64) {
+        prove_chain_mapped(source, rhs, &[(rhs, qualified)])
+    }
+
+    fn prove_chain_mapped(
+        source: &str,
+        rhs: &str,
+        rows: &[(&str, &str)],
+    ) -> (PythonChainProof, u64) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut classes = HashMap::new();
+        for (name, owner) in rows {
+            classes.insert(name.to_string(), owner.to_string());
+        }
+        let mut scope_classes = HashMap::new();
+        scope_classes.insert(None, classes);
+        let built = PythonCallScopes {
+            scope_classes,
+            ..Default::default()
+        };
+        let mut memo = HashMap::new();
+        let mut evals = 0u64;
+        let ctx = super::PythonChainCtx {
+            built: &built,
+            root: tree.root_node(),
+            source,
+            cap_at: 0,
+        };
+        let proof =
+            TreeSitterAnalyzer::python_base_chain_proves(&ctx, rhs, 8, &mut memo, &mut evals);
+        (proof, evals)
+    }
+
+    fn vetoes_of(source: &str, name: &str) -> Vec<PythonAliasVeto> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let built = TreeSitterAnalyzer::python_call_scopes(root, source, Some("test.py"));
+        let byte = source.find(&format!("{name}()")).unwrap();
+        let (vetoes, _) = TreeSitterAnalyzer::python_alias_vetoes(&built, root, source, byte, name);
+        vetoes
+    }
+
+    /// The loop-closure-smuggle silence is exactly one veto (Counter). The
+    /// nonlocal declaration reads nothing; without the declaration skip it
+    /// logs the read beside it.
+    #[test]
+    fn loop_closure_logs_exactly_one_veto() {
+        let source = "class Widget(object):\n    def __init__(self):\n        pass\nclass Gadget:\n    pass\ndef f(q):\n    Alias = Widget\n    for y in q:\n        Alias()\n        def h():\n            nonlocal Alias\n            Alias = Gadget\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::Counter), "{vetoes:?}");
+    }
+
+    /// The direct-call silence is exactly one veto (rule 3). Bypassing
+    /// the count leaves it silent-but-unproven: N1
+    /// Abstains on two definitions, so the veto list empties and
+    /// this test fails while the integration row stays green.
+    #[test]
+    fn direct_call_logs_exactly_one_veto() {
+        let source = "class Widget(object):\n    def __init__(self):\n        pass\nclass Widget:\n    def __init__(self):\n        pass\ndef g():\n    Alias = Widget\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R3), "{vetoes:?}");
+    }
+
+    /// A pre-capture walrus in a nested def header on an
+    /// imported RHS logs exactly the dirty-capture veto (the
+    /// rebound check's post-only gate skips it; the single-binding
+    /// check counts exactly the import). The header must nest
+    /// inside the capture function: at module level the
+    /// single-binding check would count it too, and the rebound
+    /// check never walks module scope.
+    #[test]
+    fn precapture_def_header_walrus_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    def g(x=(B := Gadget)):\n        pass\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// The same shape through a nested class header logs exactly
+    /// the dirty-capture veto.
+    #[test]
+    fn precapture_class_header_walrus_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    class K((B := Gadget)):\n        pass\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// Except-suite late write: a pre-capture except header counts, but the suite still
+    /// walks — g nests in the handler so the header is gated, and a
+    /// late handler write vetoes beside the dirty-capture one.
+    #[test]
+    fn fd_except_suite_late_write_logs_r2_r4() {
+        let source = "from m import B\ndef f():\n    x = 1\n    try:\n        pass\n    except E as B:\n        def g():\n            Alias = B\n            Alias()\n        B = None\n    return g\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 2, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+        assert!(matches!(vetoes[1], PythonAliasVeto::R4), "{vetoes:?}");
+    }
+
+    /// Comprehension-element use: one never reaches module capture — the
+    /// loop target owns it first, so the veto is UseSite even with a
+    /// `global` declaration in the body. Without the sibling scan it vetoes
+    /// through the counter instead.
+    #[test]
+    fn fe_global_comp_logs_usesite() {
+        let source = "class Widget:\n    pass\nAlias = Widget\ndef g():\n    global Alias\n    return [Alias() for Alias in xs]\ndef f():\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::UseSite), "{vetoes:?}");
+    }
+
+    /// Except-suite clean: without the late write the gated header vetoes nothing
+    /// and the suite stays clean — only the dirty-capture veto fires.
+    #[test]
+    fn fd_except_suite_clean_logs_only_r2() {
+        let source = "from m import B\ndef f():\n    x = 1\n    try:\n        pass\n    except E as B:\n        def g():\n            Alias = B\n            Alias()\n        pass\n    return g\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// Type-statement bound read: one vetoes twice — the
+    /// write-count check (left-side search counts it as a write)
+    /// beside the nested-read veto. Skipping headers takes the
+    /// nested-read veto off while the write-count check keeps the
+    /// integration edges bare.
+    #[test]
+    fn logs_exactly_counter_n2() {
+        let source = "class Widget:\n    pass\nclass Gadget:\n    pass\ndef f():\n    Alias = Widget\n    type X[T: Alias] = int\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 2, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::Counter), "{vetoes:?}");
+        assert!(matches!(vetoes[1], PythonAliasVeto::N2), "{vetoes:?}");
+    }
+
+    /// Per-byte helper: the veto list, the production proof
+    /// target and the production gate judged at one exact byte.
+    /// The shared fixture is silent at two bytes for different
+    /// reasons, and only per-byte judging tells them apart.
+    type PythonByteVerdict = (
+        Vec<PythonAliasVeto>,
+        Option<(String, String)>,
+        Option<(String, String)>,
+    );
+    fn judged_at(source: &str, byte: usize, name: &str) -> PythonByteVerdict {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let built = TreeSitterAnalyzer::python_call_scopes(root, source, Some("test.py"));
+        let (vetoes, target) =
+            TreeSitterAnalyzer::python_alias_vetoes(&built, root, source, byte, name);
+        let gate = TreeSitterAnalyzer::python_proven_alias(&built, root, source, byte, name);
+        (vetoes, target, gate)
+    }
+
+    /// Header byte: it carries no veto, yet the chain
+    /// still resolves — the judge finds Widget with no vetoes, but
+    /// the gate is shut: X2 drops the header edge before it
+    /// files. Opening either gate files it: the X2 gate or the annotation-call veto.
+    #[test]
+    fn header_byte_guarded_by_x2() {
+        let source = "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n    Alias()\n";
+        let header = source.find("Alias()").unwrap();
+        let outer = source.rfind("Alias()").unwrap();
+        assert_ne!(header, outer);
+        let (vetoes, target, gate) = judged_at(source, header, "Alias");
+        assert!(vetoes.is_empty(), "{vetoes:?}");
+        assert_eq!(
+            target,
+            Some(("Widget".to_string(), "test.Widget".to_string()))
+        );
+        assert_eq!(gate, None);
+    }
+
+    /// Outer byte: it logs exactly the nested-read veto while the
+    /// chain still resolves — vetoes gate edges, not the proof.
+    /// Skipping headers files it.
+    #[test]
+    fn outer_byte_logs_exactly_n2() {
+        let source = "class Widget:\n    def __init__(self):\n        pass\ndef f():\n    Alias = Widget\n    def g(x: Alias()):\n        pass\n    Alias()\n";
+        let outer = source.rfind("Alias()").unwrap();
+        let (vetoes, target, _) = judged_at(source, outer, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::N2), "{vetoes:?}");
+        assert_eq!(
+            target,
+            Some(("Widget".to_string(), "test.Widget".to_string()))
+        );
+    }
+
+    /// Import re-import: a module import plus a pre-capture local
+    /// re-import vetoes exactly the dirty-capture veto (the
+    /// single-binding check counts exactly the module import; the
+    /// rebound check skips pre-capture writes). It also passes with
+    /// the shared-helper bypass (a plain import, not a header walrus).
+    #[test]
+    fn import_reimport_logs_exactly_r2() {
+        let source = "from m import B\nclass Gadget:\n    pass\ndef f():\n    from m import B\n    Alias = B\n    Alias()\n";
+        let vetoes = vetoes_of(source, "Alias");
+        assert_eq!(vetoes.len(), 1, "{vetoes:?}");
+        assert!(matches!(vetoes[0], PythonAliasVeto::R2), "{vetoes:?}");
+    }
+
+    /// Visit bound: a passing diamond evaluates each link once.
+    #[test]
+    fn diamond_chain_visits_fit_eight_times_classes() {
+        let source = "class A:\n    pass\nclass B(A):\n    pass\nclass C(A):\n    pass\nclass D(B, C):\n    pass\n";
+        let rows = [
+            ("A", "test.A"),
+            ("B", "test.B"),
+            ("C", "test.C"),
+            ("D", "test.D"),
+        ];
+        let (proof, evals) = prove_chain_mapped(source, "D", &rows);
+        assert!(matches!(proof, PythonChainProof::Proven(_)));
+        assert!(evals <= 8 * 4, "evals = {evals}");
+        // Exact: the shared link evaluates once.
+        assert_eq!(evals, 4, "evals = {evals}");
+    }
+
+    /// Miss bound: one root on a 20k chain costs at most 8 misses.
+    #[test]
+    fn long_chain_misses_fit_budget() {
+        let mut source = String::from("class Level0:\n    pass\n");
+        for i in 1..20000 {
+            source.push_str(&format!("class Level{i}(Level{}):\n    pass\n", i - 1));
+        }
+        let (proof, evals) = prove_chain(&source, "Level19999", "test.Level19999");
+        assert!(matches!(proof, PythonChainProof::VetoN1));
+        assert!(evals <= 8, "evals = {evals}");
     }
 }

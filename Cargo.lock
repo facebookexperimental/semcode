@@ -6805,6 +6805,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-zig",
+ "unicode-normalization",
  "walkdir",
 ]
 
