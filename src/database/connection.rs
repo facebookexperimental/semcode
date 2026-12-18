@@ -12085,7 +12085,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         git(repo, &["init", "-q"]);
-        let declaration = "struct MetricRecord { int n; };\ntypedef int MetricCount;";
+        let declaration = "struct MetricRecord { int n; };\ntypedef int MetricCount;\n\
+                           typedef struct MetricPair { int a; } MetricPair;";
         std::fs::write(repo.join("metric.h"), declaration).unwrap();
         git(repo, &["add", "metric.h"]);
         git(repo, &["commit", "-qm", "initial"]);
@@ -12101,9 +12102,12 @@ mod tests {
             .unwrap();
         let output = String::from_utf8(output).unwrap();
         let output = anstream::adapter::strip_str(&output).to_string();
-        for name in ["MetricRecord", "MetricCount"] {
-            assert!(
-                output.contains(&format!("type --git {head} {name}\n")),
+        for name in ["MetricRecord", "MetricCount", "MetricPair"] {
+            assert_eq!(
+                output
+                    .matches(&format!("type --git {head} {name}\n"))
+                    .count(),
+                1,
                 "{output}"
             );
         }
