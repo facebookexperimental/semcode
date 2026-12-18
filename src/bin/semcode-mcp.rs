@@ -2902,6 +2902,29 @@ impl IndexData {
             IndexData::LoreVectors => "semantic email search",
         }
     }
+
+    /// Cross-tool guidance for the tools needing this data, added to the
+    /// instructions when the index has it.
+    fn guidance(self) -> &'static str {
+        match self {
+            IndexData::Lore => {
+                "Mailing lists: `lore_search` searches lore.kernel.org archives and `dig` \
+finds email threads for a commit. Lore regexes are case-insensitive too, and lore results \
+take the same 1-based `page` of 50 rendered lines."
+            }
+            IndexData::FunctionVectors => {
+                "Semantic search: `vgrep_functions` finds functions similar to a text description."
+            }
+            IndexData::CommitVectors => {
+                "Semantic commit search: `vcommit_similar_commits` takes `git_range`, \
+`reachable_sha` and `page` like `find_commit`."
+            }
+            IndexData::LoreVectors => {
+                "Semantic email search: `vlore_similar_emails` finds lore emails similar to a \
+text description and takes the same `page`."
+            }
+        }
+    }
 }
 
 /// The optional data present in `db`. Data that cannot be checked counts as
@@ -3711,11 +3734,14 @@ impl McpServer {
         {
             // A --lore run ignores --vectors; lore vectors come from --vectors.
             let command = match data {
-                IndexData::Lore => "semcode-index --lore <list>",
-                _ => "semcode-index --vectors",
+                IndexData::Lore => "`semcode-index --lore <list>`",
+                IndexData::LoreVectors if !index_data.contains(&IndexData::Lore) => {
+                    "`semcode-index --lore <list>` followed by `semcode-index --vectors`"
+                }
+                _ => "`semcode-index --vectors`",
             };
             eprintln!(
-                "No data for {}: add it with `{command}` and restart semcode-mcp",
+                "No data for {}: add it with {command} and restart semcode-mcp",
                 data.capability()
             );
         }
@@ -3844,22 +3870,32 @@ impl McpServer {
     /// short summary of capabilities, keep cross-tool guidance brief, and
     /// leave per-tool details in tool schemas and `docs/semcode-mcp.md`.
     fn instructions(&self) -> String {
-        const LAZY_INSTRUCTIONS: &str = "\
-Use Semcode for git-aware exploration of an indexed codebase: code lookup and search, \
-call graphs, and git history.\n\n\
-Server is running in lazy mode. Use `list_categories` to discover tool categories, \
-`get_tools` to inspect schemas for a category, and `call_tool` to execute them.";
-
         let mut instructions = if self.lazy_mode {
-            LAZY_INSTRUCTIONS
+            let history = if self.index_data.contains(&IndexData::Lore) {
+                "git history, and lore.kernel.org mailing-list search"
+            } else {
+                "and git history"
+            };
+            format!(
+                "Use Semcode for git-aware exploration of an indexed codebase: code lookup and \
+search, call graphs, {history}.\n\n\
+Server is running in lazy mode. Use `list_categories` to discover tool categories, \
+`get_tools` to inspect schemas for a category, and `call_tool` to execute them."
+            )
         } else {
-            include_str!(concat!(
+            let mut instructions = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/docs/semcode-mcp-instructions.md"
             ))
             .trim_end()
-        }
-        .to_owned();
+            .to_owned();
+            // Cross-tool guidance for the optional tools that are offered.
+            for data in &self.index_data {
+                instructions.push_str("\n- ");
+                instructions.push_str(data.guidance());
+            }
+            instructions
+        };
 
         // Tool schemas describe the optional tools that are offered; say
         // which are not, so the model does not look for them.
@@ -3965,7 +4001,8 @@ Server is running in lazy mode. Use `list_categories` to discover tool categorie
         let tool = TOOLS.iter().find(|tool| tool.name == name)?;
         if let Some(data) = tool.requires.filter(|data| !self.index_data.contains(data)) {
             return Some(tool_error(format!(
-                "Tool '{name}' is not available: this index has no data for {}.",
+                "Tool '{name}' is not available: this index had no data for {} when \
+semcode-mcp started. Restart semcode-mcp after the data is added.",
                 data.capability()
             )));
         }
@@ -8373,6 +8410,16 @@ mod tests {
                     !instructions.contains("semcode-index"),
                     "instructions give indexing advice (lazy: {lazy_mode})"
                 );
+                // Eager instructions keep guidance for the optional tools
+                // that are offered.
+                if !lazy_mode {
+                    for tool in offered.iter().filter(|tool| requires(tool).is_some()) {
+                        assert!(
+                            words(&instructions).contains(tool),
+                            "instructions omit offered {tool}"
+                        );
+                    }
+                }
             }
 
             // Hidden tools cannot be called, directly or through call_tool,
