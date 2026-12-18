@@ -12078,6 +12078,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn indexed_multiline_alias_preserves_the_declaration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let declaration = "typedef struct {\n    int n;\n} Metric;";
+        std::fs::write(repo.join("metric.h"), declaration).unwrap();
+        git(repo, &["add", "metric.h"]);
+        git(repo, &["commit", "-qm", "initial"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let db = Arc::new(test_db(repo).await);
+        crate::git_range::process_git_tree(repo, &head, &["h".into()], db.clone(), false, 1, &[])
+            .await
+            .unwrap();
+        db.set_git_only(true);
+        let alias = db
+            .find_typedef_git_aware("Metric", &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(alias.definition, declaration);
+        assert_eq!(alias.underlying_type, "struct { int n; }");
+        let aliases = db
+            .search_typedefs_fuzzy_git_aware("Metr", &head)
+            .await
+            .unwrap();
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].definition, declaration);
+        assert_eq!(aliases[0].underlying_type, alias.underlying_type);
+    }
+
+    #[tokio::test]
     async fn git_aware_type_lookup_returns_all_definitions() {
         let repo_dir = tempfile::tempdir().unwrap();
         let repo_path = repo_dir.path();
