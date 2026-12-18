@@ -34,7 +34,10 @@ pub struct FunctionMatch {
     pub similarity_score: f32, // Higher is more similar (1.0 = identical, 0.0 = orthogonal)
 }
 
+/// Number of rows a fuzzy listing shows. Lookups return up to one row more,
+/// so callers can tell whether the listing was cut off.
 pub(crate) const FUZZY_LIMIT: usize = 100;
+pub(super) const FUZZY_FETCH: usize = FUZZY_LIMIT + 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum NameMatch<'a> {
@@ -51,7 +54,7 @@ impl NameMatch<'_> {
         match self {
             Self::Exact(pattern) => Ok(rows
                 .filter(|row| name(row) == pattern)
-                .take(FUZZY_LIMIT)
+                .take(FUZZY_FETCH)
                 .collect()),
             Self::Partial(pattern) => {
                 let rows: Vec<_> = rows.collect();
@@ -62,7 +65,7 @@ impl NameMatch<'_> {
                     .into_iter()
                     .enumerate()
                     .filter(|(index, _)| mask.value(*index))
-                    .take(FUZZY_LIMIT)
+                    .take(FUZZY_FETCH)
                     .map(|(_, row)| row)
                     .collect())
             }
@@ -270,10 +273,12 @@ impl SearchManager {
         let Ok(repo) = gix::discover(&self.git_repo_path) else {
             return Ok(Vec::new());
         };
-        let Ok(commit) = crate::git::resolve_to_commit(&repo, query.revision) else {
-            return Ok(Vec::new());
+        // gix objects borrow the !Sync repository, so none may live across an
+        // await; keep only the tree id and look the tree up per batch.
+        let tree_id = match crate::git::resolve_to_commit(&repo, query.revision) {
+            Ok(commit) => commit.tree_id()?.detach(),
+            Err(_) => return Ok(Vec::new()),
         };
-        let tree = commit.tree()?;
         // Pin both the metadata scan and the row fetch to the same snapshot.
         table.checkout(table.version().await?).await?;
         let condition = format!("{}{kind_filter}", query.name.filter());
@@ -290,18 +295,21 @@ impl SearchManager {
             let paths = get_column::<StringArray>(&batch, "file_path")?;
             let hashes = get_column::<StringArray>(&batch, "git_file_hash")?;
             let row_ids = get_column::<UInt64Array>(&batch, "_rowid")?;
+            let tree = repo.find_tree(tree_id)?;
             for row in 0..batch.num_rows() {
                 let path = paths.value(row);
                 if query.overlaid.contains(path) {
                     continue;
                 }
-                let hash = versions.entry(path.to_owned()).or_insert_with(|| {
-                    tree.lookup_entry_by_path(path)
+                if !versions.contains_key(path) {
+                    let hash = tree
+                        .lookup_entry_by_path(path)
                         .ok()
                         .flatten()
-                        .map(|entry| entry.object_id().to_string())
-                });
-                if hash.as_deref() == Some(hashes.value(row)) {
+                        .map(|entry| entry.object_id().to_string());
+                    versions.insert(path.to_owned(), hash);
+                }
+                if versions[path].as_deref() == Some(hashes.value(row)) {
                     selected.push(row_ids.value(row));
                     if selected.len() == query.limit {
                         break 'scan;

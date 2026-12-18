@@ -11,7 +11,7 @@ use lancedb::database::listing::ListingDatabaseOptions;
 use lancedb::index::scalar::FullTextSearchQuery;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
 
-use super::search::{FuzzyQuery, NameMatch, FUZZY_LIMIT};
+use super::search::{FuzzyQuery, NameMatch, FUZZY_FETCH};
 use crate::database::branches::IndexedBranchStore;
 use crate::database::functions::FunctionStore;
 use crate::database::lore_date::LoreDateFilter;
@@ -4423,12 +4423,12 @@ impl DatabaseManager {
                 (Some(local(workdir, name)), workdir.overlaid_paths())
             });
             let mut rows = rows.transpose()?.unwrap_or_default();
-            if rows.len() < FUZZY_LIMIT {
+            if rows.len() < FUZZY_FETCH {
                 let query = FuzzyQuery {
                     name,
                     revision,
                     overlaid,
-                    limit: FUZZY_LIMIT - rows.len(),
+                    limit: FUZZY_FETCH - rows.len(),
                 };
                 rows.extend(indexed(query).await?);
             }
@@ -11071,6 +11071,7 @@ fn callees_of_arms(arms: &[crate::types::CalleeDefinition]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::FUZZY_LIMIT;
     use crate::git::test_git as git;
     use arrow::array::{ArrayRef, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
@@ -11662,12 +11663,12 @@ mod tests {
         std::fs::write(&local, "int visible_local(void) { return 1; }\n").unwrap();
         db.note_repl_command();
         let partial = db.list_function_locations("vis", &head).await.unwrap();
-        assert_eq!(partial.len(), 100);
+        assert_eq!(partial.len(), FUZZY_FETCH);
         let sites: HashSet<_> = partial
             .into_iter()
             .map(|row| (row.name, row.file_path, row.line_start))
             .collect();
-        assert_eq!(sites.len(), 100);
+        assert_eq!(sites.len(), FUZZY_FETCH);
         assert!(sites.is_subset(&eligible));
 
         std::fs::write(
@@ -11684,6 +11685,56 @@ mod tests {
         assert!(both.iter().all(|row| row.name == "visible"));
         let files: HashSet<_> = both.iter().map(|row| row.file_path.as_str()).collect();
         assert_eq!(files, HashSet::from(["a.c", "local.c"]));
+    }
+
+    #[tokio::test]
+    async fn listing_reports_the_limit_only_when_matches_were_cut_off() {
+        async fn listing(db: &DatabaseManager, revision: &str) -> (usize, bool) {
+            let mut output = Vec::new();
+            crate::search::list_functions_and_macros_to_writer(
+                db,
+                "capped_",
+                revision,
+                &mut output,
+            )
+            .await
+            .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            let output = anstream::adapter::strip_str(&output).to_string();
+            let entries = output
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace()
+                        .any(|word| word.starts_with("capped_") && word != "capped_")
+                })
+                .count();
+            (entries, output.to_lowercase().contains("limit"))
+        }
+
+        let (repo, db, head, _) = overlay_checkout_fixture().await;
+        let hash = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let functions = (0..FUZZY_LIMIT)
+            .map(|index| test_function(&format!("capped_{index}"), "a.c", &hash))
+            .collect();
+        db.function_store.insert_batch(functions).await.unwrap();
+        assert_eq!(listing(&db, &head).await, (FUZZY_LIMIT, false));
+
+        db.function_store
+            .insert_batch(vec![test_function("capped_extra", "a.c", &hash)])
+            .await
+            .unwrap();
+        assert_eq!(listing(&db, &head).await, (FUZZY_LIMIT, true));
+    }
+
+    #[test]
+    fn fuzzy_search_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let _ = |db: &DatabaseManager| {
+            assert_send(&db.search_functions_fuzzy_git_aware("", ""));
+            assert_send(&db.search_types_fuzzy_git_aware("", ""));
+            assert_send(&db.search_typedefs_fuzzy_git_aware("", ""));
+            assert_send(&db.list_function_locations("", ""));
+        };
     }
 
     #[tokio::test]
