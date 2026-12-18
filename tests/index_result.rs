@@ -383,7 +383,11 @@ fn an_unusable_perf_json_path_fails_before_indexing() {
     let out = f.index(&["--perf-json", path.to_str().unwrap()]);
     assert!(out.status.success(), "{out:?}");
     let perf: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(perf.is_object(), "{perf}");
+    // A plain source run records the indexing phases and per-file work.
+    for metric in ["phase_file_pipeline", "analyze_file", "db_insert_batch"] {
+        let count = perf[metric]["count"].as_u64().unwrap_or(0);
+        assert!(count >= 1, "{metric} not recorded: {perf}");
+    }
     f.assert_no_temp_files();
 }
 
