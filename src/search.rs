@@ -1591,7 +1591,9 @@ pub async fn list_functions_and_macros_to_writer(
         git_sha.yellow()
     )?;
 
-    let functions = db.list_function_locations(pattern, git_sha).await?;
+    let mut functions = db.list_function_locations(pattern, git_sha).await?;
+    let truncated = functions.len() > crate::database::FUZZY_LIMIT;
+    functions.truncate(crate::database::FUZZY_LIMIT);
 
     if !functions.is_empty() {
         writeln!(writer, "\n{}", "=== Functions ===".bold().green())?;
@@ -1626,7 +1628,7 @@ pub async fn list_functions_and_macros_to_writer(
         )?;
     }
 
-    if functions.len() == crate::database::FUZZY_LIMIT {
+    if truncated {
         writeln!(
             writer,
             "Result limit reached. Refine the search to narrow the listing."
@@ -1649,8 +1651,12 @@ pub async fn list_types_and_typedefs_to_writer(
         git_sha.yellow()
     )?;
 
-    let types = db.search_types_fuzzy_git_aware(pattern, git_sha).await?;
-    let typedefs = db.search_typedefs_fuzzy_git_aware(pattern, git_sha).await?;
+    let mut types = db.search_types_fuzzy_git_aware(pattern, git_sha).await?;
+    let mut typedefs = db.search_typedefs_fuzzy_git_aware(pattern, git_sha).await?;
+    let truncated =
+        types.len() > crate::database::FUZZY_LIMIT || typedefs.len() > crate::database::FUZZY_LIMIT;
+    types.truncate(crate::database::FUZZY_LIMIT);
+    typedefs.truncate(crate::database::FUZZY_LIMIT);
 
     if !types.is_empty() {
         writeln!(writer, "\n{}", "=== Types ===".bold().green())?;
@@ -1703,8 +1709,7 @@ pub async fn list_types_and_typedefs_to_writer(
         )?;
     }
 
-    if types.len() == crate::database::FUZZY_LIMIT || typedefs.len() == crate::database::FUZZY_LIMIT
-    {
+    if truncated {
         writeln!(
             writer,
             "Result limit reached. Refine the search to narrow the listing."
