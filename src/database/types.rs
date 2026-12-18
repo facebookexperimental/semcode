@@ -1110,7 +1110,18 @@ pub(super) fn decode_typedef(definition: String) -> (String, String) {
     let Some(text) = definition.strip_prefix("// Underlying type: ") else {
         return ("unknown".into(), definition);
     };
-    match text.find("\ntypedef").or_else(|| text.find('\n')) {
+    // Rows written before the header was collapsed to one line can carry a
+    // multi-line underlying type, so the declaration starts at the line
+    // beginning with `typedef`. A one-line header is followed directly by
+    // the declaration.
+    let first_newline = text.find('\n');
+    let next_line = first_newline.map_or("", |offset| &text[offset + 1..]);
+    let split = if next_line.starts_with("typedef") || next_line.starts_with("using") {
+        first_newline
+    } else {
+        text.find("\ntypedef").or(first_newline)
+    };
+    match split {
         Some(offset) => (
             text[..offset]
                 .split_whitespace()
@@ -1128,5 +1139,14 @@ fn legacy_multiline_typedef_keeps_the_original_declaration() {
     let stored = format!("// Underlying type: struct {{\n    int n;\n}}\n{declaration}");
     let (underlying, source) = decode_typedef(stored);
     assert_eq!(underlying, "struct { int n; }");
+    assert_eq!(source, declaration);
+}
+
+#[test]
+fn using_alias_keeps_a_nested_typedef_in_its_declaration() {
+    let declaration = "using Foo = struct {\ntypedef int T;\nT x;\n};";
+    let stored = format!("// Underlying type: struct {{ typedef int T; T x; }}\n{declaration}");
+    let (underlying, source) = decode_typedef(stored);
+    assert_eq!(underlying, "struct { typedef int T; T x; }");
     assert_eq!(source, declaration);
 }
