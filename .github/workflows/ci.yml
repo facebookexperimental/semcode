@@ -75,9 +75,10 @@ jobs:
 
       # Stands in for `cargo check --all-targets` from pre-commit, which it
       # subsumes: clippy fails on the compile errors check would report, and
-      # on the lints pre-push asks for.
+      # on the lints pre-push asks for. --features bench brings in the
+      # bench_workload example, which --all-targets alone skips.
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features bench -- -D warnings
 
       - name: sccache stats
         run: sccache --show-stats
