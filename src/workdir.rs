@@ -16,17 +16,13 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::file_extensions::is_supported_for_analysis;
-use crate::hash::compute_blake3_hash;
 use crate::treesitter_analyzer::TreeSitterAnalyzer;
 use crate::types::{FileInclude, FunctionInfo, TypeInfo};
 
 /// Cached stat metadata + analysis results for a single dirty file.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct FileCacheEntry {
-    /// File modification time (seconds since epoch)
-    mtime_secs: u64,
-    /// File modification time (nanoseconds component)
-    mtime_nanos: u32,
+    modified: Option<SystemTime>,
     /// File size in bytes
     size: u64,
     /// Blake3 content hash (used as git_file_hash in the manifest)
@@ -52,10 +48,12 @@ pub struct WorkdirIndex {
     macros: HashMap<String, Vec<FunctionInfo>>,
     /// Dirty file manifest: relative file_path -> blake3 content hash
     dirty_manifest: HashMap<String, String>,
-    /// Files tracked in HEAD but deleted in the working directory
+    /// HEAD files with no remaining source file at that path
     deleted_files: HashSet<String>,
     /// Per-file cache of stat metadata + analysis results, for incremental rebuilds
     file_cache: HashMap<String, FileCacheEntry>,
+    /// Stat keys of files whose content matched HEAD, so rebuilds skip rehashing them
+    clean_files: HashMap<String, (Option<SystemTime>, u64)>,
     /// HEAD commit SHA at the time of the last build (to detect when HEAD changes)
     head_sha: Option<String>,
 }
@@ -90,13 +88,8 @@ impl WorkdirIndex {
         tracing::info!("workdir: head commit: {:?}", t.elapsed());
 
         // Determine if the previous cache is valid (HEAD hasn't changed)
-        let prev_cache: Option<&HashMap<String, FileCacheEntry>> = previous.and_then(|prev| {
-            if prev.head_sha == current_head_sha {
-                Some(&prev.file_cache)
-            } else {
-                None
-            }
-        });
+        let previous = previous.filter(|prev| prev.head_sha == current_head_sha);
+        let prev_cache = previous.map(|prev| &prev.file_cache);
         tracing::info!(
             "workdir: cache valid: {}, cached files: {}",
             prev_cache.is_some(),
@@ -109,34 +102,12 @@ impl WorkdirIndex {
         let index_timestamp = git_index.timestamp();
         let stat_options = repo.stat_options()?;
 
-        // Build index map: path -> (stat, oid) for tracked files with supported extensions
-        struct IndexEntry {
-            stat: gix::index::entry::Stat,
-            oid: gix::ObjectId,
-        }
-        let mut index_map: HashMap<String, IndexEntry> = HashMap::new();
-        // Committed links are not files to parse: the indexer skips
-        // non-blob entries, so the overlay must too. Keyed on the index
-        // mode, not the workdir file kind: on a core.symlinks=false
-        // checkout the link is a plain text file, and only the mode says
-        // it is a link. Recorded separately so a regular file committed
-        // over a link still counts as new content below.
-        let mut link_paths: HashSet<String> = HashSet::new();
+        let mut index_map = HashMap::new();
         for entry in git_index.entries() {
             let path = entry.path_in(git_index.path_backing());
-            if let Ok(path_str) = std::str::from_utf8(path) {
-                if is_supported_for_analysis(path_str) {
-                    if entry.mode == gix::index::entry::Mode::SYMLINK {
-                        link_paths.insert(path_str.to_string());
-                        continue;
-                    }
-                    index_map.insert(
-                        path_str.to_string(),
-                        IndexEntry {
-                            stat: entry.stat,
-                            oid: entry.id,
-                        },
-                    );
+            if let Ok(path) = std::str::from_utf8(path) {
+                if is_supported_for_analysis(path) {
+                    index_map.insert(path.to_owned(), entry);
                 }
             }
         }
@@ -172,12 +143,12 @@ impl WorkdirIndex {
             t.elapsed()
         );
 
-        // Classify tracked files using stat-based fast path.
-        // Only iterate files in the index — no directory walk needed.
-        let mut dirty_files_to_analyze: Vec<(String, std::path::PathBuf)> = Vec::new();
+        // Classify paths from HEAD and the Git index before reading source.
+        let mut analyzer = TreeSitterAnalyzer::new()?;
         let mut deleted_files: HashSet<String> = HashSet::new();
         let mut dirty_manifest: HashMap<String, String> = HashMap::new();
         let mut file_cache: HashMap<String, FileCacheEntry> = HashMap::new();
+        let mut clean_files = HashMap::new();
 
         // Aggregated symbol maps
         let mut functions: HashMap<String, Vec<FunctionInfo>> = HashMap::new();
@@ -191,209 +162,129 @@ impl WorkdirIndex {
         let mut tracked_hash_dirty = 0usize;
         let mut tracked_hash_clean = 0usize;
 
-        for (rel_path, idx_entry) in &index_map {
-            let abs_path = workdir.join(rel_path);
-
-            let gix_meta = match gix::index::fs::Metadata::from_path_no_follow(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue, // File doesn't exist on disk (deleted)
+        let symlinks = repo
+            .config_snapshot()
+            .boolean("core.symlinks")
+            .unwrap_or(true);
+        let mut linked_parents = HashMap::new();
+        let removed_from_index = head_oids
+            .keys()
+            .filter(|path| !index_map.contains_key(*path));
+        for rel_path in index_map.keys().chain(removed_from_index) {
+            let file_path = Path::new(rel_path);
+            let abs_path = workdir.join(file_path);
+            let parent = file_path.parent().unwrap_or(Path::new(""));
+            let linked = *linked_parents
+                .entry(parent)
+                .or_insert_with(|| crate::worktree::has_symlink_parent(&workdir, file_path));
+            let indexed = index_map.get(rel_path);
+            let link_as_text = !symlinks
+                && indexed.is_some_and(|entry| entry.mode == gix::index::entry::Mode::SYMLINK);
+            let meta = if linked || link_as_text {
+                None
+            } else {
+                match crate::worktree::source_metadata(&abs_path) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                }
             };
-            // Fast path first: a no-follow lstat is all a clean file
-            // costs. The target stat and the content read wait for a file
-            // the fast path did not clear.
-            let workdir_stat = gix::index::entry::Stat::from_fs(&gix_meta)?;
-            let matches_index = idx_entry.stat.matches(&workdir_stat, stat_options);
-            // A stat match at the index timestamp can hide a same-size edit.
-            let racy = matches_index && workdir_stat.is_racy(index_timestamp, stat_options);
-            if matches_index && !racy && head_oids.get(rel_path) == Some(&idx_entry.oid) {
-                stat_clean += 1;
+            let Some(meta) = meta else {
+                if head_oids.contains_key(rel_path) {
+                    deleted_files.insert(rel_path.clone());
+                }
                 continue;
+            };
+
+            let mut racy = false;
+            if let Some(entry) = indexed {
+                let stat = gix::index::entry::Stat::from_fs(&meta)?;
+                let matches_index = entry.stat.matches(&stat, stat_options);
+                // A stat match at the index timestamp can hide a same-size edit.
+                racy = matches_index && stat.is_racy(index_timestamp, stat_options);
+                if matches_index && !racy && head_oids.get(rel_path) == Some(&entry.id) {
+                    stat_clean += 1;
+                    continue;
+                }
             }
 
-            // Slow path: the entry may be dirty, so stat the target now
-            // for the cache keys.
-            let meta = match std::fs::metadata(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let (mtime_secs, mtime_nanos) = mtime_from_metadata(&meta);
+            let modified = meta.modified();
             let size = meta.len();
-
-            // A racy stat match needs a content check even if the cache matches.
-            if let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) {
-                if !racy
-                    && cached.mtime_secs == mtime_secs
-                    && cached.mtime_nanos == mtime_nanos
-                    && cached.size == size
-                {
-                    // File unchanged since last workdir build — reuse cached results
-                    dirty_manifest.insert(rel_path.clone(), cached.content_hash.clone());
-                    insert_symbols(
-                        &cached.functions,
-                        &cached.types,
-                        &cached.macros,
-                        &mut functions,
-                        &mut types,
-                        &mut macros,
-                    );
+            let clean_before = previous.and_then(|prev| prev.clean_files.get(rel_path));
+            if !racy && clean_before == Some(&(modified, size)) {
+                clean_files.insert(rel_path.clone(), (modified, size));
+                cache_hits += 1;
+                continue;
+            }
+            if let Some(cached) = prev_cache.and_then(|cache| cache.get(rel_path)) {
+                if !racy && cached.modified == modified && cached.size == size {
                     file_cache.insert(rel_path.clone(), cached.clone());
                     cache_hits += 1;
                     continue;
                 }
             }
-
             // Need to read and check this file
-            let content = match std::fs::read_to_string(&abs_path) {
+            let content = match std::fs::read(&abs_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
             files_read += 1;
 
             // Compare content hash against HEAD OID directly
-            let is_dirty = if let Some(head_oid) = head_oids.get(rel_path) {
-                match gix::objs::compute_hash(
-                    repo.object_hash(),
-                    gix::object::Kind::Blob,
-                    content.as_bytes(),
-                ) {
-                    Ok(workdir_oid) => {
-                        if workdir_oid != *head_oid {
-                            tracked_hash_dirty += 1;
-                            true
-                        } else {
-                            tracked_hash_clean += 1;
-                            false
-                        }
-                    }
-                    Err(_) => true,
+            if let Some(head_oid) = head_oids.get(rel_path) {
+                let blob =
+                    gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &content);
+                if matches!(blob, Ok(oid) if oid == *head_oid) {
+                    clean_files.insert(rel_path.clone(), (modified, size));
+                    tracked_hash_clean += 1;
+                    continue;
                 }
-            } else {
-                true // In index but not in HEAD (staged new file)
-            };
-
-            if is_dirty {
-                mark_dirty_file(
-                    rel_path,
-                    &abs_path,
-                    &meta,
-                    content,
-                    &mut dirty_manifest,
-                    &mut dirty_files_to_analyze,
-                    &mut file_cache,
-                );
+                tracked_hash_dirty += 1;
             }
+            let content_hash = blake3::hash(&content).to_hex().to_string();
+            let mut entry = FileCacheEntry {
+                modified,
+                size,
+                content_hash,
+                ..Default::default()
+            };
+            match analyzer.analyze_source_with_metadata(
+                &String::from_utf8_lossy(&content),
+                file_path,
+                &entry.content_hash,
+                Some(&workdir),
+            ) {
+                Ok(analysis) => {
+                    entry.functions = analysis.functions;
+                    entry.types = analysis.types;
+                    entry.macros = analysis.macros;
+                    entry.includes = Some(analysis.includes);
+                }
+                Err(err) => tracing::warn!("Failed to analyze dirty file {rel_path}: {err}"),
+            }
+            file_cache.insert(rel_path.clone(), entry);
         }
-
-        // A committed link replaced by a regular file is new content under
-        // a path the DB never held: the index walk above skips links, so
-        // check the workdir kind directly. A link still a link is clean;
-        // a missing one removes nothing the DB held.
-        for rel_path in &link_paths {
-            let abs_path = workdir.join(rel_path);
-            let is_regular = std::fs::symlink_metadata(&abs_path)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false);
-            if !is_regular {
-                continue;
-            }
-            let meta = match std::fs::metadata(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let content = match std::fs::read_to_string(&abs_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            files_read += 1;
-            mark_dirty_file(
-                rel_path,
-                &abs_path,
-                &meta,
-                content,
-                &mut dirty_manifest,
-                &mut dirty_files_to_analyze,
-                &mut file_cache,
+        for (path, entry) in &file_cache {
+            dirty_manifest.insert(path.clone(), entry.content_hash.clone());
+            insert_symbols(
+                &entry.functions,
+                &entry.types,
+                &entry.macros,
+                &mut functions,
+                &mut types,
+                &mut macros,
             );
         }
         tracing::info!(
-            "workdir: classify files: {:?} (stat_clean={}, cache_hits={}, files_read={}, hash_dirty={}, hash_clean={}, dirty={})",
+            "workdir: classify and analyze files: {:?} (stat_clean={}, cache_hits={}, files_read={}, hash_dirty={}, hash_clean={}, dirty={}, deleted={})",
             t.elapsed(),
             stat_clean,
             cache_hits,
             files_read,
             tracked_hash_dirty,
             tracked_hash_clean,
-            dirty_files_to_analyze.len()
+            file_cache.len(),
+            deleted_files.len()
         );
-
-        // Check for deleted files (in HEAD but not on disk)
-        let t = std::time::Instant::now();
-        for rel_path in head_oids.keys() {
-            if !workdir.join(rel_path).exists() {
-                deleted_files.insert(rel_path.clone());
-            }
-        }
-        tracing::info!(
-            "workdir: deleted files check ({} deleted): {:?}",
-            deleted_files.len(),
-            t.elapsed()
-        );
-
-        // Analyze dirty files that weren't served from cache
-        let t = std::time::Instant::now();
-        let mut analyzer = TreeSitterAnalyzer::new()?;
-        let source_root = Some(workdir.as_path());
-
-        for (rel_path, abs_path) in &dirty_files_to_analyze {
-            let content = match std::fs::read_to_string(abs_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let content_hash = dirty_manifest
-                .get(rel_path)
-                .expect("dirty file must have a manifest entry");
-            let file_path = Path::new(rel_path);
-
-            match analyzer.analyze_source_with_metadata(
-                &content,
-                file_path,
-                content_hash,
-                source_root,
-            ) {
-                Ok(analysis) => {
-                    let (file_functions, file_types, file_macros, file_includes) = (
-                        analysis.functions,
-                        analysis.types,
-                        analysis.macros,
-                        analysis.includes,
-                    );
-                    // Update the cache entry with analysis results
-                    if let Some(entry) = file_cache.get_mut(rel_path) {
-                        entry.functions = file_functions.clone();
-                        entry.types = file_types.clone();
-                        entry.macros = file_macros.clone();
-                        entry.includes = Some(file_includes);
-                    }
-                    insert_symbols(
-                        &file_functions,
-                        &file_types,
-                        &file_macros,
-                        &mut functions,
-                        &mut types,
-                        &mut macros,
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to analyze dirty file {}: {}", rel_path, e);
-                }
-            }
-        }
-        tracing::info!(
-            "workdir: tree-sitter analysis ({} files): {:?}",
-            dirty_files_to_analyze.len(),
-            t.elapsed()
-        );
-
         tracing::info!("workdir: total build time: {:?}", total_start.elapsed());
 
         Ok(Self {
@@ -403,6 +294,7 @@ impl WorkdirIndex {
             dirty_manifest,
             deleted_files,
             file_cache,
+            clean_files,
             head_sha: current_head_sha,
         })
     }
@@ -462,18 +354,9 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let mut results = Vec::new();
-        for (name, funcs) in &self.functions {
-            if re.is_match(name) {
-                results.extend(funcs.iter());
-            }
-        }
-        for (name, macs) in &self.macros {
-            if re.is_match(name) {
-                results.extend(macs.iter());
-            }
-        }
-        results
+        self.all_functions_iter()
+            .filter(|function| re.is_match(&function.name))
+            .collect()
     }
 
     /// Find a type by exact name in the working directory overlay.
@@ -496,13 +379,9 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let mut results = Vec::new();
-        for (name, tys) in &self.types {
-            if re.is_match(name) {
-                results.extend(tys.iter());
-            }
-        }
-        results
+        self.all_types_iter()
+            .filter(|ty| re.is_match(&ty.name))
+            .collect()
     }
 
     /// Count distinct dirty-worktree entities that call or reference target names.
@@ -741,50 +620,6 @@ impl WorkdirIndex {
     }
 }
 
-/// Extract mtime as (seconds, nanoseconds) from file metadata.
-fn mtime_from_metadata(meta: &std::fs::Metadata) -> (u64, u32) {
-    match meta.modified() {
-        Ok(mtime) => match mtime.duration_since(SystemTime::UNIX_EPOCH) {
-            Ok(d) => (d.as_secs(), d.subsec_nanos()),
-            Err(_) => (0, 0),
-        },
-        Err(_) => (0, 0),
-    }
-}
-
-/// Record one dirty file: manifest entry, analyze-list slot and an empty
-/// cache entry the analysis pass fills in. Shared by the index walk and
-/// the committed-link typechange check so both classify identically.
-#[allow(clippy::too_many_arguments)]
-fn mark_dirty_file(
-    rel_path: &str,
-    abs_path: &std::path::Path,
-    meta: &std::fs::Metadata,
-    content: String,
-    dirty_manifest: &mut HashMap<String, String>,
-    dirty_files_to_analyze: &mut Vec<(String, std::path::PathBuf)>,
-    file_cache: &mut HashMap<String, FileCacheEntry>,
-) {
-    let (mtime_secs, mtime_nanos) = mtime_from_metadata(meta);
-    let size = meta.len();
-    let content_hash = compute_blake3_hash(&content);
-    dirty_manifest.insert(rel_path.to_string(), content_hash.clone());
-    dirty_files_to_analyze.push((rel_path.to_string(), abs_path.to_path_buf()));
-    file_cache.insert(
-        rel_path.to_string(),
-        FileCacheEntry {
-            mtime_secs,
-            mtime_nanos,
-            size,
-            content_hash,
-            functions: Vec::new(),
-            types: Vec::new(),
-            macros: Vec::new(),
-            includes: None,
-        },
-    );
-}
-
 /// Insert analysis results into the aggregated symbol maps.
 fn insert_symbols(
     file_functions: &[FunctionInfo],
@@ -999,6 +834,69 @@ int multiply(int a, int b) {
 
     #[cfg(unix)]
     #[test]
+    fn a_link_over_a_directory_does_not_import_target_symbols() {
+        let repo = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let src = root.join("src");
+        crate::git::test_git(root, &["init", "-q"]);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("count.h"), "typedef int Count;\n").unwrap();
+        crate::git::test_git(root, &["add", "src"]);
+        crate::git::test_git(root, &["commit", "-qm", "initial"]);
+        fs::write(target.path().join("count.h"), "typedef int Other;\n").unwrap();
+        fs::remove_file(src.join("count.h")).unwrap();
+        fs::remove_dir(&src).unwrap();
+        std::os::unix::fs::symlink(target.path(), &src).unwrap();
+        for staged in [false, true] {
+            if staged {
+                crate::git::test_git(root, &["add", "-A", "src"]);
+            }
+            let overlay = WorkdirIndex::build(root).unwrap();
+            assert!(overlay.find_type("Other").is_none());
+            assert!(overlay.is_deleted("src/count.h"));
+        }
+    }
+    #[test]
+    fn edits_after_index_removal_still_replace_the_committed_source() {
+        let (_dir, repo) = create_test_repo();
+        let source = repo.join("test.c");
+        let header = repo.join("test.h");
+        crate::git::test_git(&repo, &["rm", "--cached", "test.c"]);
+        fs::write(&source, b"// \xff\nint replacement(void) { return 42; }\n").unwrap();
+        fs::remove_file(&header).unwrap();
+        fs::create_dir(&header).unwrap();
+        let overlay = WorkdirIndex::build(&repo).unwrap();
+        let head = HashMap::from(["test.c", "test.h"].map(|path| {
+            (
+                path.to_owned(),
+                crate::git::test_git(&repo, &["rev-parse", &format!("HEAD:{path}")]),
+            )
+        }));
+        let visible = overlay.merged_manifest(&head);
+        assert_ne!(visible["test.c"], head["test.c"]);
+        assert!(!visible.contains_key("test.h"));
+        assert!(overlay.find_function("add").is_none());
+        assert!(overlay.find_function("replacement").is_some());
+    }
+
+    #[test]
+    fn rebuilds_still_see_edits_to_a_clean_file_removed_from_the_index() {
+        let (_dir, repo) = create_test_repo();
+        crate::git::test_git(&repo, &["rm", "--cached", "test.c"]);
+        let first = WorkdirIndex::build(&repo).unwrap();
+        assert!(first.is_empty());
+        let second = WorkdirIndex::build_incremental(&repo, Some(&first)).unwrap();
+        assert!(second.is_empty());
+
+        fs::write(repo.join("test.c"), "int edited(void) { return 1; }\n").unwrap();
+        let third = WorkdirIndex::build_incremental(&repo, Some(&second)).unwrap();
+        assert!(third.is_dirty("test.c"));
+        assert!(third.find_function("edited").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_committed_symlink_is_not_a_dirty_file() {
         // A committed symlink is not a file to parse: the index reader
         // skips non-blob entries, so the overlay must too. Before the
@@ -1019,17 +917,20 @@ int multiply(int a, int b) {
 
     #[cfg(unix)]
     #[test]
-    fn a_file_replaced_by_a_link_is_dirty() {
-        // Typechange file -> link: the workdir no longer holds the
-        // committed content, so the overlay must re-read it.
-        let (_tmpdir, repo_path) = create_test_repo();
-        fs::remove_file(repo_path.join("test.c")).unwrap();
-        std::os::unix::fs::symlink("test.h", repo_path.join("test.c")).unwrap();
-
-        let index = WorkdirIndex::build(&repo_path).unwrap();
-        assert!(index.is_dirty("test.c"), "a link over a file is a change");
+    fn a_link_over_a_file_hides_both_the_original_and_the_target() {
+        let (_tmpdir, repo) = create_test_repo();
+        fs::write(repo.join("target.c"), "int other(void) { return 1; }\n").unwrap();
+        fs::remove_file(repo.join("test.c")).unwrap();
+        std::os::unix::fs::symlink("target.c", repo.join("test.c")).unwrap();
+        for staged in [false, true] {
+            if staged {
+                crate::git::test_git(&repo, &["add", "test.c"]);
+            }
+            let overlay = WorkdirIndex::build(&repo).unwrap();
+            assert!(overlay.is_deleted("test.c"));
+            assert!(overlay.find_function("other").is_none());
+        }
     }
-
     #[cfg(unix)]
     #[test]
     fn a_link_replaced_by_a_file_is_dirty() {

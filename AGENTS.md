@@ -152,13 +152,14 @@ explicitly about history across commits.
 
 The database is very large. Filter in LanceDB with `.only_if()` instead of
 reading a table and filtering in Rust, unless the operation is inherently a
-full scan. Escape values placed in filter strings:
+full scan. Double single quotes in LanceDB string literals. Preserve
+backslashes in regex patterns so the regex engine receives escapes like `\w`.
 
 ```rust
-let escaped = pattern.replace('\\', "\\\\").replace('\'', "''");
+let escaped = pattern.replace('\'', "''");
 let rows = table
     .query()
-    .only_if(format!("regexp_match(content, '{}')", escaped))
+    .only_if(format!("regexp_like(content, '{}')", escaped))
     .execute()
     .await?;
 ```
