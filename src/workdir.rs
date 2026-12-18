@@ -52,6 +52,8 @@ pub struct WorkdirIndex {
     deleted_files: HashSet<String>,
     /// Per-file cache of stat metadata + analysis results, for incremental rebuilds
     file_cache: HashMap<String, FileCacheEntry>,
+    /// Stat keys of files whose content matched HEAD, so rebuilds skip rehashing them
+    clean_files: HashMap<String, (Option<SystemTime>, u64)>,
     /// HEAD commit SHA at the time of the last build (to detect when HEAD changes)
     head_sha: Option<String>,
 }
@@ -86,13 +88,8 @@ impl WorkdirIndex {
         tracing::info!("workdir: head commit: {:?}", t.elapsed());
 
         // Determine if the previous cache is valid (HEAD hasn't changed)
-        let prev_cache: Option<&HashMap<String, FileCacheEntry>> = previous.and_then(|prev| {
-            if prev.head_sha == current_head_sha {
-                Some(&prev.file_cache)
-            } else {
-                None
-            }
-        });
+        let previous = previous.filter(|prev| prev.head_sha == current_head_sha);
+        let prev_cache = previous.map(|prev| &prev.file_cache);
         tracing::info!(
             "workdir: cache valid: {}, cached files: {}",
             prev_cache.is_some(),
@@ -151,6 +148,7 @@ impl WorkdirIndex {
         let mut deleted_files: HashSet<String> = HashSet::new();
         let mut dirty_manifest: HashMap<String, String> = HashMap::new();
         let mut file_cache: HashMap<String, FileCacheEntry> = HashMap::new();
+        let mut clean_files = HashMap::new();
 
         // Aggregated symbol maps
         let mut functions: HashMap<String, Vec<FunctionInfo>> = HashMap::new();
@@ -211,6 +209,12 @@ impl WorkdirIndex {
 
             let modified = meta.modified();
             let size = meta.len();
+            let clean_before = previous.and_then(|prev| prev.clean_files.get(rel_path));
+            if !racy && clean_before == Some(&(modified, size)) {
+                clean_files.insert(rel_path.clone(), (modified, size));
+                cache_hits += 1;
+                continue;
+            }
             if let Some(cached) = prev_cache.and_then(|cache| cache.get(rel_path)) {
                 if !racy && cached.modified == modified && cached.size == size {
                     file_cache.insert(rel_path.clone(), cached.clone());
@@ -230,6 +234,7 @@ impl WorkdirIndex {
                 let blob =
                     gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &content);
                 if matches!(blob, Ok(oid) if oid == *head_oid) {
+                    clean_files.insert(rel_path.clone(), (modified, size));
                     tracked_hash_clean += 1;
                     continue;
                 }
@@ -289,6 +294,7 @@ impl WorkdirIndex {
             dirty_manifest,
             deleted_files,
             file_cache,
+            clean_files,
             head_sha: current_head_sha,
         })
     }
@@ -885,6 +891,21 @@ int multiply(int a, int b) {
         assert!(!visible.contains_key("test.h"));
         assert!(overlay.find_function("add").is_none());
         assert!(overlay.find_function("replacement").is_some());
+    }
+
+    #[test]
+    fn rebuilds_still_see_edits_to_a_clean_file_removed_from_the_index() {
+        let (_dir, repo) = create_test_repo();
+        crate::git::test_git(&repo, &["rm", "--cached", "test.c"]);
+        let first = WorkdirIndex::build(&repo).unwrap();
+        assert!(first.is_empty());
+        let second = WorkdirIndex::build_incremental(&repo, Some(&first)).unwrap();
+        assert!(second.is_empty());
+
+        fs::write(repo.join("test.c"), "int edited(void) { return 1; }\n").unwrap();
+        let third = WorkdirIndex::build_incremental(&repo, Some(&second)).unwrap();
+        assert!(third.is_dirty("test.c"));
+        assert!(third.find_function("edited").is_some());
     }
 
     #[cfg(unix)]
