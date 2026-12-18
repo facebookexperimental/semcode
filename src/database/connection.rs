@@ -12520,6 +12520,41 @@ mod tests {
         assert!(lookup().await.unwrap().is_some());
     }
 
+    /// A parent directory replaced by a link to an identical copy: the
+    /// file still hashes the same through the link, but the committed path
+    /// no longer names a real file, so the direct lookup must not answer.
+    /// The swap happens after a lookup within the same command, so the
+    /// overlay and manifest from that lookup are reused and only the
+    /// per-file check can notice it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exact_function_lookup_ignores_a_linked_parent_directory() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+        git(repo, &["init", "-q"]);
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/a.c"),
+            "int committed_caller(void) { return 0; }\n",
+        )
+        .unwrap();
+        git(repo, &["add", "src/a.c"]);
+        git(repo, &["commit", "-q", "-m", "first"]);
+        let revision = git(repo, &["rev-parse", "HEAD"]);
+        let hash = git(repo, &["rev-parse", &format!("{revision}:src/a.c")]);
+        let db = test_db(repo).await;
+        let caller = test_function("committed_caller", "src/a.c", &hash);
+        db.insert_functions(vec![caller]).await.unwrap();
+        let lookup = || db.find_function_git_aware("committed_caller", &revision);
+        assert!(lookup().await.unwrap().is_some());
+
+        std::fs::rename(repo.join("src"), repo.join("copy")).unwrap();
+        std::os::unix::fs::symlink("copy", repo.join("src")).unwrap();
+        assert!(lookup().await.unwrap().is_none());
+        db.set_git_only(true);
+        assert!(lookup().await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn implementors_exclude_a_file_deleted_before_the_first_lookup() {
         let (repo, db, first_sha, _) = overlay_checkout_fixture().await;
