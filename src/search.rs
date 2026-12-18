@@ -1554,22 +1554,22 @@ pub async fn query_type_or_typedef_to_writer(
 
                 if !type_suggestions.is_empty() || !typedef_suggestions.is_empty() {
                     writeln!(writer, "\nDid you mean:")?;
-                    for typ in type_suggestions.iter().take(3) {
+                    // Typedefs live in the types table too, and `type` shows a
+                    // struct and a same-named typedef together: one line per name.
+                    let mut seen = std::collections::HashSet::new();
+                    let names = type_suggestions
+                        .iter()
+                        .filter(|t| t.kind != "typedef")
+                        .take(3)
+                        .map(|t| t.name.as_str())
+                        .chain(typedef_suggestions.iter().take(3).map(|t| t.name.as_str()));
+                    for name in names.filter(|name| seen.insert(*name)) {
                         writeln!(
                             writer,
                             "  - {} {} {}",
                             "type --git".yellow(),
                             git_sha.yellow(),
-                            typ.name
-                        )?;
-                    }
-                    for typedef in typedef_suggestions.iter().take(3) {
-                        writeln!(
-                            writer,
-                            "  - {} {} {}",
-                            "type --git".yellow(),
-                            git_sha.yellow(),
-                            typedef.name
+                            name
                         )?;
                     }
                 }
