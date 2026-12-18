@@ -11395,9 +11395,12 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
         let output = anstream::adapter::strip_str(&output).to_string();
         assert!(output.contains("Did you mean:"), "{output}");
-        assert!(output.contains("func --git listing_match ("), "{output}");
         assert!(
-            output.contains("func --git listing_match_extra ("),
+            output.contains(&format!("func --git {second} listing_match\n")),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("func --git {second} listing_match_extra\n")),
             "{output}"
         );
     }
@@ -12075,6 +12078,40 @@ mod tests {
                 assert_eq!(rows[0].file_path, path);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn type_suggestions_use_the_type_command_and_revision_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let declaration = "struct MetricRecord { int n; };\ntypedef int MetricCount;\n\
+                           typedef struct MetricPair { int a; } MetricPair;";
+        std::fs::write(repo.join("metric.h"), declaration).unwrap();
+        git(repo, &["add", "metric.h"]);
+        git(repo, &["commit", "-qm", "initial"]);
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let db = Arc::new(test_db(repo).await);
+        crate::git_range::process_git_tree(repo, &head, &["h".into()], db.clone(), false, 1, &[])
+            .await
+            .unwrap();
+        db.set_git_only(true);
+        let mut output = Vec::new();
+        crate::search::query_type_or_typedef_to_writer(&db, "Metr%", &head, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let output = anstream::adapter::strip_str(&output).to_string();
+        for name in ["MetricRecord", "MetricCount", "MetricPair"] {
+            assert_eq!(
+                output
+                    .matches(&format!("type --git {head} {name}\n"))
+                    .count(),
+                1,
+                "{output}"
+            );
+        }
+        assert!(!output.contains("typedef --git"), "{output}");
     }
 
     #[tokio::test]
