@@ -552,27 +552,25 @@ impl WorkdirIndex {
 
     /// Grep function bodies with a regex pattern, optionally filtering by file path.
     pub fn grep_functions(&self, pattern: &str, path_pattern: Option<&str>) -> Vec<&FunctionInfo> {
-        let body_re = match Regex::new(&format!("(?i){}", pattern)) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        };
-        let path_re = path_pattern.and_then(|p| Regex::new(&format!("(?i){}", p)).ok());
+        self.grep_functions_iter(pattern, path_pattern)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 
-        let mut results = Vec::new();
-        let all_funcs = self.functions.values().chain(self.macros.values());
-        for funcs in all_funcs {
-            for func in funcs {
-                if let Some(ref pre) = path_re {
-                    if !pre.is_match(&func.file_path) {
-                        continue;
-                    }
-                }
-                if body_re.is_match(&func.body) {
-                    results.push(func);
-                }
-            }
-        }
-        results
+    pub(crate) fn grep_functions_iter(
+        &self,
+        pattern: &str,
+        path_pattern: Option<&str>,
+    ) -> Option<impl Iterator<Item = &FunctionInfo>> {
+        let body_re = Regex::new(&format!("(?i){}", pattern)).ok()?;
+        let path_re = path_pattern.and_then(|p| Regex::new(&format!("(?i){}", p)).ok());
+        Some(self.all_functions_iter().filter(move |func| {
+            path_re
+                .as_ref()
+                .is_none_or(|re| re.is_match(&func.file_path))
+                && body_re.is_match(&func.body)
+        }))
     }
 
     /// Find functions in dirty files that call the given function name.
