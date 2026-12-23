@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::CallRelationship;
+
+#[path = "body_grep.rs"]
+mod body_grep;
 use anyhow::{Context, Result};
 use arrow::array::{Array, StringArray};
 use arrow::record_batch::RecordBatch;
@@ -7710,6 +7713,9 @@ impl DatabaseManager {
     }
 
     /// Search function bodies using regex patterns via LanceDB.
+    ///
+    /// A positive limit stops after finding one extra eligible function. Errors
+    /// in unread shards or batches are not observed. Zero scans all matches.
     pub async fn grep_function_bodies(
         &self,
         pattern: &str,
@@ -7721,7 +7727,8 @@ impl DatabaseManager {
     }
 
     /// Search function bodies at the specified git commit, with the working copy
-    /// overlay when that commit is checked out.
+    /// overlay when that commit is checked out. As with [`Self::grep_function_bodies`],
+    /// a positive limit can leave the tail of the search unread.
     pub async fn grep_function_bodies_git_aware(
         &self,
         pattern: &str,
@@ -7749,14 +7756,22 @@ impl DatabaseManager {
             })
             .transpose()?;
 
+        if limit > 0 {
+            return self
+                .grep_function_bodies_limited(
+                    pattern,
+                    path_pattern,
+                    path_regex.as_ref(),
+                    limit,
+                    git_sha,
+                )
+                .await;
+        }
+
         let (mut results, overlaid) = git_sha
             .map(|sha| self.search_workdir(sha, |w| w.grep_functions(pattern, path_pattern)))
             .unwrap_or_default();
         let workdir_count = results.len();
-        let mut limit_hit = limit > 0 && workdir_count > limit;
-        if limit_hit {
-            results.truncate(limit);
-        }
 
         let batches = self.grep_function_batches(pattern).await?;
         let mut candidates = Vec::new();
@@ -7801,13 +7816,7 @@ impl DatabaseManager {
                 .function_store
                 .extract_function_metadata_from_batch(batch, row)
             {
-                Ok(Some(meta)) => {
-                    if limit > 0 && results.len() + selected.len() >= limit {
-                        limit_hit = true;
-                        break;
-                    }
-                    selected.push(meta);
-                }
+                Ok(Some(meta)) => selected.push(meta),
                 Ok(None) => {}
                 Err(e) => tracing::warn!("Skipping row {row} in batch: {e}"),
             }
@@ -7824,7 +7833,7 @@ impl DatabaseManager {
                 sha
             );
         }
-        Ok((results, limit_hit))
+        Ok((results, false))
     }
 
     /// Find function rows whose body hashes match a regex in the content shards.
@@ -11498,6 +11507,208 @@ mod tests {
         assert!(!limit_hit);
         let names: Vec<_> = matches.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["grep_workdir", "grep_other"]);
+
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", None, 1, &second)
+            .await
+            .unwrap();
+        assert!(limit_hit);
+        assert_eq!(matches[0].name, "grep_workdir");
+
+        std::fs::write(&edited_path, "int replacement(void) { return 20; }\n").unwrap();
+        std::fs::remove_file(repo.join("b.c")).unwrap();
+        db.note_repl_command();
+        let (matches, limit_hit) = db
+            .grep_function_bodies_git_aware("grep_", None, 1, &second)
+            .await
+            .unwrap();
+        assert!(matches.is_empty());
+        assert!(!limit_hit);
+    }
+
+    fn grep_body_in_shard(shard: char) -> String {
+        (0..)
+            .map(|n| format!("int shared(void) {{ return {n}; }}"))
+            .find(|body| crate::hash::compute_blake3_hash(body).starts_with(shard))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn limited_body_grep_counts_distinct_decodable_rows_across_windows() {
+        let (repo, db, revision, _) = overlay_checkout_fixture().await;
+        db.set_git_only(true);
+        let blob = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let shared = grep_body_in_shard('0');
+        let make = |name, hash: &str, body: &str| {
+            let mut row = test_function(name, "a.c", hash);
+            row.body = body.into();
+            row
+        };
+        db.insert_functions(vec![
+            make("left", &blob, &shared),
+            make("right", &blob, &shared),
+            make("stale", "old-blob", &grep_body_in_shard('1')),
+            make("broken", &blob, &grep_body_in_shard('2')),
+        ])
+        .await
+        .unwrap();
+        db.connection
+            .open_table("functions")
+            .execute()
+            .await
+            .unwrap()
+            .update()
+            .only_if("name = 'broken'")
+            .column("calls", "'invalid-json'")
+            .execute()
+            .await
+            .unwrap();
+        let duplicate = RecordBatch::try_from_iter([
+            (
+                "blake3_hash",
+                Arc::new(StringArray::from(vec![crate::hash::compute_blake3_hash(
+                    &shared,
+                )])) as ArrayRef,
+            ),
+            (
+                "content",
+                Arc::new(StringArray::from(vec![shared.as_str()])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        db.connection
+            .open_table("content_0")
+            .execute()
+            .await
+            .unwrap()
+            .add(vec![duplicate])
+            .execute()
+            .await
+            .unwrap();
+
+        let (rows, extra) = db
+            .grep_body_windows("int shared", None, None, 2, Some(&revision), 1)
+            .await
+            .unwrap();
+        assert!(
+            !extra,
+            "repeated hashes, stale rows and bad rows are not extra hits"
+        );
+        assert_eq!(
+            rows.iter().map(|f| f.name.as_str()).collect::<HashSet<_>>(),
+            HashSet::from(["left", "right"])
+        );
+        assert!(rows.iter().all(|f| f.body == shared));
+
+        let overflow = grep_body_in_shard('3');
+        db.insert_functions(vec![make("extra", &blob, &overflow)])
+            .await
+            .unwrap();
+        let (rows, extra) = db
+            .grep_body_windows("int shared", None, None, 2, Some(&revision), 1)
+            .await
+            .unwrap();
+        assert!(extra);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|f| f.body == shared));
+        let (rows, extra) = db
+            .grep_function_bodies("not-a-body-match", None, 1)
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(!extra);
+        assert!(db.grep_function_bodies("[", None, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn limited_body_grep_stops_before_unread_shards_only_on_overflow() {
+        let (repo, db, _, _) = overlay_checkout_fixture().await;
+        let blob = git(repo.path(), &["rev-parse", "HEAD:a.c"]);
+        let body = grep_body_in_shard('0');
+        let rows = ["first", "second"].map(|name| {
+            let mut row = test_function(name, "a.c", &blob);
+            row.body = body.clone();
+            row
+        });
+        db.insert_functions(rows.into()).await.unwrap();
+        let filler = grep_body_in_shard('1');
+        db.insert_content_batch(vec![ContentInfo {
+            blake3_hash: crate::hash::compute_blake3_hash(&filler),
+            content: filler,
+        }])
+        .await
+        .unwrap();
+        db.connection.drop_table("content_15", &[]).await.unwrap();
+
+        // One hash in each of the first two shards fills the window. Only
+        // the first hash has function rows, and those two prove overflow.
+        let (rows, extra) = db
+            .grep_body_windows("int shared", None, None, 1, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(extra);
+        let error = db
+            .grep_body_windows("int shared", None, None, 2, None, 2)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("content_15"), "{error:#}");
+        let error = db
+            .grep_function_bodies("int shared", None, 0)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("content_15"), "{error:#}");
+
+        // Shard zero alone cannot send a partial window to the function
+        // query, even though its hash would be enough to prove overflow.
+        db.connection.drop_table("content_1", &[]).await.unwrap();
+        let error = db
+            .grep_body_windows("int shared", None, None, 1, None, 2)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("content_1"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn limited_body_grep_unresolved_revision_still_checks_the_database() {
+        let (_repo, db, revision, _) = overlay_checkout_fixture().await;
+        let pattern = "committed_caller";
+        let unresolved = "refs/heads/missing-grep-revision";
+
+        for (rows, extra) in [
+            db.grep_function_bodies(pattern, None, 1).await.unwrap(),
+            db.grep_function_bodies_git_aware(pattern, None, 1, &revision)
+                .await
+                .unwrap(),
+        ] {
+            let [row] = rows.as_slice() else {
+                panic!("expected one match");
+            };
+            assert_eq!(row.name, pattern);
+            assert!(row.body.contains("return target();"));
+            assert!(!extra);
+        }
+
+        let (rows, extra) = db
+            .grep_function_bodies_git_aware(pattern, None, 1, unresolved)
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(!extra);
+
+        let invalid = db.grep_function_bodies("[", None, 1).await.unwrap_err();
+        let error = db
+            .grep_function_bodies_git_aware("[", None, 1, unresolved)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), invalid.to_string());
+
+        db.connection.drop_table("content_15", &[]).await.unwrap();
+        let error = db
+            .grep_function_bodies_git_aware(pattern, None, 1, unresolved)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("content_15"), "{error:#}");
     }
 
     #[test]
