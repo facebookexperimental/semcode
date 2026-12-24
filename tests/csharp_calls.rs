@@ -26,7 +26,7 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 /// Two classes with a `Load`, each calling its own `Refresh`; a window in
 /// two parts, whose clock is declared in the part that does not use it.
-const FIXTURE: [(&str, &str); 6] = [
+const FIXTURE: [(&str, &str); 8] = [
     (
         "src/Orders.cs",
         "namespace Shop.Orders;\n\
@@ -63,7 +63,7 @@ const FIXTURE: [(&str, &str); 6] = [
                  private readonly OrderList _list;\n\
                  private Timer clock;\n\
              }\n\
-             public class Timer { public void Tick() { } }\n\
+             public class Timer { public event Action Done; public void Tick() { } }\n\
              public static class Log { public static void Write(string text) { } }\n\
          }\n",
     ),
@@ -84,6 +84,7 @@ const FIXTURE: [(&str, &str); 6] = [
                      order.Buyer.Notify(\"ready\");\n\
                      var other = Repository.Find(2);\n\
                      other.Submit();\n\
+                     Library.Make().Notify(\"now\");\n\
                  }\n\
              }\n\
          }\n",
@@ -100,6 +101,40 @@ const FIXTURE: [(&str, &str); 6] = [
         "namespace Viewer;\n\
          public class Prefs { public void Show() { } }\n\
          class Menu { void Click() { new Prefs().Show(); } }\n",
+    ),
+    (
+        "src/Repository.cs",
+        "using System.Threading.Tasks;\n\
+         namespace Shop.Data;\n\
+         public static class Repository\n\
+         {\n\
+             public static Order Find(int id) { return null; }\n\
+             public static Task<IList<Order>> All(int limit = 10) => null;\n\
+         }\n\
+         public static class Texts\n\
+         {\n\
+             public static string Shout(this string text) => text;\n\
+             public static int Total<T>(this IEnumerable<T> items) => 0;\n\
+         }\n",
+    ),
+    (
+        "src/Report.cs",
+        "using Shop.Orders;\n\
+         namespace Shop;\n\
+         public class Report\n\
+         {\n\
+             private Order _last;\n\
+             public Report(Timer timer) { timer.Done += OnDone; }\n\
+             void OnDone() { }\n\
+             public string Title { get { return Build(); } }\n\
+             string Build() => \"\";\n\
+             async Task Run(string name)\n\
+             {\n\
+                 foreach (var order in await Repository.All()) order.Submit();\n\
+                 name.Shout();\n\
+                 new List<int>().Total();\n\
+             }\n\
+         }\n",
     ),
 ];
 
@@ -152,12 +187,22 @@ async fn callers(db: &DatabaseManager, name: &str, sha: &str) -> Vec<String> {
     found
 }
 
+/// The text without its colors.
+fn plain(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+    }
+    out
+}
+
 async fn callers_text(db: &DatabaseManager, name: &str, sha: &str) -> String {
     let mut out = Vec::new();
     semcode::callchain::show_callers_to_writer(db, name, &mut out, false, sha)
         .await
         .unwrap();
-    String::from_utf8(out).unwrap()
+    plain(&String::from_utf8(out).unwrap())
 }
 
 async fn calls_text(db: &DatabaseManager, name: &str, sha: &str) -> String {
@@ -165,7 +210,7 @@ async fn calls_text(db: &DatabaseManager, name: &str, sha: &str) -> String {
     semcode::callchain::show_callees_to_writer(db, name, &mut out, false, sha)
         .await
         .unwrap();
-    String::from_utf8(out).unwrap()
+    plain(&String::from_utf8(out).unwrap())
 }
 
 #[tokio::test]
@@ -221,15 +266,21 @@ async fn a_call_on_a_receiver_of_unstated_type_is_reported_as_undecided() {
 
     assert_eq!(
         callers(&db, "Order::Submit", &sha).await,
-        ["OnOpen at tools/WindowEvents.cs:12"]
+        [
+            "OnOpen at tools/WindowEvents.cs:12",
+            // Typed by what `Repository.Find` returns, in another file.
+            "OnOpen at tools/WindowEvents.cs:15",
+            // By what enumerating the awaited `Repository.All()` yields.
+            "Run at src/Report.cs:12",
+        ]
     );
-    let text = callers_text(&db, "Order::Submit", &sha).await;
+    let text = callers_text(&db, "Customer::Notify", &sha).await;
     assert!(
-        text.contains("Not decided: 1 C# call of a member named 'Submit'"),
+        text.contains("Not decided: 1 C# call of a member named 'Notify'"),
         "{text}"
     );
     assert!(
-        text.contains("OnOpen at tools/WindowEvents.cs:15 (other.Submit)"),
+        text.contains("OnOpen at tools/WindowEvents.cs:16 (Library.Make().Notify)"),
         "{text}"
     );
 
@@ -253,8 +304,9 @@ async fn calls_of_a_method_name_what_they_reach_and_what_they_do_not() {
         assert!(text.contains(reached), "{reached}: {text}");
     }
     assert!(text.contains("Not resolved: 2 C# calls"), "{text}");
-    assert!(text.contains("Repository.Find"), "{text}");
-    assert!(text.contains("other.Submit"), "{text}");
+    assert!(text.contains("Library.Make"), "{text}");
+    assert!(text.contains("Library.Make().Notify"), "{text}");
+    assert!(text.contains("Shop::Data::Repository::Find"), "{text}");
 
     // Asked by owner, one `Load` answers and not the other.
     let text = calls_text(&db, "UserList::Load", &sha).await;
@@ -288,4 +340,54 @@ async fn an_answer_about_data_does_not_read_as_an_absence() {
         .unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("C# (.cs) files are in this tree"), "{text}");
+}
+
+#[tokio::test]
+async fn a_handler_is_handed_over_and_not_called() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    let text = callers_text(&db, "Report::OnDone", &sha).await;
+    assert!(text.contains("1 place hands it over as a value"), "{text}");
+    assert!(text.contains("Report at src/Report.cs:6"), "{text}");
+    assert!(!text.contains("call it directly"), "{text}");
+}
+
+#[tokio::test]
+async fn an_extension_method_is_called_on_what_it_extends() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    assert_eq!(
+        callers(&db, "Texts::Shout", &sha).await,
+        ["Run at src/Report.cs:13"]
+    );
+    // Whether a List<int> is an IEnumerable<T> is not in the source.
+    assert!(callers(&db, "Texts::Total", &sha).await.is_empty());
+    let text = callers_text(&db, "Texts::Total", &sha).await;
+    assert!(text.contains("Run at src/Report.cs:14"), "{text}");
+    assert!(text.contains("on List"), "{text}");
+}
+
+#[tokio::test]
+async fn a_property_is_a_caller_and_its_own_uses_are_said_to_be_missing() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    assert_eq!(
+        callers(&db, "Report::Build", &sha).await,
+        ["Title at src/Report.cs:8"]
+    );
+    let text = callers_text(&db, "Report::Title", &sha).await;
+    assert!(
+        text.contains("'Title' is a field, property or event of Shop::Report"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_dotted_name_is_read_as_an_owner_path() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    let text = callers_text(&db, "Shop.Timer.Tick", &sha).await;
+    assert!(text.contains("tools/WindowEvents.cs:9"), "{text}");
+    let text = calls_text(&db, "UserList.Load", &sha).await;
+    assert!(text.contains("Shop::Users::UserList::Refresh"), "{text}");
 }

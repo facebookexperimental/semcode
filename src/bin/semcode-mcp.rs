@@ -80,6 +80,8 @@ async fn mcp_query_function_or_macro(
     git_sha: &str,
 ) -> Result<String> {
     // Find all functions/macros at the specific git SHA, then filter to definitions only
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     // This matches the query tool behavior which avoids returning call sites
     let all_matches = db.find_all_functions_git_aware(name, git_sha).await?;
 
@@ -271,6 +273,8 @@ async fn mcp_query_type_or_typedef(
     name: &str,
     git_sha: &str,
 ) -> Result<String> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     // Always use git-aware methods
     // Use exact git-aware lookup methods (which load full definitions)
     let type_results = db.find_types_git_aware(name, git_sha).await?;
@@ -485,6 +489,8 @@ async fn mcp_show_callers(
     let mut buffer = Vec::new();
 
     // Write the header message
+    let spelled = db.csharp_spelling(function_name, git_sha).await?;
+    let function_name = spelled.as_deref().unwrap_or(function_name);
     writeln!(buffer, "Finding all functions that call: {function_name}")?;
 
     // Read first: a method called only through receivers has callers, and the
@@ -706,6 +712,11 @@ fn write_indirect_callers(
         }
     }
 
+    let (handed_over, typed): (Vec<_>, Vec<_>) = typed
+        .into_iter()
+        .partition(|caller| semcode::callchain::is_handover(caller));
+    semcode::callchain::write_csharp_handovers(&handed_over, buffer)?;
+
     if !typed.is_empty() {
         writeln!(buffer, "{} call sites call it directly:", typed.len())?;
 
@@ -796,6 +807,8 @@ async fn mcp_show_calls(
     let mut buffer = Vec::new();
 
     // Write the header message
+    let spelled = db.csharp_spelling(function_name, git_sha).await?;
+    let function_name = spelled.as_deref().unwrap_or(function_name);
     writeln!(buffer, "Finding all functions called by: {function_name}")?;
 
     // Find function or macro - both are stored in the functions table
@@ -908,8 +921,13 @@ async fn mcp_show_calls(
                 for site in typed {
                     writeln!(
                         buffer,
-                        "{} {}->{} ({}:{})",
-                        function_name, site.receiver_expr, site.member, site.file_path, site.line
+                        "{} {}{}->{} ({}:{})",
+                        function_name,
+                        if site.handed_over { "hands over " } else { "" },
+                        site.receiver_expr,
+                        site.member,
+                        site.file_path,
+                        site.line
                     )?;
                     for target in site.targets.iter().take(3) {
                         writeln!(buffer, "   └─ {target}")?;

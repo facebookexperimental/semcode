@@ -434,6 +434,108 @@ impl Ty {
     }
 }
 
+/// How a step from one value to the next is spelled among the members of a
+/// `receiver_field` path: `Orders.Load().[].Buyer`. A name ending in the
+/// call mark is a method, and what it returns is meant.
+pub(crate) const CALL_MARK: &str = "()";
+/// An element of a sequence, as `foreach` sees it.
+const ELEMENT_STEP: &str = "[]";
+/// What an indexer yields: of a map, the value and not the pair.
+const INDEX_STEP: &str = "[i]";
+const AWAIT_STEP: &str = "await";
+
+impl Ty {
+    /// The type one step away: see [`ELEMENT_STEP`]. `declared` tells a type
+    /// of the tree, whose elements its name does not give, from the standard
+    /// collection it may be named after.
+    fn step(self, step: &str, declared: impl Fn(&str) -> bool) -> Ty {
+        let (path, mut args) = match self {
+            Ty::Array(element) if step != AWAIT_STEP => return *element,
+            Ty::Named { path, args } if !declared(&path) => (path, args),
+            _ => return Ty::Unknown,
+        };
+        let name = leaf(&path);
+        let taken = match (step, args.len()) {
+            (ELEMENT_STEP | INDEX_STEP, 1) if COLLECTIONS.contains(&name) => true,
+            (INDEX_STEP, 2) if MAPS.contains(&name) => true,
+            (AWAIT_STEP, 1) => matches!(name, "Task" | "ValueTask"),
+            _ => false,
+        };
+        match args.pop() {
+            Some(last) if taken => last,
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Read a declared type back from the text of a row: `event Handler`,
+    /// `IDictionary<string, Shop.Order[]>?`.
+    fn parse(text: &str) -> Ty {
+        let text = text.trim();
+        let text = text.strip_prefix("event ").unwrap_or(text);
+        let text = ["ref readonly ", "ref "]
+            .iter()
+            .find_map(|word| text.strip_prefix(word))
+            .unwrap_or(text);
+        let text = text.trim().trim_end_matches('?').trim_end();
+        if let Some(element) = text
+            .strip_suffix(']')
+            .and_then(|text| text.trim_end_matches([',', ' ']).strip_suffix('['))
+        {
+            return Ty::Array(Box::new(Ty::parse(element)));
+        }
+        let (path, args) = match text.split_once('<') {
+            None => (text, Vec::new()),
+            Some((path, rest)) => match rest.strip_suffix('>') {
+                Some(args) => (path, split_arguments(args)),
+                // `Pool<Order>.Lease`
+                None => return Ty::Unknown,
+            },
+        };
+        let is_path = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '@' | ' ');
+        if path.is_empty() || !path.chars().all(is_path) || matches!(path, "var" | "dynamic") {
+            return Ty::Unknown;
+        }
+        Ty::Named {
+            path: scoped_path(path),
+            args: args.into_iter().map(Ty::parse).collect(),
+        }
+    }
+}
+
+/// The path of the type this text names, `IList<Order>?` as `IList`, or
+/// `None` where it is an array, a tuple or `dynamic`.
+pub(crate) fn declared_path(text: &str) -> Option<String> {
+    match Ty::parse(text) {
+        Ty::Named { path, .. } => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether a step of a path can be part of a type's name.
+pub(crate) fn is_plain_name(step: &str) -> bool {
+    Walk::is_member(step) && !step.ends_with(CALL_MARK)
+}
+
+/// The arguments of a type argument list, without those of the types in it.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                found.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&text[start..]);
+    found
+}
+
 /// Standard collections whose elements are their only type argument.
 const COLLECTIONS: [&str; 16] = [
     "List",
@@ -514,22 +616,51 @@ fn scoped_path(dotted: &str) -> String {
     bare.replace('.', "::")
 }
 
-/// The path of a member's declared type, as its row holds it: `Order?`,
-/// `IList<Order>` and `event Handler` name `Order`, `IList` and `Handler`.
-/// An array or a tuple names none.
-pub(crate) fn declared_path(type_name: &str) -> Option<String> {
-    let bare = type_name.strip_prefix("event ").unwrap_or(type_name);
-    let bare = bare.trim().trim_end_matches('?');
-    if bare.is_empty() || bare.ends_with([']', '*', ')']) {
-        return None;
+/// A `receiver_field` path followed through the rows of the index, one step
+/// at a time.
+///
+/// The file that wrote the path could not read the types it goes through;
+/// the caller of this looks each one up. `step` names the member to look
+/// up, if the next step is one.
+#[derive(Debug, Clone)]
+pub(crate) struct Walk {
+    at: Ty,
+}
+
+impl Walk {
+    pub(crate) fn from_type(path: &str) -> Self {
+        Walk {
+            at: Ty::named(path),
+        }
     }
-    let path = match bare.split_once('<') {
-        // `Pool<Order>.Lease`: the part after the arguments is the type.
-        Some((_, rest)) if !rest.ends_with('>') => return None,
-        Some((path, _)) => path,
-        None => bare,
-    };
-    Some(scoped_path(path))
+
+    /// The type reached, where it is one a method can be called on.
+    pub(crate) fn path(&self) -> Option<&str> {
+        match &self.at {
+            Ty::Named { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether a step is a lookup of a member, not a step within a type.
+    pub(crate) fn is_member(step: &str) -> bool {
+        !matches!(step, ELEMENT_STEP | INDEX_STEP | AWAIT_STEP)
+    }
+
+    /// Take a step within the type reached.
+    pub(crate) fn within(&mut self, step: &str) {
+        self.at = std::mem::replace(&mut self.at, Ty::Unknown).step(step, |_| false);
+    }
+
+    /// Go to a member, given what each of its declarations says its type is.
+    /// Declarations that disagree lead nowhere.
+    pub(crate) fn follow<'t>(&mut self, declared: impl IntoIterator<Item = &'t str>) {
+        let mut declared = declared.into_iter().map(Ty::parse);
+        self.at = match declared.next() {
+            Some(first) if declared.all(|other| other == first) => first,
+            _ => Ty::Unknown,
+        };
+    }
 }
 
 /// Opens a `receiver_field` path whose first name the file does not explain:
@@ -672,6 +803,11 @@ fn parameters_of(list: Option<Node>, source: &str) -> Vec<(String, String)> {
             .collect();
         if let Some(ty) = parameter.child_by_field_name("type") {
             words.push(one_line(text(ty, source)));
+        }
+        // `int page = 0`: a call may leave it out, so the row has to say so.
+        let default = source[name.end_byte()..parameter.end_byte()].trim_start();
+        if default.starts_with('=') {
+            words.push(one_line(default));
         }
         found.push((
             name.start_byte(),
@@ -1392,9 +1528,8 @@ fn outline(node: Node, source: &str) -> String {
                 "block" if child.start_position().row != child.end_position().row => {
                     found.push(child.byte_range());
                 }
-                // What a property does and the value of a field are in no
-                // other row.
-                "block" | "accessor_list" | "variable_declaration" | "equals_value_clause" => {}
+                // The value of a field is in no other row.
+                "block" | "variable_declaration" | "equals_value_clause" => {}
                 _ => bodies(child, found),
             }
         }
@@ -1510,24 +1645,41 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
                 .map(|name| format!("~{}", text(name, source))),
             None,
         ),
-        // Code that belongs to no method: initializers, accessors, operators.
-        "field_declaration"
-        | "event_field_declaration"
-        | "property_declaration"
-        | "indexer_declaration"
-        | "event_declaration"
-        | "operator_declaration"
-        | "conversion_operator_declaration" => (None, node.child_by_field_name("type")),
+        // A property is a function where it holds code; `{ get; set; }` is a
+        // member of its type and nothing more.
+        "property_declaration" | "event_declaration" => (
+            node.child_by_field_name("name")
+                .filter(|_| has_accessor_code(node))
+                .map(|name| text(name, source).to_string()),
+            node.child_by_field_name("type"),
+        ),
+        "indexer_declaration" => (
+            has_accessor_code(node).then(|| "this[]".to_string()),
+            node.child_by_field_name("type"),
+        ),
+        "operator_declaration" => (
+            node.child_by_field_name("operator")
+                .map(|operator| format!("operator{}", text(operator, source))),
+            node.child_by_field_name("type"),
+        ),
+        "conversion_operator_declaration" => {
+            let to = node.child_by_field_name("type");
+            (
+                to.map(|to| format!("operator {}", one_line(text(to, source)))),
+                to,
+            )
+        }
+        // An initializer belongs to no function.
+        "field_declaration" | "event_field_declaration" => (None, node.child_by_field_name("type")),
         _ => return,
     };
     let is_function = name.is_some();
-    let code = if is_function {
-        child_of_kind(node, "constructor_initializer")
+    let code = match body {
+        Some(body) if is_function => child_of_kind(node, "constructor_initializer")
             .into_iter()
-            .chain(body)
-            .collect()
-    } else {
-        vec![node]
+            .chain([body])
+            .collect(),
+        _ => vec![node],
     };
     let callable = Callable {
         name: name.unwrap_or_default(),
@@ -1545,6 +1697,17 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
         scope,
     };
     read_callable(&callable, is_function, &[], source, facts, out);
+}
+
+/// Whether a property, an indexer or an event has code of its own.
+fn has_accessor_code(node: Node) -> bool {
+    if let Some(accessors) = node.child_by_field_name("accessors") {
+        return named_children(accessors)
+            .into_iter()
+            .any(|accessor| accessor.child_by_field_name("body").is_some());
+    }
+    node.child_by_field_name("value")
+        .is_some_and(|value| value.kind() == "arrow_expression_clause")
 }
 
 /// Read what a definition does, then the local functions it holds, which see
@@ -1626,7 +1789,7 @@ fn read_callable(
 #[derive(Debug, Clone)]
 struct Local {
     name: String,
-    ty: Ty,
+    meaning: Meaning,
     is_parameter: bool,
     /// Where it is declared, and the block it holds in.
     declared: usize,
@@ -1758,9 +1921,19 @@ impl<'t> Body<'_, 't, '_, '_> {
     // --- names ---
 
     fn add_local(&mut self, name: Node, ty: Ty, scope: (usize, usize), is_parameter: bool) {
+        self.bind_local(name, Meaning::Value(ty), scope, is_parameter);
+    }
+
+    fn bind_local(
+        &mut self,
+        name: Node,
+        meaning: Meaning,
+        scope: (usize, usize),
+        is_parameter: bool,
+    ) {
         self.locals.push(Local {
             name: text(name, self.source).to_string(),
-            ty,
+            meaning,
             is_parameter,
             declared: name.start_byte(),
             start: scope.0,
@@ -1794,35 +1967,35 @@ impl<'t> Body<'_, 't, '_, '_> {
                 }
                 let declared = self.ty(field("type"));
                 for (name, value) in declarators(node) {
-                    let ty = match (&declared, value) {
-                        (Ty::Unknown, Some(value)) => self.value_type(value),
-                        _ => declared.clone(),
+                    let meaning = match (&declared, value) {
+                        (Ty::Unknown, Some(value)) => self.value_meaning(value),
+                        _ => Meaning::Value(declared.clone()),
                     };
-                    self.add_local(name, ty, scope, false);
+                    self.bind_local(name, meaning, scope, false);
                 }
             }
             "foreach_statement" => {
                 let Some(name) = field("left").filter(|left| left.kind() == "identifier") else {
                     return;
                 };
-                let ty = match self.ty(field("type")) {
-                    Ty::Unknown => self.element_type(field("right")),
-                    stated => stated,
+                let meaning = match self.ty(field("type")) {
+                    Ty::Unknown => self.element_of(field("right")),
+                    stated => Meaning::Value(stated),
                 };
-                self.add_local(name, ty, scope, false);
+                self.bind_local(name, meaning, scope, false);
             }
             "from_clause" => {
                 let Some(name) = field("name") else { return };
-                let ty = match self.ty(field("type")) {
+                let meaning = match self.ty(field("type")) {
                     Ty::Unknown => {
                         let from = named_children(node)
                             .into_iter()
                             .rfind(|child| child.id() != name.id());
-                        self.element_type(from)
+                        self.element_of(from)
                     }
-                    stated => stated,
+                    stated => Meaning::Value(stated),
                 };
-                self.add_local(name, ty, scope, false);
+                self.bind_local(name, meaning, scope, false);
             }
             "declaration_expression"
             | "declaration_pattern"
@@ -1855,30 +2028,26 @@ impl<'t> Body<'_, 't, '_, '_> {
                 }
             }
             "implicit_parameter" => self.add_local(node, Ty::Unknown, scope, true),
+            // `value`, which a setter is handed.
+            "accessor_declaration" => {
+                self.locals.push(Local {
+                    name: "value".to_string(),
+                    meaning: Meaning::Value(self.callable.returned.clone()),
+                    is_parameter: true,
+                    declared: node.start_byte(),
+                    start: scope.0,
+                    end: scope.1,
+                });
+            }
             _ => {}
         }
     }
 
-    fn element_type(&mut self, of: Option<Node<'t>>) -> Ty {
-        match of.map(|of| self.value_type(of)) {
-            Some(ty) => self.element(&ty, false),
-            None => Ty::Unknown,
-        }
-    }
-
-    /// What enumerating or indexing a value yields.
-    fn element(&self, of: &Ty, indexed: bool) -> Ty {
-        match of {
-            Ty::Array(element) => (**element).clone(),
-            Ty::Named { path, args } if !self.facts.types.contains_key(path) => {
-                let name = leaf(path);
-                match args.as_slice() {
-                    [element] if COLLECTIONS.contains(&name) => element.clone(),
-                    [_, value] if indexed && MAPS.contains(&name) => value.clone(),
-                    _ => Ty::Unknown,
-                }
-            }
-            _ => Ty::Unknown,
+    /// What enumerating a value yields.
+    fn element_of(&mut self, of: Option<Node<'t>>) -> Meaning {
+        match of.map(|of| self.value_meaning(of)) {
+            Some(of) => self.step(of, ELEMENT_STEP),
+            None => Meaning::Unknown,
         }
     }
 
@@ -1937,16 +2106,77 @@ impl<'t> Body<'_, 't, '_, '_> {
     // --- types of expressions ---
 
     fn value_type(&mut self, node: Node<'t>) -> Ty {
-        match self.meaning(node, 0) {
+        match self.value_meaning(node) {
             Meaning::Value(ty) => ty,
-            Meaning::This => self
-                .callable
-                .scope
-                .place
-                .owners
-                .last()
-                .map_or(Ty::Unknown, Ty::named),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// What a variable initialized with this expression holds. A type or a
+    /// namespace is no value, and `var x = Name;` in a type that is not all
+    /// here reads a member another file declares.
+    fn value_meaning(&mut self, node: Node<'t>) -> Meaning {
+        match self.meaning(node, 0) {
+            Meaning::This => Meaning::Value(
+                self.callable
+                    .scope
+                    .place
+                    .owners
+                    .last()
+                    .map_or(Ty::Unknown, Ty::named),
+            ),
+            Meaning::Unbound(names) => match self.placed(names) {
+                Some(chain @ Meaning::Chain { .. }) => chain,
+                _ => Meaning::Unknown,
+            },
+            known @ (Meaning::Value(_) | Meaning::Chain { .. }) => known,
+            Meaning::Base | Meaning::Type(_) | Meaning::Unknown => Meaning::Unknown,
+        }
+    }
+
+    /// Where a path that opens with a name this file does not declare leads:
+    /// from the enclosing type, if that type may have a member of that name,
+    /// else from a type.
+    fn placed(&self, mut names: Vec<String>) -> Option<Meaning> {
+        if !is_plain_name(&names[0]) {
+            return None;
+        }
+        let from_namespace = names.len() > 1 && self.facts.namespace_roots.contains(&names[0]);
+        let open = self.open_owner().filter(|_| !from_namespace);
+        if open.is_none() && names.len() == 1 {
+            return names.pop().map(Meaning::Type);
+        }
+        let (base, mark) = match open {
+            Some(owner) => (owner.clone(), UNPLACED),
+            None => {
+                let owner = self.callable.scope.place.owners.last();
+                (owner.cloned().unwrap_or_default(), TYPE_PATH)
+            }
+        };
+        names[0].insert(0, mark);
+        Some(Meaning::Chain {
+            base,
+            fields: names,
+        })
+    }
+
+    /// One step from a value that is not a member of it: its element, or
+    /// what awaiting it yields. Read here where the file has the type, else
+    /// left to the query with the members before it.
+    fn step(&self, of: Meaning, step: &str) -> Meaning {
+        match of {
+            Meaning::Value(ty) => {
+                Meaning::Value(ty.step(step, |path| self.facts.types.contains_key(path)))
+            }
+            Meaning::Chain { base, mut fields } => {
+                fields.push(step.to_string());
+                Meaning::Chain { base, fields }
+            }
+            Meaning::Unbound(mut names) => {
+                names.push(step.to_string());
+                Meaning::Unbound(names)
+            }
+            _ => Meaning::Unknown,
         }
     }
 
@@ -2023,24 +2253,14 @@ impl<'t> Body<'_, 't, '_, '_> {
             | "interpolated_string_expression" => Meaning::Value(Ty::named("string")),
             "element_access_expression" => {
                 let of = field("expression").map_or(Meaning::Unknown, |of| self.meaning(of, depth));
-                match of {
-                    Meaning::Value(ty) => Meaning::Value(self.element(&ty, true)),
-                    _ => Meaning::Unknown,
-                }
+                self.step(of, INDEX_STEP)
             }
             "await_expression" => {
                 let of = named_children(node)
                     .into_iter()
                     .find(|child| !is_trivia(*child))
                     .map_or(Meaning::Unknown, |of| self.meaning(of, depth));
-                match of {
-                    Meaning::Value(Ty::Named { path, args })
-                        if matches!(leaf(&path), "Task" | "ValueTask") && args.len() == 1 =>
-                    {
-                        Meaning::Value(args[0].clone())
-                    }
-                    _ => Meaning::Unknown,
-                }
+                self.step(of, AWAIT_STEP)
             }
             "conditional_expression" => {
                 let arms = [field("consequence"), field("alternative")];
@@ -2077,10 +2297,23 @@ impl<'t> Body<'_, 't, '_, '_> {
                 if let Some(local) = self.local_function(name, function.start_byte()) {
                     return Meaning::Value(self.ty(local.child_by_field_name("type")));
                 }
-                return self
+                if let Some(ty) = self.owners().find_map(|(_, facts)| facts.methods.get(name)) {
+                    return Meaning::Value(ty.clone());
+                }
+                // A delegate's own type is not followed to what it returns.
+                if self
                     .owners()
-                    .find_map(|(_, facts)| facts.methods.get(name).cloned())
-                    .map_or(Meaning::Unknown, Meaning::Value);
+                    .any(|(_, facts)| facts.values.contains_key(name))
+                {
+                    return Meaning::Unknown;
+                }
+                return match self.open_owner() {
+                    Some(owner) => Meaning::Chain {
+                        base: owner.clone(),
+                        fields: vec![format!("{name}{CALL_MARK}")],
+                    },
+                    None => Meaning::Unknown,
+                };
             }
             "member_access_expression" => function.child_by_field_name("expression"),
             "member_binding_expression" => self.bindings.get(&function.id()).copied(),
@@ -2093,20 +2326,44 @@ impl<'t> Body<'_, 't, '_, '_> {
         if name.kind() != "identifier" {
             return Meaning::Unknown;
         }
-        let owner = match self.meaning(of, depth) {
-            Meaning::This => self.callable.scope.place.owners.last().cloned(),
-            Meaning::Value(Ty::Named { path, .. }) | Meaning::Type(path) => Some(path),
-            _ => None,
+        let name = text(name, self.source);
+        let of = match self.meaning(of, depth) {
+            Meaning::Value(Ty::Named { path, .. }) | Meaning::Type(path) => path,
+            Meaning::This => match self.callable.scope.place.owners.last() {
+                Some(owner) => owner.clone(),
+                None => return Meaning::Unknown,
+            },
+            Meaning::Base => match self.base_type() {
+                Some(base) => base,
+                None => return Meaning::Unknown,
+            },
+            Meaning::Chain { base, mut fields } => {
+                fields.push(format!("{name}{CALL_MARK}"));
+                return Meaning::Chain { base, fields };
+            }
+            Meaning::Unbound(mut names) => {
+                names.push(format!("{name}{CALL_MARK}"));
+                return Meaning::Unbound(names);
+            }
+            Meaning::Value(_) | Meaning::Unknown => return Meaning::Unknown,
         };
-        owner
-            .and_then(|owner| self.facts.types.get(&owner))
-            .and_then(|facts| facts.methods.get(text(name, self.source)).cloned())
-            .map_or(Meaning::Unknown, Meaning::Value)
+        match self
+            .facts
+            .types
+            .get(&of)
+            .and_then(|facts| facts.methods.get(name))
+        {
+            Some(ty) => Meaning::Value(ty.clone()),
+            None => Meaning::Chain {
+                base: of,
+                fields: vec![format!("{name}{CALL_MARK}")],
+            },
+        }
     }
 
     fn name_meaning(&self, name: &str, at: usize) -> Meaning {
         if let Some(local) = self.local(name, at) {
-            return Meaning::Value(local.ty.clone());
+            return local.meaning.clone();
         }
         if let Some(ty) = self.owners().find_map(|(_, facts)| facts.values.get(name)) {
             return Meaning::Value(ty.clone());
@@ -2210,6 +2467,7 @@ impl<'t> Body<'_, 't, '_, '_> {
         match node.kind() {
             "conditional_access_expression" => self.bind(node),
             "invocation_expression" => self.record_call(node),
+            "identifier" | "member_access_expression" => self.record_method_group(node),
             "object_creation_expression" => {
                 let created = self.ty(node.child_by_field_name("type"));
                 self.record_creation(node, &created, "new ");
@@ -2329,6 +2587,125 @@ impl<'t> Body<'_, 't, '_, '_> {
             line: location.line,
             locations: vec![location],
         });
+    }
+
+    /// A method named without being called: `items.ForEach(Print)`,
+    /// `button.Click += OnClick`. Whoever is handed it calls it, so it is
+    /// filed like a call on the same receiver, with a kind of its own.
+    ///
+    /// The name of a method another file declares looks like any other name.
+    /// It is taken for one where only a method fits, after `+=` and as the
+    /// argument of `new Handler(...)`, and for a name of this type.
+    fn record_method_group(&mut self, node: Node<'t>) {
+        let Some(parent) = node.parent() else { return };
+        let is_value = match parent.kind() {
+            "argument"
+            | "return_statement"
+            | "arrow_expression_clause"
+            | "conditional_expression"
+            | "initializer_expression"
+            | "parenthesized_expression"
+            | "cast_expression" => true,
+            "variable_declarator" => {
+                parent.child_by_field_name("name").map(|name| name.id()) != Some(node.id())
+            }
+            "assignment_expression" => {
+                parent.child_by_field_name("right").map(|right| right.id()) == Some(node.id())
+            }
+            _ => false,
+        };
+        if !is_value || parent.child_by_field_name("type").map(|ty| ty.id()) == Some(node.id()) {
+            return;
+        }
+        // `F(name: value)`
+        if parent.kind() == "argument"
+            && parent.child_by_field_name("name").map(|name| name.id()) == Some(node.id())
+        {
+            return;
+        }
+        let only_a_method_fits = match parent.kind() {
+            "assignment_expression" => {
+                let mut cursor = parent.walk();
+                let operator = parent
+                    .children(&mut cursor)
+                    .find(|child| matches!(child.kind(), "+=" | "-="));
+                operator.is_some()
+            }
+            "argument" => parent.parent().is_some_and(|list| {
+                named_children(list).len() == 1
+                    && list.parent().is_some_and(|call| {
+                        call.kind() == "object_creation_expression"
+                            && call.child_by_field_name("type").is_some_and(|ty| {
+                                text(ty, self.source).ends_with("Handler")
+                                    || text(ty, self.source).ends_with("ThreadStart")
+                                    || text(ty, self.source).ends_with("Callback")
+                            })
+                    })
+            }),
+            _ => false,
+        };
+        let (of, name) = match node.kind() {
+            "identifier" => (None, node),
+            _ => {
+                let (Some(of), Some(name)) = (
+                    node.child_by_field_name("expression"),
+                    node.child_by_field_name("name").and_then(name_leaf),
+                ) else {
+                    return;
+                };
+                (Some(of), name)
+            }
+        };
+        let member = text(name, self.source);
+        // `nameof(OnClick)` is text.
+        let named = parent
+            .parent()
+            .and_then(|list| list.parent())
+            .and_then(|call| call.child_by_field_name("function"))
+            .is_some_and(|function| text(function, self.source) == "nameof");
+        if named {
+            return;
+        }
+        let first = self.out.sites.len();
+        match of {
+            None => {
+                if self.local(member, name.start_byte()).is_some() {
+                    return;
+                }
+                let in_function = self.local_function(member, name.start_byte()).is_some();
+                let declared = self.owners().find_map(|(_, facts)| {
+                    if facts.values.contains_key(member) {
+                        Some(false)
+                    } else {
+                        facts.methods.contains_key(member).then_some(true)
+                    }
+                });
+                if in_function
+                    || declared == Some(true)
+                    || (declared.is_none() && only_a_method_fits)
+                {
+                    self.record_bare_call(name, None);
+                }
+            }
+            Some(of) => {
+                let owner = match self.meaning(of, 0) {
+                    Meaning::This => self.callable.scope.place.owners.last().cloned(),
+                    Meaning::Type(path) | Meaning::Value(Ty::Named { path, .. }) => Some(path),
+                    _ => None,
+                };
+                let facts = owner.and_then(|owner| self.facts.types.get(&owner));
+                let is_method = facts.is_some_and(|facts| facts.methods.contains_key(member));
+                let is_value = facts.is_some_and(|facts| facts.values.contains_key(member));
+                if is_method || (only_a_method_fits && !is_value) {
+                    self.record_member_call(of, name, None);
+                }
+            }
+        }
+        if self.out.sites.len() > first {
+            if let Some(site) = self.out.sites.get_mut(&name.start_byte()) {
+                site.kind = DispatchKind::MethodGroup;
+            }
+        }
     }
 
     fn record_call(&mut self, node: Node<'t>) {
@@ -2496,24 +2873,13 @@ impl<'t> Body<'_, 't, '_, '_> {
             }
             Meaning::Value(Ty::Array(_)) => receiver_type = Some("Array".to_string()),
             Meaning::Chain { base, fields } => base_and_field = Some((base, fields.join("."))),
-            Meaning::Unbound(names) => {
-                let from_namespace =
-                    names.len() > 1 && self.facts.namespace_roots.contains(&names[0]);
-                let open = self.open_owner().filter(|_| !from_namespace).cloned();
-                match open {
-                    Some(owner) => {
-                        base_and_field = Some((owner, format!("{UNPLACED}{}", names.join("."))));
-                    }
-                    None if names.len() == 1 => receiver_type = names.into_iter().next(),
-                    None => {
-                        let owner = self.callable.scope.place.owners.last();
-                        base_and_field = Some((
-                            owner.cloned().unwrap_or_default(),
-                            format!("{TYPE_PATH}{}", names.join(".")),
-                        ));
-                    }
+            Meaning::Unbound(names) => match self.placed(names) {
+                Some(Meaning::Type(path)) => receiver_type = Some(path),
+                Some(Meaning::Chain { base, fields }) => {
+                    base_and_field = Some((base, fields.join(".")));
                 }
-            }
+                _ => {}
+            },
             Meaning::Value(Ty::Unknown) | Meaning::Unknown => {}
         }
         self.push(Site {
@@ -2934,7 +3300,7 @@ mod tests {
                 "Run: ((Ink)name).Dry/0 -> Ink",
                 "Run: (name as Ink).Spill/0 -> Ink",
                 "Run: Fetch.It/0 -> Fetch",
-                "Run: got.Use/0 -> ?",
+                "Run: got.Use/0 -> App::Box.(:Fetch.It())",
                 "Run: reader.Source.Close/0 -> Reader.(Source)",
             ]
         );
@@ -3163,7 +3529,7 @@ class Box {
         );
         assert_eq!(
             sites(&analysis),
-            [": this.Measure/1 -> Box", ": _store.Count/0 -> Store"]
+            [": this.Measure/1 -> Box", "Size: _store.Count/0 -> Store"]
         );
     }
 
@@ -3214,11 +3580,147 @@ class Box {
                  // How full.\n\
                  int _level = 3;\n\
                  Action _go = () => {\n    Run();\n    };\n\
-                 public int Level { get { return _level; } set {\n    _level = value;\n    } }\n\
+                 public int Level { get { return _level; } set { ... } }\n\
                  public void Fill(int by)\n\
                  { ... }\n\
                  class Lid {\n    void Shut()\n    { ... }\n}\n\
              }"
         );
+    }
+
+    #[test]
+    fn a_member_with_code_is_a_function() {
+        let analysis = read(
+            "class Box {\n\
+                 int _size;\n\
+                 Lid _lid;\n\
+                 public int Plain { get; set; }\n\
+                 public int Size\n\
+                 {\n\
+                     get { return _size; }\n\
+                     set { Check(value); _lid.Shut(); }\n\
+                 }\n\
+                 public int Twice => Size * 2;\n\
+                 public string this[int at] { get { return _lid.Name(at); } }\n\
+                 public event Action Done { add { Check(1); } remove { } }\n\
+                 public static Box operator +(Box a, Box b) { a.Check(1); return a; }\n\
+                 public static implicit operator string(Box a) => a.ToText();\n\
+                 void Check(int n) { }\n\
+             }\n",
+        );
+        assert_eq!(
+            names(&analysis),
+            [
+                "Box::Size",
+                "Box::Twice",
+                "Box::this[]",
+                "Box::Done",
+                "Box::operator+",
+                "Box::operator string",
+                "Box::Check",
+            ]
+        );
+        let size = function(&analysis, "Box::Size");
+        assert_eq!((size.line_start, size.line_end), (5, 9));
+        assert_eq!(size.return_type, "int");
+        assert_eq!(
+            sites(&analysis),
+            [
+                "Size: this.Check/1 -> Box",
+                "Size: _lid.Shut/0 -> Lid",
+                "this[]: _lid.Name/1 -> Lid",
+                "Done: this.Check/1 -> Box",
+                "operator+: a.Check/1 -> Box",
+                "operator string: a.ToText/0 -> Box",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_handed_over_is_a_site_of_its_own_kind() {
+        let analysis = read(
+            "partial class Window : Form {\n\
+                 void Init(List<int> items) {\n\
+                     this.open.Click += new System.EventHandler(this.open_Click);\n\
+                     shut.Click += shut_Click;\n\
+                     items.ForEach(Print);\n\
+                     Action<int> later = Print;\n\
+                     Use(items, nameof(Print), other);\n\
+                     void Local() { }\n\
+                     Run(Local);\n\
+                 }\n\
+                 void Print(int n) { }\n\
+             }\n",
+        );
+        let handed: Vec<String> = analysis
+            .dispatch_sites
+            .iter()
+            .filter(|site| site.kind == DispatchKind::MethodGroup)
+            .map(|site| {
+                format!(
+                    "{} {} {}",
+                    site.line,
+                    site.member,
+                    site.receiver_type.as_deref().unwrap_or("?")
+                )
+            })
+            .collect();
+        assert_eq!(
+            handed,
+            [
+                "3 open_Click Window",
+                "4 shut_Click Window",
+                "5 Print Window",
+                "6 Print Window",
+                "9 Local Window::Init",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_receiver_other_files_type_keeps_the_way_there() {
+        let analysis = read(
+            "using App;\n\
+             class Plain {\n\
+                 async Task Run(Store store) {\n\
+                     var one = store.Load(1);\n\
+                     one.Save();\n\
+                     foreach (var each in store.All()) each.Buyer.Save();\n\
+                     var kept = await Cache.Open().Get(2);\n\
+                     kept[0].Save();\n\
+                 }\n\
+             }\n\
+             partial class Part {\n\
+                 void Run() { var one = Find(); one.Save(); var two = Current; two.Save(); }\n\
+             }\n",
+        );
+        let saves: Vec<String> = sites(&analysis)
+            .into_iter()
+            .filter(|site| site.contains(".Save"))
+            .collect();
+        assert_eq!(
+            saves,
+            [
+                "Run: one.Save/0 -> Store.(Load())",
+                "Run: each.Buyer.Save/0 -> Store.(All().[].Buyer)",
+                "Run: kept[0].Save/0 -> Plain.(:Cache.Open().Get().await.[i])",
+                "Run: one.Save/0 -> Part.(Find())",
+                "Run: two.Save/0 -> Part.(?Current)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_is_walked_through_the_types_rows_give() {
+        let mut walk = Walk::from_type("Store");
+        walk.follow(["Task<IDictionary<string, Shop.Order[]>?>"]);
+        for step in ["await", "[i]", "[]"] {
+            assert!(!Walk::is_member(step));
+            walk.within(step);
+        }
+        assert_eq!(walk.path(), Some("Shop::Order"));
+        // Two declarations that disagree say nothing.
+        walk.follow(["Order", "Customer"]);
+        assert_eq!(walk.path(), None);
     }
 }

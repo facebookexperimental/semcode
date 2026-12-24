@@ -82,7 +82,7 @@ pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
 pub const EXTRACTION_REVISION_PYTHON: u32 = 22;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
-pub const EXTRACTION_REVISION_CSHARP: u32 = 0;
+pub const EXTRACTION_REVISION_CSHARP: u32 = 1;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
 /// (`header_language`). A bump re-reads headers and nothing else.

@@ -1585,6 +1585,8 @@ pub async fn show_callers_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     let search_msg = format!("Finding all functions that call: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
@@ -1914,9 +1916,52 @@ pub async fn show_callers_to_writer_in(
             if !note.is_empty() {
                 writeln!(writer, "{}", note.bright_black())?;
             }
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
     }
 
+    Ok(())
+}
+
+/// Whether the site names the method without calling it.
+pub fn is_handover(caller: &crate::database::resolution::IndirectCaller) -> bool {
+    caller.site_kind == crate::types::DispatchKind::MethodGroup.as_str()
+}
+
+/// The places that hand a C# method over as a value. They are not calls, and
+/// for an event handler they are all there is: what raises the event is
+/// often a library.
+pub fn write_csharp_handovers(
+    places: &[&&crate::database::resolution::IndirectCaller],
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "{} place{} it over as a value, as an event handler or an argument, to be called later:",
+        places.len(),
+        if places.len() == 1 {
+            " hands"
+        } else {
+            "s hand"
+        }
+    )?;
+    for (i, place) in places.iter().enumerate() {
+        let inside = if place.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            place.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {}. {inside} at {}:{}",
+            i + 1,
+            place.site_file,
+            place.site_line
+        )?;
+    }
     Ok(())
 }
 
@@ -1945,6 +1990,14 @@ pub async fn write_untyped_csharp_callers(
     git_sha: &str,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    if let Some(owner) = db.csharp_owner_of_data(name, git_sha).await? {
+        writeln!(
+            writer,
+            "\nNote: '{}' is a field, property or event of {owner}. Where it is read, set or \
+             raised is not recorded; search the source text for it.",
+            crate::types::split_callee_edge(name).0
+        )?;
+    }
     let sites = db.find_untyped_csharp_calls(name, git_sha).await?;
     let Some(first) = sites.first() else {
         return Ok(());
@@ -1952,7 +2005,7 @@ pub async fn write_untyped_csharp_callers(
     writeln!(
         writer,
         "\nNot decided: {} C# call{} of a member named '{}' on a receiver whose type the \
-         source does not state, which may or may not be this one:",
+         source does not state or tie to it, which may or may not be this one:",
         sites.len(),
         if sites.len() == 1 { "" } else { "s" },
         first.member
@@ -1965,10 +2018,14 @@ pub async fn write_untyped_csharp_callers(
         };
         writeln!(
             writer,
-            "  {inside} at {}:{} ({})",
+            "  {inside} at {}:{} ({}{})",
             site.file_path,
             site.line,
-            csharp_call_text(site)
+            csharp_call_text(site),
+            match &site.receiver_type {
+                Some(ty) => format!(" on {ty}"),
+                None => String::new(),
+            }
         )?;
     }
     if sites.len() > LEFT_OUT_SHOWN {
@@ -2159,6 +2216,10 @@ fn show_indirect_callers(
             }
         }
     }
+
+    let (handed_over, typed): (Vec<_>, Vec<_>) =
+        typed.into_iter().partition(|caller| is_handover(caller));
+    write_csharp_handovers(&handed_over, writer)?;
 
     if !typed.is_empty() {
         writeln!(writer, "{} call sites call it directly:", typed.len())?;
@@ -2718,7 +2779,8 @@ async fn write_callees_per_definition(
         for site in through_members {
             writeln!(
                 writer,
-                "    {}->{} (line {}) reaches {}",
+                "    {}{}->{} (line {}) reaches {}",
+                if site.handed_over { "hands over " } else { "" },
                 site.receiver_expr.bright_black(),
                 site.member.cyan(),
                 site.line,
@@ -2863,6 +2925,8 @@ pub async fn show_callees_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     let search_msg = format!("Finding all functions called by: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
@@ -3005,8 +3069,9 @@ pub async fn show_callees_to_writer_in(
                     let where_ = format!("{}:{}", site.file_path, site.line);
                     writeln!(
                         writer,
-                        "{} {}->{} ({})",
+                        "{} {}{}->{} ({})",
                         name.cyan(),
+                        if site.handed_over { "hands over " } else { "" },
                         site.receiver_expr.bright_black(),
                         site.member.cyan(),
                         where_.bright_black()

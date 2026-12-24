@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What the C# types of a tree say about a name written in one of its files.
+//! What the C# types of a tree say about a name written in one of its files,
+//! and which definitions a call then reaches.
 
-use crate::csharp::{declared_path, TYPE_PATH, UNPLACED};
-use crate::types::{qualified_name, DispatchSite, TypeInfo};
-use std::collections::HashMap;
+use crate::csharp::{declared_path, is_plain_name, Walk, CALL_MARK, TYPE_PATH, UNPLACED};
+use crate::types::{
+    qualified_name, qualifier_matches_path, split_callee_edge, DispatchSite, FunctionInfo, TypeInfo,
+};
+use std::collections::{BTreeSet, HashMap};
 
 /// The C# types of one revision, by the names their files give them.
 #[derive(Debug, Default)]
@@ -12,6 +15,8 @@ pub(crate) struct Types {
     by_name: HashMap<String, Vec<Declared>>,
     /// The types a file declares.
     by_file: HashMap<String, Vec<String>>,
+    /// By name, the owner of each method read so far and what it returns.
+    methods: HashMap<String, Vec<(String, String)>>,
 }
 
 /// A type: the parts of a partial one are one type.
@@ -125,18 +130,21 @@ impl Types {
 
         // Where the walk starts, and how many steps that took.
         let (from, taken) = match self.find(base, scopes).as_slice() {
-            [only] if named.is_none() || only.member(names[0]).next().is_some() => (*only, 0),
+            [only] if named.is_none() || !self.member(only, names[0]).is_empty() => (*only, 0),
             _ if named.is_none() => return None,
             _ => {
                 let scopes = [base.to_string()];
-                let longest = (1..=names.len())
+                let plain = names.iter().take_while(|name| is_plain_name(name)).count();
+                let longest = (1..=plain)
                     .rev()
                     .map(|taken| (self.find(&names[..taken].join("::"), &scopes), taken))
                     .find(|(types, _)| !types.is_empty());
                 match longest {
                     Some((types, taken)) if types.len() == 1 => (types[0], taken),
                     // A type of a library: no part of it is in the tree.
-                    None if steps.starts_with(TYPE_PATH) => return Some(names.join("::")),
+                    None if steps.starts_with(TYPE_PATH) && plain == names.len() => {
+                        return Some(names.join("::"));
+                    }
                     _ => return None,
                 }
             }
@@ -144,33 +152,198 @@ impl Types {
         self.walk(from, &names[taken..])
     }
 
+    /// Follow the steps from a type: each is a member of the type reached, or
+    /// a step within it, to what it holds or to what awaiting it yields.
     fn walk(&self, from: &Declared, steps: &[&str]) -> Option<String> {
-        let Some((step, rest)) = steps.split_first() else {
-            return Some(from.path.clone());
-        };
-        let mut declared = from.member(step).map(declared_path);
-        let next = declared.next()??;
-        // The parts of a partial class under `#if` arms may disagree.
-        if declared.any(|other| other.as_deref() != Some(next.as_str())) {
-            return None;
+        let mut walk = Walk::from_type(&from.path);
+        let mut scopes = [from.path.clone()];
+        for step in steps {
+            if !Walk::is_member(step) {
+                walk.within(step);
+                continue;
+            }
+            let found = self.find(walk.path()?, &scopes);
+            let [container] = found.as_slice() else {
+                return None;
+            };
+            walk.follow(self.member(container, step));
+            scopes = [container.path.clone()];
         }
-        let scopes = [from.path.clone()];
-        match self.find(&next, &scopes).as_slice() {
-            [only] => self.walk(only, rest),
-            [] if rest.is_empty() => Some(next),
-            _ => None,
+        self.place(walk.path()?, &scopes)
+    }
+
+    /// What each declaration of a member of a type says its type is, or for
+    /// a method, `Load()`, what it says it returns.
+    fn member<'a>(&'a self, of: &'a Declared, step: &str) -> Vec<&'a str> {
+        match step.strip_suffix(CALL_MARK) {
+            Some(method) => self
+                .methods
+                .get(method)
+                .into_iter()
+                .flatten()
+                .filter(|(owner, _)| *owner == of.path)
+                .map(|(_, returns)| returns.as_str())
+                .collect(),
+            None => of
+                .members
+                .iter()
+                .filter(|(member, _)| member == step)
+                .map(|(_, type_name)| type_name.as_str())
+                .collect(),
         }
+    }
+
+    /// The methods whose return types the receivers of these sites need.
+    pub(crate) fn methods_called_by(&self, sites: &[DispatchSite]) -> Vec<String> {
+        let called: BTreeSet<&str> = sites
+            .iter()
+            .filter(|site| site.receiver_type.is_none() && site.file_path.ends_with(".cs"))
+            .filter_map(|site| site.receiver_field.as_deref())
+            .flat_map(|steps| steps.trim_start_matches([UNPLACED, TYPE_PATH]).split('.'))
+            .filter_map(|step| step.strip_suffix(CALL_MARK))
+            .collect();
+        called.into_iter().map(str::to_string).collect()
+    }
+
+    pub(crate) fn add_methods(&mut self, rows: Vec<FunctionInfo>) {
+        for row in rows {
+            let Some(owner) = row.qualifier.filter(|_| row.file_path.ends_with(".cs")) else {
+                continue;
+            };
+            self.methods
+                .entry(row.name)
+                .or_default()
+                .push((owner, row.return_type));
+        }
+    }
+
+    /// The full path of the type that has a field or a property, for a name
+    /// with an owner.
+    pub(crate) fn owner_of_data(&self, name: &str) -> Option<&str> {
+        let (member, owner) = split_callee_edge(name);
+        self.find(owner?, &[])
+            .into_iter()
+            .find(|ty| ty.members.iter().any(|(field, _)| field == member))
+            .map(|ty| ty.path.as_str())
+    }
+
+    pub(crate) fn has(&self, path: &str) -> bool {
+        !self.find(path, &[]).is_empty()
     }
 }
 
-impl Declared {
-    /// What each declaration of a member says its type is.
-    fn member<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
-        self.members
+/// The definitions among `asked` that a call on `receiver` reaches. `named`
+/// holds every row of the member's name.
+///
+/// A method of the receiver's own type comes first. Where the type has none
+/// of that name, an extension method of the type may be meant.
+pub(crate) fn reached<'a>(
+    site: &DispatchSite,
+    receiver: &str,
+    asked: &'a [FunctionInfo],
+    named: &[FunctionInfo],
+) -> Vec<&'a FunctionInfo> {
+    let owned = |method: &FunctionInfo| {
+        method
+            .qualifier
+            .as_deref()
+            .is_some_and(|owner| qualifier_matches_path(owner, receiver))
+    };
+    let mut found: Vec<&FunctionInfo> = asked.iter().filter(|method| owned(method)).collect();
+    if found.is_empty() && !named.iter().any(owned) {
+        found = asked
             .iter()
-            .filter(move |(member, _)| member == name)
-            .map(|(_, type_name)| type_name.as_str())
+            .filter(|method| extends(method, receiver))
+            .collect();
     }
+    prefer_fitting(found, site.arity)
+}
+
+/// The overloads that take the arguments of a call, or all of them where
+/// none does and the count therefore says nothing.
+fn prefer_fitting(mut methods: Vec<&FunctionInfo>, given: Option<u32>) -> Vec<&FunctionInfo> {
+    if methods.iter().any(|method| takes(method, given)) {
+        methods.retain(|method| takes(method, given));
+    }
+    // `F(1)` is `F(int)` and not `F(int, int = 0)`.
+    if let Some(given) = given {
+        let exact = |method: &&FunctionInfo| method.parameters.len() == given as usize;
+        if methods.iter().any(exact) {
+            methods.retain(exact);
+        }
+    }
+    methods
+}
+
+/// Whether a method extends this type, named by any suffix of its path.
+fn extends(method: &FunctionInfo, receiver: &str) -> bool {
+    extended_type(method).flatten().is_some_and(|extended| {
+        qualifier_matches_path(&extended, receiver) || qualifier_matches_path(receiver, &extended)
+    })
+}
+
+/// Whether a call on this type could be one of the extension methods in
+/// `asked`, though nothing here says so: no method of the name belongs to
+/// the type or extends it.
+pub(crate) fn may_extend(receiver: &str, asked: &[FunctionInfo], named: &[FunctionInfo]) -> bool {
+    asked.iter().any(|method| extended_type(method).is_some())
+        && !named.iter().any(|method| {
+            method
+                .qualifier
+                .as_deref()
+                .is_some_and(|owner| qualifier_matches_path(owner, receiver))
+                || extends(method, receiver)
+        })
+}
+
+/// Whether a method takes this many arguments. `int page = 0` may be left
+/// out, `params` takes any number, and an extension method called on what it
+/// extends is given one less than it declares. No count fits every method.
+fn takes(method: &FunctionInfo, arguments: Option<u32>) -> bool {
+    let Some(given) = arguments.map(|given| given as usize) else {
+        return true;
+    };
+    let declared = &method.parameters;
+    let any_number = declared
+        .last()
+        .is_some_and(|last| last.type_name.starts_with("params "));
+    let needed = declared
+        .iter()
+        .filter(|parameter| {
+            !parameter.type_name.contains(" = ") && !parameter.type_name.starts_with("params ")
+        })
+        .count();
+    let fits = |given: usize| needed <= given && (any_number || given <= declared.len());
+    fits(given) || (is_extension(method) && fits(given + 1))
+}
+
+fn is_extension(method: &FunctionInfo) -> bool {
+    method
+        .parameters
+        .first()
+        .is_some_and(|first| first.type_name.starts_with("this "))
+}
+
+/// The type an extension method can be called on: `Some(None)` where that is
+/// no single named type, as for `this T value` or `this byte[] data`.
+fn extended_type(method: &FunctionInfo) -> Option<Option<String>> {
+    if !method.file_path.ends_with(".cs") || !is_extension(method) {
+        return None;
+    }
+    let mut text = method.parameters[0].type_name.as_str();
+    while let Some(rest) = ["this ", "ref ", "in ", "readonly ", "scoped "]
+        .iter()
+        .find_map(|word| text.strip_prefix(word))
+    {
+        text = rest;
+    }
+    // A type parameter is told by the convention every C# style guide states.
+    Some(declared_path(text).filter(|path| path != "T" && !is_type_parameter_name(path)))
+}
+
+fn is_type_parameter_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next() == Some('T') && chars.next().is_some_and(char::is_uppercase)
 }
 
 #[cfg(test)]
@@ -264,6 +437,56 @@ mod tests {
                 (9, host),
                 // `Library` may be a member of a base that is not here.
                 (10, None),
+            ]
+        );
+    }
+    fn methods(source: &str) -> Vec<FunctionInfo> {
+        crate::TreeSitterAnalyzer::new()
+            .unwrap()
+            .analyze_source_with_metadata(source, std::path::Path::new("a.cs"), "hash", None)
+            .unwrap()
+            .functions
+    }
+
+    #[test]
+    fn a_count_of_arguments_fits_defaults_params_and_extensions() {
+        let rows = methods(
+            "static class Box {\n\
+                 static void F(int a, int b = 0, string c = \"x\") { }\n\
+                 static void G(int a, params int[] rest) { }\n\
+                 static void H(this Box box, int a) { }\n\
+             }\n",
+        );
+        let fits = |name: &str| -> Vec<u32> {
+            let method = rows.iter().find(|row| row.name == name).unwrap();
+            (0..5).filter(|&given| takes(method, Some(given))).collect()
+        };
+        assert_eq!(fits("F"), [1, 2, 3]);
+        assert_eq!(fits("G"), [1, 2, 3, 4]);
+        assert_eq!(fits("H"), [1, 2]);
+    }
+
+    #[test]
+    fn an_extension_method_names_what_it_extends() {
+        let rows = methods(
+            "static class Box {\n\
+                 static void A(this IList<Order> a) { }\n\
+                 static void B<T>(this T a) { }\n\
+                 static void C(this ref Shop.Size a) { }\n\
+                 static void D(Order a) { }\n\
+             }\n",
+        );
+        let extended: Vec<Option<Option<String>>> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|name| extended_type(rows.iter().find(|row| row.name == *name).unwrap()))
+            .collect();
+        assert_eq!(
+            extended,
+            [
+                Some(Some("IList".to_string())),
+                Some(None),
+                Some(Some("Shop::Size".to_string())),
+                None,
             ]
         );
     }

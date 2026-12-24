@@ -1776,6 +1776,7 @@ impl DatabaseManager {
                         targets,
                         lsm_kind: Some(site.kind),
                         typed_method: false,
+                        handed_over: false,
                     });
                     continue;
                 }
@@ -1872,6 +1873,7 @@ impl DatabaseManager {
                     targets,
                     lsm_kind: None,
                     typed_method,
+                    handed_over: site.kind == crate::types::DispatchKind::MethodGroup,
                 });
             }
 
@@ -2638,18 +2640,22 @@ impl DatabaseManager {
             // Compare each override against the overload the call would
             // statically reach: pick that reference from the definitions
             // the query is not about.
-            let matching: Vec<_> = Self::prefer_overload(
-                addressed
-                    .iter()
-                    .filter(|func| {
-                        func.qualifier.as_deref().is_some_and(|qualifier| {
-                            crate::types::qualifier_matches_path(qualifier, receiver_type)
+            let matching: Vec<_> = if site.file_path.ends_with(".cs") {
+                super::csharp::reached(site, receiver_type, &addressed, &named)
+            } else {
+                Self::prefer_overload(
+                    addressed
+                        .iter()
+                        .filter(|func| {
+                            func.qualifier.as_deref().is_some_and(|qualifier| {
+                                crate::types::qualifier_matches_path(qualifier, receiver_type)
+                            })
                         })
-                    })
-                    .collect(),
-                site.arity,
-                site.arg_types.as_deref(),
-            );
+                        .collect(),
+                    site.arity,
+                    site.arg_types.as_deref(),
+                )
+            };
             // A file-scope Python row proves its receiver at index
             // time, but the receiver may name a module and a class
             // sharing one dotted path (`pkg.K` is both module
@@ -3157,7 +3163,13 @@ impl DatabaseManager {
             std::collections::HashMap::new();
 
         if sites.iter().any(|site| site.file_path.ends_with(".cs")) {
-            let types = self.csharp_types(manifest).await?;
+            let mut types = self.csharp_types(manifest).await?;
+            let called = types.methods_called_by(sites);
+            types.add_methods(crate::database::resolution::at_revision(
+                self.function_store.signatures_by_names(&called).await?,
+                manifest,
+                |f| (f.file_path.as_str(), f.git_file_hash.as_str()),
+            ));
             for site in sites.iter_mut() {
                 if site.file_path.ends_with(".cs") {
                     site.receiver_type = types.receiver(site);
@@ -3222,6 +3234,10 @@ impl DatabaseManager {
     /// this index can read, so the call is in no caller list. It may well be
     /// a call of the method asked about: an answer that leaves it out has to
     /// say so.
+    ///
+    /// An extension method is called on whatever converts to the type it
+    /// extends. A call on a type the index holds no such method for may
+    /// therefore be one of it too.
     pub async fn find_untyped_csharp_calls(
         &self,
         target: &str,
@@ -3236,11 +3252,56 @@ impl DatabaseManager {
         );
         sites.retain(|site| site.file_path.ends_with(".cs") && site.member == member);
         self.type_chained_receivers(&mut sites, &manifest).await?;
-        sites.retain(|site| site.receiver_type.is_none());
+        if sites.is_empty() {
+            return Ok(sites);
+        }
+        let named = self.find_all_functions_git_aware(member, git_sha).await?;
+        let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
+        sites.retain(|site| match site.receiver_type.as_deref() {
+            None => true,
+            Some(receiver) => super::csharp::may_extend(receiver, &addressed, &named),
+        });
         sites.sort_by(|a, b| {
             (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))
         });
         Ok(sites)
+    }
+
+    /// The `::` spelling of a C# name asked for with dots, `Window.OnOpen`,
+    /// where the index holds nothing under the name as it was asked.
+    pub async fn csharp_spelling(&self, name: &str, git_sha: &str) -> Result<Option<String>> {
+        let is_path = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '~');
+        if !name.contains('.') || !name.chars().all(is_path) {
+            return Ok(None);
+        }
+        let spelled = name.replace('.', "::");
+        if crate::types::split_callee_edge(&spelled).1.is_none()
+            || !self
+                .find_all_functions_git_aware(name, git_sha)
+                .await?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let known = self
+            .find_all_functions_git_aware(&spelled, git_sha)
+            .await?
+            .iter()
+            .any(|function| function.file_path.ends_with(".cs"))
+            || self.csharp_types(&manifest).await?.has(&spelled);
+        Ok(known.then_some(spelled))
+    }
+
+    /// The type that has a field or a property of this name, for a C# name
+    /// with an owner.
+    pub async fn csharp_owner_of_data(&self, name: &str, git_sha: &str) -> Result<Option<String>> {
+        if crate::types::split_callee_edge(name).1.is_none() {
+            return Ok(None);
+        }
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let types = self.csharp_types(&manifest).await?;
+        Ok(types.owner_of_data(name).map(str::to_string))
     }
 
     /// Calls written in a C# function that reach no definition in the index:

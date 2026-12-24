@@ -1590,6 +1590,9 @@ pub struct ResolvedDispatch {
     /// targets are qualified definitions. The calls surface lists only
     /// these rows; the chain surfaces list every row alike.
     pub typed_method: bool,
+    /// The member is named here and not called: a C# method group, which
+    /// whoever receives it calls.
+    pub handed_over: bool,
 }
 
 /// The member recorded for a call through, or an installation into, an
@@ -1641,6 +1644,9 @@ pub enum DispatchKind {
     /// `call_void_hook(hook, ...)`: dispatches to every implementation
     /// installed in the hook slot; every implementation runs.
     LsmHookVoid,
+    /// A C# method named without being called: `button.Click += OnClick`,
+    /// `items.ForEach(Print)`. Whoever is handed it calls it.
+    MethodGroup,
 }
 
 impl DispatchKind {
@@ -1657,6 +1663,7 @@ impl DispatchKind {
             DispatchKind::StaticCall => "static_call",
             DispatchKind::LsmHookInt => "lsm_hook_int",
             DispatchKind::LsmHookVoid => "lsm_hook_void",
+            DispatchKind::MethodGroup => "method_group",
         }
     }
 
@@ -1676,6 +1683,7 @@ impl DispatchKind {
             "static_call" => Some(DispatchKind::StaticCall),
             "lsm_hook_int" => Some(DispatchKind::LsmHookInt),
             "lsm_hook_void" => Some(DispatchKind::LsmHookVoid),
+            "method_group" => Some(DispatchKind::MethodGroup),
             _ => None,
         }
     }
