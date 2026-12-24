@@ -163,6 +163,12 @@ fn write_fixture(repo: &Path) {
          void Lid::open(Latch &latch)\n\
          {\n\
          \tlatch.lift();\n\
+         }\n\
+         namespace car {\n\
+         struct Key { int cut; };\n\
+         }\n\
+         namespace house {\n\
+         struct Key { int teeth; };\n\
          }\n",
     )
     .unwrap();
@@ -701,4 +707,31 @@ async fn calls_of_a_qualified_method_lists_its_own_dispatches() {
         .await
         .unwrap();
     assert_eq!(resolved["open"].len(), 2, "{resolved:?}");
+}
+
+#[tokio::test]
+async fn a_type_is_found_by_its_owner_and_name() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    for (name, members) in [
+        ("Key", vec!["cut", "teeth"]),
+        ("car::Key", vec!["cut"]),
+        ("house::Key", vec!["teeth"]),
+        ("boat::Key", vec![]),
+    ] {
+        let types = db.find_types_git_aware(name, &git_sha).await.unwrap();
+        let found: Vec<&str> = types
+            .iter()
+            .flat_map(|ty| &ty.members)
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(found, members, "{name}");
+    }
+
+    let mut out = Vec::new();
+    semcode::search::query_type_or_typedef_to_writer(&db, "car::Key", &git_sha, &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("car::Key"), "{text}");
 }

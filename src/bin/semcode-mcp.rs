@@ -295,7 +295,7 @@ async fn mcp_query_type_or_typedef(
     for type_info in type_results {
         result.push_str(&format!(
             "Type: {} (git SHA: {})\nFile: {}:{}\nKind: {}\n\nDefinition:\n{}\n\n",
-            type_info.name,
+            semcode::qualified_name(&type_info.name, type_info.qualifier.as_deref()),
             git_sha,
             type_info.file_path,
             type_info.line_start,

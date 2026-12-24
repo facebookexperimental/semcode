@@ -4687,7 +4687,20 @@ impl DatabaseManager {
     }
 
     /// Find all type definitions with an exact name at a specific git commit.
+    /// A name with an owner, `ui::Window`, selects among the types called
+    /// `Window` those whose owner ends in the path.
     pub async fn find_types_git_aware(&self, name: &str, git_sha: &str) -> Result<Vec<TypeInfo>> {
+        if let (leaf, Some(owner)) = crate::types::split_callee_edge(name) {
+            let mut owned = Box::pin(self.find_types_git_aware(leaf, git_sha)).await?;
+            owned.retain(|ty| {
+                ty.qualifier
+                    .as_deref()
+                    .is_some_and(|qualifier| crate::types::qualifier_matches_path(qualifier, owner))
+            });
+            if !owned.is_empty() {
+                return Ok(owned);
+            }
+        }
         let Some(files) = self.type_files(name, git_sha).await? else {
             return self
                 .types_not_at_revision(name, git_sha, Absent::PathsNotInTree)
