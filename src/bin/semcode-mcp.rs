@@ -487,6 +487,11 @@ async fn mcp_show_callers(
     // Write the header message
     writeln!(buffer, "Finding all functions that call: {function_name}")?;
 
+    // Read first: a method called only through receivers has callers, and the
+    // direct section must not say otherwise above the section listing them.
+    let indirect = db.find_indirect_callers(function_name, git_sha).await?;
+    let called_through_receivers = indirect.iter().any(|caller| caller.is_confident());
+
     // Find function or macro - both are stored in the functions table
     // Macros are distinguished by having an empty return_type
     let resolution = db
@@ -512,7 +517,9 @@ async fn mcp_show_callers(
             let callers = db
                 .get_function_callers_in(function_name, git_sha, subject_context)
                 .await?;
-            if callers.is_empty() {
+            if callers.is_empty() && called_through_receivers {
+                // Listed below, each with its call site.
+            } else if callers.is_empty() {
                 // A zero that a filter produced is not the same answer as a
                 // zero the tree holds, and the reader cannot tell them apart
                 // unless the line says which build it counted.
@@ -600,7 +607,7 @@ async fn mcp_show_callers(
         }
     }
 
-    write_indirect_callers(db, function_name, git_sha, &mut buffer).await?;
+    write_indirect_callers(&indirect, &mut buffer)?;
 
     // Same macro-via edges as the REPL callers path.
     semcode::callchain::write_via_callers(db, function_name, git_sha, pin, &mut buffer).await?;
@@ -611,15 +618,12 @@ async fn mcp_show_callers(
 /// Callers that reach the function through a function pointer, with the
 /// evidence for each. A consumer that only reads the text still sees them;
 /// one that parses it can tell them from direct callers by the section.
-async fn write_indirect_callers(
-    db: &DatabaseManager,
-    function_name: &str,
-    git_sha: &str,
+fn write_indirect_callers(
+    indirect: &[semcode::IndirectCaller],
     buffer: &mut Vec<u8>,
 ) -> Result<()> {
     use semcode::{Evidence, IndirectCaller};
 
-    let indirect = db.find_indirect_callers(function_name, git_sha).await?;
     if indirect.is_empty() {
         return Ok(());
     }
@@ -8945,5 +8949,67 @@ mod tests {
         assert!(text.contains("Via Macros"), "{text}");
         assert!(text.contains("via WRAP"), "{text}");
         assert!(text.contains("c1"), "{text}");
+    }
+
+    /// A method called only through a receiver has callers: the answer must
+    /// not open by saying that nothing calls it.
+    #[tokio::test]
+    async fn mcp_callers_of_a_method_do_not_open_with_a_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Semcode Test")
+                .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
+                .env("GIT_COMMITTER_NAME", "Semcode Test")
+                .env("GIT_COMMITTER_EMAIL", "semcode@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            repo.join("door.cpp"),
+            "struct Door {\n\tvoid open() {}\n\tvoid shut() {}\n};\n\
+             void enter()\n{\n\tDoor d;\n\td.open();\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let sha = semcode::git::get_git_sha(repo).unwrap().unwrap();
+        let db = std::sync::Arc::new(
+            DatabaseManager::new(
+                repo.join(".semcode.db").to_str().unwrap(),
+                repo.to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        db.create_tables().await.unwrap();
+        semcode::git_range::process_git_tree(
+            repo,
+            &sha,
+            &["cpp".to_string()],
+            db.clone(),
+            false,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+        let text = mcp_show_callers(&db, "open", &sha, Context::Any)
+            .await
+            .unwrap();
+        assert!(text.contains("enter at door.cpp:8"), "{text}");
+        assert!(!text.contains("No functions call"), "{text}");
+
+        let text = mcp_show_callers(&db, "shut", &sha, Context::Any)
+            .await
+            .unwrap();
+        assert!(text.contains("No functions call"), "{text}");
     }
 }
