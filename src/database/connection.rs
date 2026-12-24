@@ -1662,6 +1662,36 @@ impl DatabaseManager {
         self.argument_function_store.find_by_target(target).await
     }
 
+    /// The dispatch sites written in a function, at a revision.
+    ///
+    /// A site records the bare name of the function it is in. `Box::open`
+    /// therefore reads the sites filed under `open` and keeps those inside
+    /// the definitions the owner addresses; asking for the qualified name
+    /// itself finds none, which reads as a function that calls nothing.
+    async fn dispatch_sites_in(
+        &self,
+        caller: &str,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let (bare_name, owner) = crate::types::split_callee_edge(caller);
+        let mut sites = crate::database::resolution::at_revision(
+            self.dispatch_site_store.find_by_caller(bare_name).await?,
+            manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        if owner.is_some() && !sites.is_empty() {
+            let definitions = self.find_all_functions_git_aware(caller, git_sha).await?;
+            sites.retain(|site| {
+                definitions.iter().any(|definition| {
+                    definition.file_path == site.file_path
+                        && (definition.line_start..=definition.line_end).contains(&site.line)
+                })
+            });
+        }
+        Ok(sites)
+    }
+
     /// Everything installed in one member of one type, at a revision.
     /// What each dispatch inside these functions can reach.
     ///
@@ -1687,11 +1717,7 @@ impl DatabaseManager {
             std::collections::HashMap::new();
 
         for caller in callers {
-            let mut sites = at_revision(
-                self.dispatch_site_store.find_by_caller(caller).await?,
-                &manifest,
-                |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
-            );
+            let mut sites = self.dispatch_sites_in(caller, git_sha, &manifest).await?;
             if sites.is_empty() {
                 continue;
             }

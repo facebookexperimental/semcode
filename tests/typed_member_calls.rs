@@ -143,6 +143,31 @@ fn write_fixture(repo: &Path) {
     .unwrap();
 
     std::fs::write(
+        repo.join("door.cpp"),
+        "struct Hinge {\n\
+         \tvoid turn() {}\n\
+         };\n\
+         struct Latch {\n\
+         \tvoid lift() {}\n\
+         };\n\
+         struct Door {\n\
+         \tvoid open(Hinge &hinge);\n\
+         };\n\
+         struct Lid {\n\
+         \tvoid open(Latch &latch);\n\
+         };\n\
+         void Door::open(Hinge &hinge)\n\
+         {\n\
+         \thinge.turn();\n\
+         }\n\
+         void Lid::open(Latch &latch)\n\
+         {\n\
+         \tlatch.lift();\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
         repo.join("shapes.rs"),
         "pub trait Tr {\n\
          \tfn tm(&self) -> i32;\n\
@@ -644,4 +669,28 @@ async fn calls_of_an_untyped_only_caller_lists_no_dispatches() {
     let text = forward_text(&db, "auto_user", &git_sha).await;
     assert!(text.contains("make_nav"), "{text}");
     assert!(!text.contains("Dispatches"), "{text}");
+}
+
+#[tokio::test]
+async fn calls_of_a_qualified_method_lists_its_own_dispatches() {
+    let (_dir, db, git_sha) = index_fixture().await;
+
+    // Two owners define `open`, each through another part. Asked about one,
+    // the answer is what that body calls: not nothing, and not the other's.
+    for (name, reached, other) in [
+        ("Door::open", "Hinge::turn", "Latch::lift"),
+        ("Lid::open", "Latch::lift", "Hinge::turn"),
+    ] {
+        let text = forward_text(&db, name, &git_sha).await;
+        assert!(text.contains(reached), "{name}: {text}");
+        assert!(!text.contains(other), "{name}: {text}");
+        assert!(!text.contains("doesn't call any other"), "{name}: {text}");
+    }
+
+    // The bare name is about every `open`, as before.
+    let resolved = db
+        .resolve_dispatches_in(&["open".to_string()], &git_sha)
+        .await
+        .unwrap();
+    assert_eq!(resolved["open"].len(), 2, "{resolved:?}");
 }
