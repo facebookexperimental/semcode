@@ -636,21 +636,7 @@ impl SearchManager {
                 // Resolve definition hash to actual content
                 let definition = self.resolve_definition(definition_hash_array, i).await?;
 
-                // Extract underlying type from definition field
-                let (underlying_type, actual_definition) =
-                    if definition.starts_with("// Underlying type: ") {
-                        if let Some(newline_pos) = definition.find('\n') {
-                            let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                            let actual_def = &definition[newline_pos + 1..];
-                            (underlying_line.to_string(), actual_def.to_string())
-                        } else {
-                            // Fallback if format is unexpected
-                            ("unknown".to_string(), definition.to_string())
-                        }
-                    } else {
-                        // No underlying type info embedded, use definition as-is
-                        ("unknown".to_string(), definition.to_string())
-                    };
+                let (underlying_type, actual_definition) = super::types::decode_typedef(definition);
 
                 typedefs.push(TypedefInfo {
                     name: name_array.value(i).to_string(),
@@ -717,21 +703,8 @@ impl SearchManager {
                     // Resolve definition hash to actual content
                     let definition = self.resolve_definition(definition_hash_array, i).await?;
 
-                    // Extract underlying type from definition field
                     let (underlying_type, actual_definition) =
-                        if definition.starts_with("// Underlying type: ") {
-                            if let Some(newline_pos) = definition.find('\n') {
-                                let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                                let actual_def = &definition[newline_pos + 1..];
-                                (underlying_line.to_string(), actual_def.to_string())
-                            } else {
-                                // Fallback if format is unexpected
-                                ("unknown".to_string(), definition.to_string())
-                            }
-                        } else {
-                            // No underlying type info embedded, use definition as-is
-                            ("unknown".to_string(), definition.to_string())
-                        };
+                        super::types::decode_typedef(definition);
 
                     typedefs.push(TypedefInfo {
                         name: name_array.value(i).to_string(),
@@ -1017,21 +990,7 @@ impl SearchManager {
                 // Resolve definition hash to actual content
                 let definition = self.resolve_definition(definition_hash_array, i).await?;
 
-                // Extract underlying type from definition field
-                let (underlying_type, actual_definition) =
-                    if definition.starts_with("// Underlying type: ") {
-                        if let Some(newline_pos) = definition.find('\n') {
-                            let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                            let actual_def = &definition[newline_pos + 1..];
-                            (underlying_line.to_string(), actual_def.to_string())
-                        } else {
-                            // Fallback if format is unexpected
-                            ("unknown".to_string(), definition.to_string())
-                        }
-                    } else {
-                        // No underlying type info embedded, use definition as-is
-                        ("unknown".to_string(), definition.to_string())
-                    };
+                let (underlying_type, actual_definition) = super::types::decode_typedef(definition);
 
                 typedefs.push(TypedefInfo {
                     name: name_array.value(i).to_string(),
