@@ -1969,3 +1969,34 @@ async fn uninvoked_macro_caller_drops_on_cut() {
     assert!(!text.contains("MCALL"), "cut lists uninvoked macro: {text}");
     assert!(text.contains("truncated:"), "cut renders unmarked: {text}");
 }
+
+/// An edited file with a non-UTF-8 byte is still read as dirty text: the
+/// overlay decodes it lossily, so the macro-via readers must too, or the
+/// file's handover sites vanish along with its committed rows.
+#[tokio::test]
+async fn dirty_non_utf8_file_keeps_its_handover_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git_run(repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("u.c"),
+        "void target(void) { }\n#define APPLY(cb) cb()\nint old_user(void) { return APPLY(target); }\n",
+    )
+    .unwrap();
+    git_run(repo, &["add", "."]);
+    git_run(repo, &["commit", "-q", "-m", "A"]);
+    let (db, sha) = index_repo(repo).await;
+    let before = callers_text(&db, "target", &sha).await;
+    assert!(before.contains("old_user"), "{before}");
+    // Uncommitted: a Latin-1 byte in a comment, and a renamed caller.
+    std::fs::write(
+        repo.join("u.c"),
+        b"/* caf\xe9 */\nvoid target(void) { }\n#define APPLY(cb) cb()\nint latin_user(void) { return APPLY(target); }\n",
+    )
+    .unwrap();
+    db.note_repl_command();
+    let text = callers_text(&db, "target", &sha).await;
+    assert!(text.contains("via APPLY"), "{text}");
+    assert!(text.contains("latin_user"), "{text}");
+    assert!(!text.contains("old_user"), "{text}");
+}
