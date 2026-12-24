@@ -284,253 +284,6 @@ pub(crate) fn packed_test_repo() -> (tempfile::TempDir, Vec<String>) {
     (dir, vec![first, second])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A repository with one commit on a branch called `main`.
-    ///
-    /// A test that asks the checkout it runs in about branches is asking
-    /// about whoever ran it. A CI checkout has no local branches at all — it
-    /// is detached at the merge commit of the pull request — which is a
-    /// perfectly ordinary repository, and one these tests cannot answer for.
-    fn repo_with_a_branch() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                // Do not inherit developer's git configuration.
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Semcode Test")
-                .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
-                .env("GIT_COMMITTER_NAME", "Semcode Test")
-                .env("GIT_COMMITTER_EMAIL", "semcode@example.com")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        std::fs::write(dir.path().join("file.c"), "int main(void) { return 0; }\n").unwrap();
-        run(&["init", "-q"]);
-        run(&["add", "file.c"]);
-        run(&["commit", "-q", "-m", "one"]);
-        // Whatever init.defaultBranch happens to be, the tests name this one.
-        run(&["branch", "-M", "main"]);
-        dir
-    }
-
-    /// A clone of that repository, so `origin/main` exists to be listed.
-    ///
-    /// Whether a checkout has remote-tracking refs is a property of how it
-    /// was made, not of the code under test.
-    fn clone_of(origin: &tempfile::TempDir) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new("git")
-            .args([
-                "clone",
-                "-q",
-                origin.path().to_str().unwrap(),
-                dir.path().join("clone").to_str().unwrap(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success(), "git clone failed");
-        dir
-    }
-
-    #[test]
-    fn test_get_git_sha_current_dir() {
-        // This should work if running in a git repository
-        let result = get_git_sha(".");
-        assert!(result.is_ok());
-
-        // If we're in a git repo, we should get a SHA
-        if let Ok(Some(sha)) = result {
-            assert_eq!(sha.len(), 40); // Git SHA is 40 characters
-            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
-        }
-    }
-
-    #[test]
-    fn test_get_git_sha_non_git_dir() {
-        // This should return None for a non-git directory
-        let result = get_git_sha("/tmp");
-        assert!(result.is_ok());
-        // May or may not be in a git repo depending on system
-    }
-
-    // ==================== Branch Operations Tests ====================
-
-    #[test]
-    fn test_get_current_branch() {
-        // This should work if running in a git repository
-        let result = get_current_branch(".");
-        assert!(result.is_ok());
-
-        // If we're on a branch (not detached HEAD), we should get a name
-        if let Ok(Some(branch)) = result {
-            assert!(!branch.is_empty());
-            // Branch name should not contain refs/heads/ prefix
-            assert!(!branch.starts_with("refs/"));
-        }
-    }
-
-    #[test]
-    fn test_list_branches_local() {
-        let repo = repo_with_a_branch();
-        let result = list_branches(repo.path().to_str().unwrap(), false);
-        assert!(result.is_ok());
-
-        let branches = result.unwrap();
-        assert_eq!(branches.len(), 1, "{branches:?}");
-        assert_eq!(branches[0].name, "main");
-
-        // All should be local branches
-        for branch in &branches {
-            assert!(!branch.is_remote);
-            assert!(branch.remote.is_none());
-            // Tip commit should be a valid SHA
-            assert_eq!(branch.tip_commit.len(), 40);
-            assert!(branch.tip_commit.chars().all(|c| c.is_ascii_hexdigit()));
-        }
-    }
-
-    #[test]
-    fn test_list_branches_with_remote() {
-        let origin = repo_with_a_branch();
-        let holder = clone_of(&origin);
-        let clone = holder.path().join("clone");
-        let result = list_branches(clone.to_str().unwrap(), true);
-        assert!(result.is_ok());
-
-        let branches = result.unwrap();
-        assert!(
-            branches.iter().any(|b| b.is_remote),
-            "a clone has a remote branch: {branches:?}"
-        );
-
-        // Check that remote branches have proper attributes
-        for branch in &branches {
-            if branch.is_remote {
-                // Remote branches should have a remote name
-                assert!(branch.remote.is_some());
-                // Name should contain remote prefix (e.g., "origin/main")
-                assert!(branch.name.contains('/'));
-            }
-        }
-    }
-
-    #[test]
-    fn test_resolve_branch_main() {
-        let repo = repo_with_a_branch();
-        let resolved = resolve_branch(repo.path().to_str().unwrap(), "main");
-        assert!(resolved.is_ok(), "{resolved:?}");
-
-        let sha = resolved.unwrap();
-        assert_eq!(sha.len(), 40);
-        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn test_resolve_branch_head() {
-        // HEAD should always resolve
-        let result = resolve_branch(".", "HEAD");
-        assert!(result.is_ok());
-
-        let sha = result.unwrap();
-        assert_eq!(sha.len(), 40);
-    }
-
-    #[test]
-    fn test_branch_exists() {
-        // HEAD always exists
-        let result = branch_exists(".", "HEAD");
-        assert!(result.is_ok());
-        assert!(result.unwrap());
-
-        // Nonsense branch should not exist
-        let result = branch_exists(".", "definitely-not-a-real-branch-12345");
-        assert!(result.is_ok());
-        assert!(!result.unwrap());
-    }
-
-    #[test]
-    fn test_find_merge_base_same_commit() {
-        // Merge base of HEAD with itself should be HEAD
-        let result = find_merge_base(".", "HEAD", "HEAD");
-        assert!(result.is_ok());
-
-        let base = result.unwrap();
-        let head = resolve_branch(".", "HEAD").unwrap();
-        assert_eq!(base, head);
-    }
-
-    #[test]
-    fn test_find_merge_base_with_parent() {
-        // Merge base of HEAD and HEAD~1 should be HEAD~1
-        let result = find_merge_base(".", "HEAD", "HEAD~1");
-
-        // This might fail if the repo has only one commit
-        if let Ok(base) = result {
-            assert_eq!(base.len(), 40);
-            assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
-        }
-    }
-
-    /// A full object id resolves through the object itself: a commit to
-    /// itself, an annotated tag to its commit, and anything that does not
-    /// peel to a commit to the usual error. Short ids and names still go
-    /// through rev-parse.
-    #[test]
-    fn resolve_to_commit_takes_full_ids_directly() {
-        let (dir, commits) = packed_test_repo();
-        let repo = gix::discover(dir.path()).unwrap();
-        let tag = test_git(dir.path(), &["rev-parse", "v1"]);
-        let tree = test_git(dir.path(), &["rev-parse", "HEAD^{tree}"]);
-        assert_ne!(tag, commits[1]);
-
-        let id = |spec: &str| resolve_to_commit(&repo, spec).unwrap().id.to_string();
-        assert_eq!(id(&commits[0]), commits[0]);
-        assert_eq!(id(&tag), commits[1]);
-        assert_eq!(id("v1"), commits[1]);
-        assert_eq!(id(&commits[1][..12]), commits[1]);
-        assert_eq!(id(&format!("{}~1", commits[1])), commits[0]);
-
-        let err = resolve_to_commit(&repo, &tree).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("'{tree}' does not resolve to a commit")
-        );
-        assert!(resolve_to_commit(&repo, &"0".repeat(40)).is_err());
-    }
-
-    /// Resolving a full id that exists leaves the object store alone. A
-    /// prefix lookup refreshes the store on every call, and every thread
-    /// sharing that store queues on the refresh's lock.
-    #[test]
-    fn resolve_to_commit_full_id_does_not_refresh_the_store() {
-        let (dir, commits) = packed_test_repo();
-        let repo = gix::discover(dir.path()).unwrap();
-        let refreshes = || repo.objects.store_ref().metrics().num_refreshes;
-        resolve_to_commit(&repo, &commits[0]).unwrap();
-
-        let before = refreshes();
-        for commit in &commits {
-            resolve_to_commit(&repo, commit).unwrap();
-        }
-        assert_eq!(refreshes(), before);
-
-        // The same commits by short id do refresh, so the count above
-        // would have moved had the full ids taken that path.
-        for commit in &commits {
-            resolve_to_commit(&repo, &commit[..12]).unwrap();
-        }
-        assert!(refreshes() > before);
-    }
-}
-
 /// Get git hash for a specific file at a specific commit
 pub fn get_git_file_hash_at_commit<P: AsRef<Path>>(
     repo_path: P,
@@ -1533,4 +1286,251 @@ pub fn write_diff_and_extract_symbols(
     };
 
     (write_result, symbols)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A repository with one commit on a branch called `main`.
+    ///
+    /// A test that asks the checkout it runs in about branches is asking
+    /// about whoever ran it. A CI checkout has no local branches at all — it
+    /// is detached at the merge commit of the pull request — which is a
+    /// perfectly ordinary repository, and one these tests cannot answer for.
+    fn repo_with_a_branch() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                // Do not inherit developer's git configuration.
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Semcode Test")
+                .env("GIT_AUTHOR_EMAIL", "semcode@example.com")
+                .env("GIT_COMMITTER_NAME", "Semcode Test")
+                .env("GIT_COMMITTER_EMAIL", "semcode@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        std::fs::write(dir.path().join("file.c"), "int main(void) { return 0; }\n").unwrap();
+        run(&["init", "-q"]);
+        run(&["add", "file.c"]);
+        run(&["commit", "-q", "-m", "one"]);
+        // Whatever init.defaultBranch happens to be, the tests name this one.
+        run(&["branch", "-M", "main"]);
+        dir
+    }
+
+    /// A clone of that repository, so `origin/main` exists to be listed.
+    ///
+    /// Whether a checkout has remote-tracking refs is a property of how it
+    /// was made, not of the code under test.
+    fn clone_of(origin: &tempfile::TempDir) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                origin.path().to_str().unwrap(),
+                dir.path().join("clone").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git clone failed");
+        dir
+    }
+
+    #[test]
+    fn test_get_git_sha_current_dir() {
+        // This should work if running in a git repository
+        let result = get_git_sha(".");
+        assert!(result.is_ok());
+
+        // If we're in a git repo, we should get a SHA
+        if let Ok(Some(sha)) = result {
+            assert_eq!(sha.len(), 40); // Git SHA is 40 characters
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn test_get_git_sha_non_git_dir() {
+        // This should return None for a non-git directory
+        let result = get_git_sha("/tmp");
+        assert!(result.is_ok());
+        // May or may not be in a git repo depending on system
+    }
+
+    // ==================== Branch Operations Tests ====================
+
+    #[test]
+    fn test_get_current_branch() {
+        // This should work if running in a git repository
+        let result = get_current_branch(".");
+        assert!(result.is_ok());
+
+        // If we're on a branch (not detached HEAD), we should get a name
+        if let Ok(Some(branch)) = result {
+            assert!(!branch.is_empty());
+            // Branch name should not contain refs/heads/ prefix
+            assert!(!branch.starts_with("refs/"));
+        }
+    }
+
+    #[test]
+    fn test_list_branches_local() {
+        let repo = repo_with_a_branch();
+        let result = list_branches(repo.path().to_str().unwrap(), false);
+        assert!(result.is_ok());
+
+        let branches = result.unwrap();
+        assert_eq!(branches.len(), 1, "{branches:?}");
+        assert_eq!(branches[0].name, "main");
+
+        // All should be local branches
+        for branch in &branches {
+            assert!(!branch.is_remote);
+            assert!(branch.remote.is_none());
+            // Tip commit should be a valid SHA
+            assert_eq!(branch.tip_commit.len(), 40);
+            assert!(branch.tip_commit.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn test_list_branches_with_remote() {
+        let origin = repo_with_a_branch();
+        let holder = clone_of(&origin);
+        let clone = holder.path().join("clone");
+        let result = list_branches(clone.to_str().unwrap(), true);
+        assert!(result.is_ok());
+
+        let branches = result.unwrap();
+        assert!(
+            branches.iter().any(|b| b.is_remote),
+            "a clone has a remote branch: {branches:?}"
+        );
+
+        // Check that remote branches have proper attributes
+        for branch in &branches {
+            if branch.is_remote {
+                // Remote branches should have a remote name
+                assert!(branch.remote.is_some());
+                // Name should contain remote prefix (e.g., "origin/main")
+                assert!(branch.name.contains('/'));
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_branch_main() {
+        let repo = repo_with_a_branch();
+        let resolved = resolve_branch(repo.path().to_str().unwrap(), "main");
+        assert!(resolved.is_ok(), "{resolved:?}");
+
+        let sha = resolved.unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_resolve_branch_head() {
+        // HEAD should always resolve
+        let result = resolve_branch(".", "HEAD");
+        assert!(result.is_ok());
+
+        let sha = result.unwrap();
+        assert_eq!(sha.len(), 40);
+    }
+
+    #[test]
+    fn test_branch_exists() {
+        // HEAD always exists
+        let result = branch_exists(".", "HEAD");
+        assert!(result.is_ok());
+        assert!(result.unwrap());
+
+        // Nonsense branch should not exist
+        let result = branch_exists(".", "definitely-not-a-real-branch-12345");
+        assert!(result.is_ok());
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn test_find_merge_base_same_commit() {
+        // Merge base of HEAD with itself should be HEAD
+        let result = find_merge_base(".", "HEAD", "HEAD");
+        assert!(result.is_ok());
+
+        let base = result.unwrap();
+        let head = resolve_branch(".", "HEAD").unwrap();
+        assert_eq!(base, head);
+    }
+
+    #[test]
+    fn test_find_merge_base_with_parent() {
+        // Merge base of HEAD and HEAD~1 should be HEAD~1
+        let result = find_merge_base(".", "HEAD", "HEAD~1");
+
+        // This might fail if the repo has only one commit
+        if let Ok(base) = result {
+            assert_eq!(base.len(), 40);
+            assert!(base.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    /// A full object id resolves through the object itself: a commit to
+    /// itself, an annotated tag to its commit, and anything that does not
+    /// peel to a commit to the usual error. Short ids and names still go
+    /// through rev-parse.
+    #[test]
+    fn resolve_to_commit_takes_full_ids_directly() {
+        let (dir, commits) = packed_test_repo();
+        let repo = gix::discover(dir.path()).unwrap();
+        let tag = test_git(dir.path(), &["rev-parse", "v1"]);
+        let tree = test_git(dir.path(), &["rev-parse", "HEAD^{tree}"]);
+        assert_ne!(tag, commits[1]);
+
+        let id = |spec: &str| resolve_to_commit(&repo, spec).unwrap().id.to_string();
+        assert_eq!(id(&commits[0]), commits[0]);
+        assert_eq!(id(&tag), commits[1]);
+        assert_eq!(id("v1"), commits[1]);
+        assert_eq!(id(&commits[1][..12]), commits[1]);
+        assert_eq!(id(&format!("{}~1", commits[1])), commits[0]);
+
+        let err = resolve_to_commit(&repo, &tree).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("'{tree}' does not resolve to a commit")
+        );
+        assert!(resolve_to_commit(&repo, &"0".repeat(40)).is_err());
+    }
+
+    /// Resolving a full id that exists leaves the object store alone. A
+    /// prefix lookup refreshes the store on every call, and every thread
+    /// sharing that store queues on the refresh's lock.
+    #[test]
+    fn resolve_to_commit_full_id_does_not_refresh_the_store() {
+        let (dir, commits) = packed_test_repo();
+        let repo = gix::discover(dir.path()).unwrap();
+        let refreshes = || repo.objects.store_ref().metrics().num_refreshes;
+        resolve_to_commit(&repo, &commits[0]).unwrap();
+
+        let before = refreshes();
+        for commit in &commits {
+            resolve_to_commit(&repo, commit).unwrap();
+        }
+        assert_eq!(refreshes(), before);
+
+        // The same commits by short id do refresh, so the count above
+        // would have moved had the full ids taken that path.
+        for commit in &commits {
+            resolve_to_commit(&repo, &commit[..12]).unwrap();
+        }
+        assert!(refreshes() > before);
+    }
 }
