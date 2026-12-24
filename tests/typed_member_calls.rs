@@ -687,6 +687,14 @@ async fn calls_of_a_qualified_method_lists_its_own_dispatches() {
         assert!(!text.contains("doesn't call any other"), "{name}: {text}");
     }
 
+    // Asked by the bare name, each definition is listed with its own.
+    let text = forward_text(&db, "open", &git_sha).await;
+    let (door, lid) = text.split_once("Lid::open at").expect(&text);
+    assert!(door.contains("reaches Hinge::turn"), "{text}");
+    assert!(!door.contains("Latch::lift"), "{text}");
+    assert!(lid.contains("reaches Latch::lift"), "{text}");
+    assert!(!text.contains("calls nothing"), "{text}");
+
     // The bare name is about every `open`, as before.
     let resolved = db
         .resolve_dispatches_in(&["open".to_string()], &git_sha)
