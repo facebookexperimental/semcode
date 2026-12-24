@@ -611,6 +611,8 @@ async fn mcp_show_callers(
 
     // Same macro-via edges as the REPL callers path.
     semcode::callchain::write_via_callers(db, function_name, git_sha, pin, &mut buffer).await?;
+    semcode::callchain::write_untyped_csharp_callers(db, function_name, git_sha, &mut buffer)
+        .await?;
 
     Ok(String::from_utf8_lossy(&buffer).to_string())
 }
@@ -924,6 +926,13 @@ async fn mcp_show_calls(
                     }
                 }
             }
+            semcode::callchain::write_unplaced_csharp_calls(
+                db,
+                function_name,
+                git_sha,
+                &mut buffer,
+            )
+            .await?;
         }
         Resolution::NoneAdmitted { candidates } => {
             writeln!(
@@ -4259,6 +4268,7 @@ semcode-mcp started. Restart semcode-mcp after the data is added.",
                 let mut text = format!("Functions installed in {container_type}::{member}\n");
                 if found.is_empty() {
                     text.push_str("Info: nothing is installed in that member\n");
+                    text.push_str(&semcode::coverage::csharp_data_note(&self.db, &git_sha).await);
                 }
                 for (i, registration) in found.iter().enumerate() {
                     text.push_str(&format!(
@@ -4301,6 +4311,7 @@ semcode-mcp started. Restart semcode-mcp after the data is added.",
                     text.push_str("Info: it is not installed in any struct member");
                     text.push_str(&absence_suffix(&self.db, &git_sha).await);
                     text.push('\n');
+                    text.push_str(&semcode::coverage::csharp_data_note(&self.db, &git_sha).await);
                 }
                 for (i, registration) in found.iter().enumerate() {
                     text.push_str(&format!(
@@ -4344,7 +4355,8 @@ semcode-mcp started. Restart semcode-mcp after the data is added.",
             .await
         {
             Ok(found) => {
-                let output = semcode::callchain::render_data_accesses(&found, name, false);
+                let mut output = semcode::callchain::render_data_accesses(&found, name, false);
+                output.push_str(&semcode::coverage::csharp_data_note(&self.db, &git_sha).await);
                 json!({"content": [{"type": "text", "text": truncate_output(output)}]})
             }
             Err(e) => tool_error(format!("Failed to find data accesses: {e}")),

@@ -3101,7 +3101,11 @@ impl DatabaseManager {
             std::collections::HashMap::new();
 
         for site in sites.iter_mut() {
-            if site.receiver_type.is_some() || site.receiver_base_type.is_some() {
+            // C# has no file-scope variables, and its receivers are finished.
+            if site.receiver_type.is_some()
+                || site.receiver_base_type.is_some()
+                || site.file_path.ends_with(".cs")
+            {
                 continue;
             }
             let Some(receiver) = site.receiver_expr.as_deref() else {
@@ -3152,8 +3156,17 @@ impl DatabaseManager {
         let mut resolved: std::collections::HashMap<(String, String), Option<String>> =
             std::collections::HashMap::new();
 
+        if sites.iter().any(|site| site.file_path.ends_with(".cs")) {
+            let types = self.csharp_types(manifest).await?;
+            for site in sites.iter_mut() {
+                if site.file_path.ends_with(".cs") {
+                    site.receiver_type = types.receiver(site);
+                }
+            }
+        }
+
         for site in sites.iter_mut() {
-            if site.receiver_type.is_some() {
+            if site.receiver_type.is_some() || site.file_path.ends_with(".cs") {
                 continue;
             }
             let (Some(base), Some(field)) = (
@@ -3188,6 +3201,88 @@ impl DatabaseManager {
         }
 
         Ok(())
+    }
+
+    /// The C# types of a revision.
+    async fn csharp_types(
+        &self,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Result<super::csharp::Types> {
+        let rows = self.type_store.get_metadata(Some("file_path LIKE '%.cs'"));
+        Ok(super::csharp::Types::new(
+            crate::database::resolution::at_revision(rows.await?, manifest, |t| {
+                (t.file_path.as_str(), t.git_file_hash.as_str())
+            }),
+        ))
+    }
+
+    /// Calls of a C# member of this name whose receiver no file types.
+    ///
+    /// `var order = Outside.Get(); order.Submit();` says nothing about `order` that
+    /// this index can read, so the call is in no caller list. It may well be
+    /// a call of the method asked about: an answer that leaves it out has to
+    /// say so.
+    pub async fn find_untyped_csharp_calls(
+        &self,
+        target: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let (member, _) = crate::types::split_callee_edge(target);
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let mut sites = crate::database::resolution::at_revision(
+            self.dispatch_site_store.find_by_data(member).await?,
+            &manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        sites.retain(|site| site.file_path.ends_with(".cs") && site.member == member);
+        self.type_chained_receivers(&mut sites, &manifest).await?;
+        sites.retain(|site| site.receiver_type.is_none());
+        sites.sort_by(|a, b| {
+            (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))
+        });
+        Ok(sites)
+    }
+
+    /// Calls written in a C# function that reach no definition in the index:
+    /// a library's method, or a receiver whose type no file states.
+    pub async fn find_unplaced_csharp_calls(
+        &self,
+        caller: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let mut sites = self.dispatch_sites_in(caller, git_sha, &manifest).await?;
+        sites.retain(|site| site.file_path.ends_with(".cs"));
+        if sites.is_empty() {
+            return Ok(sites);
+        }
+        let placed = self
+            .resolve_dispatches_in(&[caller.to_string()], git_sha)
+            .await?;
+        let placed: std::collections::HashSet<(&str, u32, &str, &str)> = placed
+            .values()
+            .flatten()
+            .map(|site| {
+                (
+                    site.file_path.as_str(),
+                    site.line,
+                    site.receiver_expr.as_str(),
+                    site.member.as_str(),
+                )
+            })
+            .collect();
+        sites.retain(|site| {
+            !placed.contains(&(
+                site.file_path.as_str(),
+                site.line,
+                site.receiver_expr.as_deref().unwrap_or_default(),
+                site.member.as_str(),
+            ))
+        });
+        sites.sort_by(|a, b| {
+            (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))
+        });
+        Ok(sites)
     }
 
     /// Dispatch sites that go through the named data.

@@ -1901,6 +1901,7 @@ pub async fn show_callers_to_writer_in(
             // What passes through a macro body or a macro parameter on its
             // way here: one shared section, same edges on every surface.
             write_via_callers(db, name, git_sha, pin, writer).await?;
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
         None => {
             let error_msg = format!(
@@ -1916,6 +1917,100 @@ pub async fn show_callers_to_writer_in(
         }
     }
 
+    Ok(())
+}
+
+/// How many calls a note about what an answer leaves out lists.
+const LEFT_OUT_SHOWN: usize = 10;
+
+/// A C# call as a note shows it: `order.Submit`, or `done()` for a delegate.
+fn csharp_call_text(site: &crate::types::DispatchSite) -> String {
+    let receiver = site.receiver_expr.as_deref().unwrap_or_default();
+    if site.member.is_empty() {
+        format!("{receiver}()")
+    } else if receiver.is_empty() || receiver.starts_with("new ") || receiver.starts_with(": ") {
+        site.member.clone()
+    } else {
+        format!("{receiver}.{}", site.member)
+    }
+}
+
+/// The C# calls a callers answer could not decide on: a member of the name
+/// asked about, on a receiver whose type no source file states. They are in
+/// no list above, and without this line an empty list reads as proof that
+/// nothing calls the method.
+pub async fn write_untyped_csharp_callers(
+    db: &DatabaseManager,
+    name: &str,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let sites = db.find_untyped_csharp_calls(name, git_sha).await?;
+    let Some(first) = sites.first() else {
+        return Ok(());
+    };
+    writeln!(
+        writer,
+        "\nNot decided: {} C# call{} of a member named '{}' on a receiver whose type the \
+         source does not state, which may or may not be this one:",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+        first.member
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let inside = if site.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            site.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {inside} at {}:{} ({})",
+            site.file_path,
+            site.line,
+            csharp_call_text(site)
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
+    Ok(())
+}
+
+/// The calls of a C# function that reach no definition in the index.
+pub async fn write_unplaced_csharp_calls(
+    db: &DatabaseManager,
+    name: &str,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let sites = db.find_unplaced_csharp_calls(name, git_sha).await?;
+    if sites.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "\nNot resolved: {} C# call{} to no definition in the index (a library, a delegate, \
+         or a receiver whose type the source does not state):",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let on = match &site.receiver_type {
+            Some(ty) => format!(" on {ty}"),
+            None => String::new(),
+        };
+        writeln!(
+            writer,
+            "  {}{on} ({}:{})",
+            csharp_call_text(site),
+            site.file_path,
+            site.line
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
     Ok(())
 }
 
@@ -2176,7 +2271,7 @@ pub async fn show_implementors_to_writer(
             container_type,
             member
         )?;
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     let header = format!("\n{}", "=== Implementors ===".bold().green());
@@ -2231,7 +2326,7 @@ pub async fn show_registrations_to_writer(
         if !note.is_empty() {
             writeln!(writer, "{}", note.bright_black())?;
         }
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     if !found.is_empty() {
@@ -2400,6 +2495,18 @@ pub async fn show_data_accesses_to_writer(
         None => name.to_string(),
     };
     writer.write_all(render_data_accesses(&found, &label, true).as_bytes())?;
+    write_csharp_data_note(db, git_sha, writer).await
+}
+
+async fn write_csharp_data_note(
+    db: &DatabaseManager,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let note = crate::coverage::csharp_data_note(db, git_sha).await;
+    if !note.is_empty() {
+        writeln!(writer, "{note}")?;
+    }
     Ok(())
 }
 
@@ -2921,6 +3028,7 @@ pub async fn show_callees_to_writer_in(
                     }
                 }
             }
+            write_unplaced_csharp_calls(db, name, git_sha, writer).await?;
         }
         crate::types::Resolution::NoneAdmitted { candidates } => {
             writeln!(
