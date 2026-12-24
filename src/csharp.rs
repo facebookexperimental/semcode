@@ -26,8 +26,8 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::treesitter_analyzer::{FileAnalysis, LeadingComments};
 use crate::types::{
-    CallEdge, DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FunctionInfo, ParameterInfo,
-    ReceiverForm, TypeInfo, UnresolvedEdge,
+    BaseClass, CallEdge, DispatchKind, DispatchSite, EdgeLocation, FieldInfo, FunctionInfo,
+    ParameterInfo, ReceiverForm, TypeInfo, UnresolvedEdge,
 };
 
 /// Read one C# file.
@@ -72,6 +72,7 @@ pub(crate) fn analyze(
         types: BTreeMap::new(),
         sites: BTreeMap::new(),
         unresolved: Vec::new(),
+        bases: BTreeMap::new(),
     };
     for (text, tree) in &readings {
         read_definitions(tree.root_node(), text, &facts, &mut out);
@@ -1216,6 +1217,8 @@ struct Rows<'s> {
     types: BTreeMap<(Option<String>, String, String), TypeRow>,
     sites: BTreeMap<usize, DispatchSite>,
     unresolved: Vec<UnresolvedEdge>,
+    /// By child and by where the base is written.
+    bases: BTreeMap<(String, usize), BaseClass>,
 }
 
 struct TypeRow {
@@ -1228,6 +1231,8 @@ struct Callable<'t> {
     name: String,
     qualifier: Option<String>,
     returns: String,
+    /// Whether a subclass can stand in for it.
+    is_virtual: bool,
     /// What a `new()` returned from it creates.
     returned: Ty,
     parameters: Option<Node<'t>>,
@@ -1294,8 +1299,9 @@ impl<'s> Rows<'s> {
                 guard: self.conditionals.guard_at(start),
                 qualifier: callable.qualifier.clone(),
                 is_static: false,
-                is_virtual: false,
-                method_qualifiers: None,
+                is_virtual: callable.is_virtual,
+                // C# has no `const` methods: nothing trails a signature.
+                method_qualifiers: Some(String::new()),
             },
         );
     }
@@ -1360,6 +1366,44 @@ impl<'s> Rows<'s> {
         );
     }
 
+    /// The bases a type names, in the order it names them: the class it
+    /// extends, if it extends one, comes before the interfaces.
+    fn add_bases(&mut self, node: Node, name: Node, source: &str, place: &Place, facts: &Facts) {
+        let Some(list) = child_of_kind(node, "base_list") else {
+            return;
+        };
+        let child = place.path_of(text(name, source));
+        let mut inner = place.clone();
+        inner.owners.push(child.clone());
+        let scope = Scope {
+            parameters: facts.type_parameters(node, source, &inner),
+            place: inner,
+        };
+        let bases = named_children(list)
+            .into_iter()
+            .filter(|base| base.kind() != "argument_list" && !is_trivia(*base));
+        for (ordinal, base) in bases.enumerate() {
+            let named = base.child_by_field_name("type").unwrap_or(base);
+            let Ty::Named { path, .. } = facts.ty(named, source, &scope) else {
+                continue;
+            };
+            // `enum Mode : byte` is stored as a byte and is not one.
+            if node.kind() == "enum_declaration" || named.kind() == "predefined_type" {
+                continue;
+            }
+            self.bases.insert(
+                (child.clone(), base.start_byte()),
+                BaseClass {
+                    child: child.clone(),
+                    base: path,
+                    ordinal: Some(ordinal as i64),
+                    file_path: self.relative_path.to_string(),
+                    git_file_hash: self.git_hash.to_string(),
+                },
+            );
+        }
+    }
+
     fn finish(self) -> FileAnalysis {
         // The store keys a function by its line, so two definitions of one
         // name on one line are one row there.
@@ -1388,6 +1432,7 @@ impl<'s> Rows<'s> {
             types: self.types.into_values().map(|row| row.info).collect(),
             dispatch_sites: self.sites.into_values().collect(),
             unresolved_edges,
+            base_classes: self.bases.into_values().collect(),
             ..FileAnalysis::default()
         }
     }
@@ -1571,6 +1616,7 @@ fn read_definitions(root: Node, source: &str, facts: &Facts, out: &mut Rows) {
         name: "Main".to_string(),
         qualifier: None,
         returns: "void".to_string(),
+        is_virtual: false,
         returned: Ty::Unknown,
         parameters: None,
         start: *first,
@@ -1590,6 +1636,7 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
             return;
         };
         out.add_type(node, name, source, &place);
+        out.add_bases(node, name, source, &place, facts);
         // `record Point(int X, int Y) : Shape(X)` is a constructor too; its
         // definition is the header, up to the body of the type.
         let list = child_of_kind(node, "parameter_list");
@@ -1603,6 +1650,7 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
                 name: text(name, source).to_string(),
                 qualifier: Some(own),
                 returns: "void".to_string(),
+                is_virtual: false,
                 returned: Ty::Unknown,
                 parameters: Some(list),
                 start: node,
@@ -1688,6 +1736,7 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
             Some(returns) if is_function => one_line(text(returns, source)),
             _ => "void".to_string(),
         },
+        is_virtual: is_virtual(node, source),
         returned: returns.map_or(Ty::Unknown, |returns| facts.ty(returns, source, &scope)),
         parameters: node.child_by_field_name("parameters"),
         start: node,
@@ -1697,6 +1746,20 @@ fn read_definition(node: Node, source: &str, place: Place, facts: &Facts, out: &
         scope,
     };
     read_callable(&callable, is_function, &[], source, facts, out);
+}
+
+/// Whether a call of this method may run another type's: it says so, or it
+/// is a member of an interface.
+fn is_virtual(node: Node, source: &str) -> bool {
+    if ["virtual", "abstract", "override"]
+        .iter()
+        .any(|word| has_modifier(node, source, word))
+    {
+        return true;
+    }
+    let owner = node.parent().and_then(|body| body.parent());
+    owner.is_some_and(|owner| owner.kind() == "interface_declaration")
+        && !has_modifier(node, source, "static")
 }
 
 /// Whether a property, an indexer or an event has code of its own.
@@ -1769,6 +1832,7 @@ fn read_callable(
                 || "void".to_string(),
                 |returns| one_line(text(returns, source)),
             ),
+            is_virtual: false,
             returned: returns.map_or(Ty::Unknown, |returns| facts.ty(returns, source, &scope)),
             parameters: node.child_by_field_name("parameters"),
             start: node,
@@ -3722,5 +3786,47 @@ class Box {
         // Two declarations that disagree say nothing.
         walk.follow(["Order", "Customer"]);
         assert_eq!(walk.path(), None);
+    }
+
+    #[test]
+    fn a_type_names_its_bases_and_a_method_whether_it_can_be_replaced() {
+        let analysis = read(
+            "namespace App;\n\
+             interface IStore<T> : IDisposable { void Save(T item); static void Make() { } }\n\
+             abstract class Base { public virtual void Load() { } protected abstract void Fill(); void Own() { } }\n\
+             class FileStore : Base, IStore<Order> {\n\
+                 public override void Load() { }\n\
+                 public void Save(Order item) { }\n\
+                 protected override void Fill() { }\n\
+             }\n\
+             record Pin(int At) : Mark(At), IEquatable<Pin>;\n\
+             enum Mode : byte { A }\n",
+        );
+        let bases: Vec<String> = analysis
+            .base_classes
+            .iter()
+            .map(|row| format!("{} {:?} {}", row.child, row.ordinal.unwrap(), row.base))
+            .collect();
+        assert_eq!(
+            bases,
+            [
+                "App::FileStore 0 App::Base",
+                "App::FileStore 1 App::IStore",
+                "App::IStore 0 IDisposable",
+                "App::Pin 0 Mark",
+                "App::Pin 1 IEquatable",
+            ]
+        );
+        let mut replaceable: Vec<String> = analysis
+            .functions
+            .iter()
+            .filter(|function| function.is_virtual)
+            .map(|function| format!("{}:{}", function.line_start, function.name))
+            .collect();
+        replaceable.sort();
+        assert_eq!(
+            replaceable,
+            ["2:Save", "3:Fill", "3:Load", "5:Load", "7:Fill"]
+        );
     }
 }

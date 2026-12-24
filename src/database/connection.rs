@@ -62,6 +62,35 @@ enum Absent {
     ContentNotIndexed,
 }
 
+/// What naming the targets of one batch of C# calls has read so far.
+#[derive(Default)]
+struct CSharpMethods {
+    types: Option<super::csharp::Types>,
+    /// Every method of a name, those without a body included.
+    named: HashMap<String, Vec<FunctionInfo>>,
+}
+
+impl CSharpMethods {
+    /// The definitions a call reaches, for the forward answers: the one it
+    /// names, then those that can stand in for it.
+    fn targets(&self, site: &crate::types::DispatchSite, receiver: &str) -> Vec<String> {
+        let mut targets = Vec::new();
+        let (Some(types), Some(named)) = (&self.types, self.named.get(&site.member)) else {
+            return targets;
+        };
+        for one in super::csharp::reached(site, receiver, named, named, types) {
+            let target = crate::types::qualified_name(
+                &one.definition.name,
+                one.definition.qualifier.as_deref(),
+            );
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+}
+
 enum FunctionCandidates {
     Found(Vec<FunctionInfo>),
     Missing(Absent),
@@ -1716,6 +1745,8 @@ impl DatabaseManager {
         let mut typed: std::collections::HashMap<(String, String), Vec<String>> =
             std::collections::HashMap::new();
 
+        let mut csharp = CSharpMethods::default();
+
         for caller in callers {
             let mut sites = self.dispatch_sites_in(caller, git_sha, &manifest).await?;
             if sites.is_empty() {
@@ -1723,6 +1754,9 @@ impl DatabaseManager {
             }
             self.type_chained_receivers(&mut sites, &manifest).await?;
             self.type_global_receivers(&mut sites, &manifest).await?;
+
+            self.read_csharp_methods(&sites, &manifest, &mut csharp)
+                .await?;
 
             let mut dispatches = Vec::new();
             for site in sites {
@@ -1841,7 +1875,9 @@ impl DatabaseManager {
                             // above finds no row for them. The owner check is
                             // the same rule qualified queries already use,
                             // and a site the slot answered keeps its row.
-                            let (targets, typed_method) = if targets.is_empty() {
+                            let (targets, typed_method) = if site.file_path.ends_with(".cs") {
+                                (csharp.targets(&site, &container_type), true)
+                            } else if targets.is_empty() {
                                 (
                                     self.typed_method_targets(
                                         &site.member,
@@ -2564,10 +2600,14 @@ impl DatabaseManager {
         // the definition lookup filters them: a qualified query joins only
         // its owner's sites, a bare one joins every owner's.
         let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
-        let addressed: Vec<_> = addressed
+        let mut addressed: Vec<_> = addressed
             .into_iter()
             .filter(|func| func.qualifier.is_some())
             .collect();
+        addressed.extend(
+            self.csharp_declarations(target, manifest, &addressed)
+                .await?,
+        );
         if addressed.is_empty() {
             return Ok(Vec::new());
         }
@@ -2616,6 +2656,11 @@ impl DatabaseManager {
         });
 
         let mut found = Vec::new();
+        let csharp = match sites.iter().any(|site| site.file_path.ends_with(".cs")) {
+            true => self.csharp_types(manifest).await?,
+            false => Default::default(),
+        };
+        let mut by_receiver = HashMap::new();
         for site in &sites {
             let Some(receiver_type) = site.receiver_type.as_deref() else {
                 continue;
@@ -2640,22 +2685,28 @@ impl DatabaseManager {
             // Compare each override against the overload the call would
             // statically reach: pick that reference from the definitions
             // the query is not about.
-            let matching: Vec<_> = if site.file_path.ends_with(".cs") {
-                super::csharp::reached(site, receiver_type, &addressed, &named)
-            } else {
-                Self::prefer_overload(
-                    addressed
-                        .iter()
-                        .filter(|func| {
-                            func.qualifier.as_deref().is_some_and(|qualifier| {
-                                crate::types::qualifier_matches_path(qualifier, receiver_type)
-                            })
+            if site.file_path.ends_with(".cs") {
+                // Many calls of a common name are on few types.
+                let reached = by_receiver
+                    .entry((receiver_type, site.arity, site.receiver_form))
+                    .or_insert_with(|| {
+                        super::csharp::reached(site, receiver_type, &addressed, &named, &csharp)
+                    });
+                found.extend(Self::csharp_callers(site, reached));
+                continue;
+            }
+            let matching: Vec<_> = Self::prefer_overload(
+                addressed
+                    .iter()
+                    .filter(|func| {
+                        func.qualifier.as_deref().is_some_and(|qualifier| {
+                            crate::types::qualifier_matches_path(qualifier, receiver_type)
                         })
-                        .collect(),
-                    site.arity,
-                    site.arg_types.as_deref(),
-                )
-            };
+                    })
+                    .collect(),
+                site.arity,
+                site.arg_types.as_deref(),
+            );
             // A file-scope Python row proves its receiver at index
             // time, but the receiver may name a module and a class
             // sharing one dotted path (`pkg.K` is both module
@@ -2818,6 +2869,139 @@ impl DatabaseManager {
         }
 
         Ok(found)
+    }
+
+    /// The C# methods a target names that have no body: a call on an
+    /// interface is a call of the interface's method. One whose body is in
+    /// `defined`, the other half of a partial method, is no second method.
+    async fn csharp_declarations(
+        &self,
+        target: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+        defined: &[FunctionInfo],
+    ) -> Result<Vec<FunctionInfo>> {
+        let (member, owner) = crate::types::split_callee_edge(target);
+        let mut declared = crate::database::resolution::at_revision(
+            self.function_store
+                .find_all_by_name_unfiltered(member)
+                .await?,
+            manifest,
+            |f| (f.file_path.as_str(), f.git_file_hash.as_str()),
+        );
+        declared.retain(|function| {
+            function.file_path.ends_with(".cs")
+                && !crate::types::row_defines_the_function(&function.return_type, &function.body)
+        });
+        let declared = Self::declared_alone(declared, defined);
+        Ok(Self::only_addressed_owner(declared, owner))
+    }
+
+    /// One row for the method a C# call names, and one for each that can
+    /// stand in for it.
+    fn csharp_callers(
+        site: &crate::types::DispatchSite,
+        reached: &[super::csharp::Reached],
+    ) -> Vec<crate::database::resolution::IndirectCaller> {
+        use crate::database::resolution::{Evidence, IndirectCaller};
+        let count = |held: &Option<String>, owner: &Option<String>| {
+            reached
+                .iter()
+                .filter(|other| {
+                    other.stands_in_for == *held
+                        && (held.is_none() || other.definition.qualifier == *owner)
+                })
+                .count()
+        };
+        let mut found: Vec<IndirectCaller> = Vec::new();
+        let mut answered = false;
+        for one in reached {
+            let owner = one.definition.qualifier.clone().unwrap_or_default();
+            let definition_file = one.definition.file_path.clone();
+            let definition_line = one.definition.line_start;
+            let definition_count = count(&one.stands_in_for, &one.definition.qualifier);
+            let evidence = match &one.stands_in_for {
+                // Several overloads that fit are one answer about one call.
+                None if answered => continue,
+                None => {
+                    answered = true;
+                    Evidence::TypedMethod {
+                        owner,
+                        definition_file,
+                        definition_line,
+                        definition_count,
+                    }
+                }
+                Some(held) => Evidence::Override {
+                    owner,
+                    definition_file,
+                    definition_line,
+                    definition_count,
+                    static_owner: held.clone(),
+                },
+            };
+            found.push(IndirectCaller {
+                caller_name: site.caller_name.clone(),
+                site_file: site.file_path.clone(),
+                site_line: site.line,
+                site_byte_start: site.byte_start,
+                member: site.member.clone(),
+                site_kind: site.kind.as_str().to_string(),
+                evidence,
+            });
+        }
+        found
+    }
+
+    /// Read what [`CSharpMethods::targets`] needs for these sites, in one
+    /// query for all the names: a method calls dozens.
+    async fn read_csharp_methods(
+        &self,
+        sites: &[crate::types::DispatchSite],
+        manifest: &crate::database::resolution::RevisionPaths,
+        known: &mut CSharpMethods,
+    ) -> Result<()> {
+        let mut names: Vec<String> = sites
+            .iter()
+            .filter(|site| site.file_path.ends_with(".cs") && site.receiver_type.is_some())
+            .map(|site| site.member.clone())
+            .filter(|name| !known.named.contains_key(name))
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return Ok(());
+        }
+        if known.types.is_none() {
+            known.types = Some(self.csharp_types(manifest).await?);
+        }
+        let mut read = self.function_store.get_by_names(&names).await?;
+        for name in names {
+            let mut rows = crate::database::resolution::at_revision(
+                read.remove(&name).unwrap_or_default(),
+                manifest,
+                |f| (f.file_path.as_str(), f.git_file_hash.as_str()),
+            );
+            rows.retain(|row| row.file_path.ends_with(".cs"));
+            rows.sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            let (mut methods, declared): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+                crate::types::row_defines_the_function(&row.return_type, &row.body)
+            });
+            methods.extend(Self::declared_alone(declared, &methods));
+            known.named.insert(name, methods);
+        }
+        Ok(())
+    }
+
+    /// The methods without a body that have none elsewhere either: the half of
+    /// a partial method that `defined` completes is no second method.
+    fn declared_alone(
+        mut declared: Vec<FunctionInfo>,
+        defined: &[FunctionInfo],
+    ) -> Vec<FunctionInfo> {
+        declared.retain(|row| {
+            row.qualifier.is_some() && !defined.iter().any(|other| other.qualifier == row.qualifier)
+        });
+        declared
     }
 
     /// When every argument type is visible at a call site, match the
@@ -3215,17 +3399,23 @@ impl DatabaseManager {
         Ok(())
     }
 
-    /// The C# types of a revision.
+    /// The C# types of a revision and what they derive from.
     async fn csharp_types(
         &self,
         manifest: &crate::database::resolution::RevisionPaths,
     ) -> Result<super::csharp::Types> {
         let rows = self.type_store.get_metadata(Some("file_path LIKE '%.cs'"));
-        Ok(super::csharp::Types::new(
-            crate::database::resolution::at_revision(rows.await?, manifest, |t| {
-                (t.file_path.as_str(), t.git_file_hash.as_str())
-            }),
-        ))
+        let mut types = super::csharp::Types::new(crate::database::resolution::at_revision(
+            rows.await?,
+            manifest,
+            |t| (t.file_path.as_str(), t.git_file_hash.as_str()),
+        ));
+        types.add_bases(crate::database::resolution::at_revision(
+            self.base_class_store.get_all().await?,
+            manifest,
+            |r| (r.file_path.as_str(), r.git_file_hash.as_str()),
+        ));
+        Ok(types)
     }
 
     /// Calls of a C# member of this name whose receiver no file types.
@@ -3257,9 +3447,18 @@ impl DatabaseManager {
         }
         let named = self.find_all_functions_git_aware(member, git_sha).await?;
         let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
+        let types = self.csharp_types(&manifest).await?;
+        let mut by_receiver: HashMap<String, bool> = HashMap::new();
         sites.retain(|site| match site.receiver_type.as_deref() {
             None => true,
-            Some(receiver) => super::csharp::may_extend(receiver, &addressed, &named),
+            Some(receiver) => match by_receiver.get(receiver) {
+                Some(may) => *may,
+                None => {
+                    let may = super::csharp::may_reach(receiver, &addressed, &named, &types);
+                    by_receiver.insert(receiver.to_string(), may);
+                    may
+                }
+            },
         });
         sites.sort_by(|a, b| {
             (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))

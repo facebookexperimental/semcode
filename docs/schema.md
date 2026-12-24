@@ -71,7 +71,7 @@ types               (Utf8, nullable)     - JSON array of type names used by this
 guard               (Utf8, NOT NULL)     - Preprocessor arm holding the definition, "" at file scope
 qualifier           (Utf8, NOT NULL)     - Owning entity (`module::Type` for a Rust method), "" where the name stands alone
 is_static           (Boolean, NOT NULL)  - True for C/C++ internal-linkage functions (file-scope `static` or C++ anonymous namespace; note: preprocessor-hidden `STATIC` macros are not expanded)
-is_virtual          (Boolean, nullable)  - Set where a C++ declaration spells the method virtual
+is_virtual          (Boolean, nullable)  - Set where a C++ declaration spells the method virtual; in C# also for `abstract`, `override` and the members of an interface
 method_qualifiers   (Utf8, nullable)     - The method's trailing cv and ref qualifiers (`const`, `volatile`, `&`, `&&`), canonicalised; `""` where a C++ method spells none, null where the row is not a C++ method or predates the column
 ```
 
@@ -683,8 +683,8 @@ edge would give a bare name that many types share.
   behind `?` where the name may be a member that a base or another part of
   the type declares, and behind `:` where it can only be a type
   (`:Context.Current`). C#'s order is followed: a member of any part of the
-  type, then a type and its members. An inherited member of a type outside
-  the index is not seen by this rule
+  type or of a base in the index, then a type and its members. A member
+  inherited from a type outside the index is not seen by this rule
 - A type name is stored as written. Where the tree has several types of
   that name, it means the one in the nearest namespace around the code.
   Where none encloses it a `using` decides, which is not recorded: the
@@ -705,6 +705,13 @@ edge would give a bare name that many types share.
   default may be left out, `params` takes any number, and an extension
   method is given one less than it declares. Overloads that all fit are
   one answer: which of them runs is not decided
+- A call reaches the method of the receiver's type, else of the nearest
+  base that has it, and where that one is virtual or an interface's, the
+  methods of every type below that can stand in for it (`base_classes`).
+  `base.F()` and `Type.F()` reach what they name. A library type written as
+  a base is matched by its name; how library types derive from each other
+  is not known, so a call on one that may reach an `override` in the tree
+  is shown as undecided
 - An extension method (`this T` first in `parameters`) is reached by a call
   on the type it names. A call on another type is shown as undecided,
   since conversions are not in the source
@@ -872,8 +879,8 @@ The `file_includes` merge key is `(file_path, git_file_hash, line, target, is_sy
 ### 17. base_classes
 
 Each class's direct bases, as the file spells them: one row per
-`class Child : ... Base` edge (C++) or positional superclass
-spelling (Python). The transitive closure is walked at query
+`class Child : ... Base` edge (C++, C#) or positional superclass
+spelling (Python). A C# interface or record lists its bases the same way. The transitive closure is walked at query
 time against the `functions` table's virtual flags, so this holds only
 what each file proves about its own classes.
 
@@ -894,6 +901,8 @@ git_file_hash       (Utf8, NOT NULL)     - Content hash of that file
   and dynamic shapes file verbatim as gap markers. A null ordinal
   reads back unordered: rows written before ordinals existed must
   not misorder at zero.
+- C# bases carry no type arguments. One declared in the same file is
+  stored with its namespace.
 
 **Indices:**
 - BTree on `child` and `base`

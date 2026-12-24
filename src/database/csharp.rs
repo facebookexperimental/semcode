@@ -5,7 +5,8 @@
 
 use crate::csharp::{declared_path, is_plain_name, Walk, CALL_MARK, TYPE_PATH, UNPLACED};
 use crate::types::{
-    qualified_name, qualifier_matches_path, split_callee_edge, DispatchSite, FunctionInfo, TypeInfo,
+    qualified_name, qualifier_matches_path, split_callee_edge, BaseClass, DispatchSite,
+    FunctionInfo, ReceiverForm, TypeInfo,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -17,6 +18,11 @@ pub(crate) struct Types {
     by_file: HashMap<String, Vec<String>>,
     /// By name, the owner of each method read so far and what it returns.
     methods: HashMap<String, Vec<(String, String)>>,
+    /// What each type derives from, in the order it is written.
+    bases: HashMap<String, Vec<String>>,
+    /// What derives from each type, by the last name of the type and with
+    /// the path the base list gives it.
+    derived: HashMap<String, Vec<(String, String)>>,
 }
 
 /// A type: the parts of a partial one are one type.
@@ -69,7 +75,7 @@ impl Types {
     /// is, a `using` decides, which is not in the index: every candidate is
     /// returned.
     fn find(&self, path: &str, scopes: &[String]) -> Vec<&Declared> {
-        let name = path.rsplit("::").next().unwrap_or(path);
+        let name = last_name(path);
         let mut found: Vec<(&Declared, Option<usize>)> = self
             .by_name
             .get(name)
@@ -107,6 +113,54 @@ impl Types {
         }
     }
 
+    /// Add the base lists. A base is written as a name, `IStore`: it is the
+    /// type that name means where the class is.
+    pub(crate) fn add_bases(&mut self, mut rows: Vec<BaseClass>) {
+        rows.retain(|row| row.file_path.ends_with(".cs"));
+        rows.sort_by(|a, b| {
+            (&a.child, &a.file_path, a.ordinal).cmp(&(&b.child, &b.file_path, b.ordinal))
+        });
+        for row in rows {
+            let scope = [row.child];
+            let bases: Vec<String> = match self.find(&row.base, &scope).as_slice() {
+                [] => vec![row.base],
+                // Which one a `using` says; a call through any may be meant.
+                several => several.iter().map(|ty| ty.path.clone()).collect(),
+            };
+            let [child] = scope;
+            for base in bases {
+                self.derived
+                    .entry(last_name(&base).to_string())
+                    .or_default()
+                    .push((base.clone(), child.clone()));
+                self.bases.entry(child.clone()).or_default().push(base);
+            }
+        }
+    }
+
+    /// What a type derives from, nearest first.
+    fn ancestors(&self, class: &str) -> Vec<String> {
+        nearest_first(class, |class| {
+            self.bases.get(class).into_iter().flatten().collect()
+        })
+    }
+
+    /// What derives from a type, nearest first.
+    fn descendants(&self, class: &str) -> Vec<String> {
+        nearest_first(class, |class| {
+            // A type of a library has the name each file gives it, `Stream`
+            // or `System.IO.Stream`; one of the tree has its full path.
+            let known = self.has(class);
+            self.derived
+                .get(last_name(class))
+                .into_iter()
+                .flatten()
+                .filter(|(base, _)| base == class || (!known && same_type(base, class)))
+                .map(|(_, child)| child)
+                .collect()
+        })
+    }
+
     /// The type of a site's receiver, placed among the types of the tree.
     ///
     /// Where the file could not finish it, `receiver_field` holds the rest
@@ -130,7 +184,7 @@ impl Types {
 
         // Where the walk starts, and how many steps that took.
         let (from, taken) = match self.find(base, scopes).as_slice() {
-            [only] if named.is_none() || !self.member(only, names[0]).is_empty() => (*only, 0),
+            [only] if named.is_none() || self.member(only, names[0]).is_some() => (*only, 0),
             _ if named.is_none() => return None,
             _ => {
                 let scopes = [base.to_string()];
@@ -166,15 +220,30 @@ impl Types {
             let [container] = found.as_slice() else {
                 return None;
             };
-            walk.follow(self.member(container, step));
-            scopes = [container.path.clone()];
+            let (holder, declared) = self.member(container, step)?;
+            walk.follow(declared);
+            // A type is written as the file of the declaration names it.
+            scopes = [holder.path.clone()];
         }
         self.place(walk.path()?, &scopes)
     }
 
-    /// What each declaration of a member of a type says its type is, or for
-    /// a method, `Load()`, what it says it returns.
-    fn member<'a>(&'a self, of: &'a Declared, step: &str) -> Vec<&'a str> {
+    /// What each declaration of a member says its type is, or for a method,
+    /// `Load()`, what it says it returns: of the type itself, else of the
+    /// nearest base that has the member. With them, the type that has it.
+    fn member<'a>(&'a self, of: &'a Declared, step: &str) -> Option<(&'a Declared, Vec<&'a str>)> {
+        let own = self.own_member(of, step);
+        if !own.is_empty() {
+            return Some((of, own));
+        }
+        self.ancestors(&of.path).iter().find_map(|base| {
+            let base = *self.find(base, &[]).iter().find(|ty| ty.path == *base)?;
+            let declared = self.own_member(base, step);
+            (!declared.is_empty()).then_some((base, declared))
+        })
+    }
+
+    fn own_member<'a>(&'a self, of: &'a Declared, step: &str) -> Vec<&'a str> {
         match step.strip_suffix(CALL_MARK) {
             Some(method) => self
                 .methods
@@ -232,31 +301,153 @@ impl Types {
     }
 }
 
+fn last_name(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// Everything `next` leads to from a type, level by level.
+fn nearest_first<'a>(from: &'a str, next: impl Fn(&str) -> Vec<&'a String>) -> Vec<String> {
+    let mut found: Vec<&'a String> = Vec::new();
+    let mut at = 0;
+    let mut class = from;
+    loop {
+        for reached in next(class) {
+            if reached != from && !found.contains(&reached) {
+                found.push(reached);
+            }
+        }
+        let Some(following) = found.get(at) else {
+            return found.into_iter().cloned().collect();
+        };
+        class = following;
+        at += 1;
+    }
+}
+
+/// Whether two spellings can name one type: one ends in the other.
+fn same_type(first: &str, second: &str) -> bool {
+    qualifier_matches_path(first, second) || qualifier_matches_path(second, first)
+}
+
+/// A definition a call reaches.
+#[derive(Debug, Clone)]
+pub(crate) struct Reached<'a> {
+    pub definition: &'a FunctionInfo,
+    /// The type whose method this one stands in for, where the call names
+    /// that type and not the definition's own.
+    pub stands_in_for: Option<String>,
+}
+
 /// The definitions among `asked` that a call on `receiver` reaches. `named`
 /// holds every row of the member's name.
 ///
-/// A method of the receiver's own type comes first. Where the type has none
-/// of that name, an extension method of the type may be meant.
+/// The method the call names is the one of the receiver's type, or of the
+/// nearest base that has it. Where that method can be replaced, or belongs to
+/// a base outside the index (`IDisposable`), every type below the receiver
+/// that has the method may be the one running. Where no type above has one,
+/// an extension method may be meant.
 pub(crate) fn reached<'a>(
     site: &DispatchSite,
     receiver: &str,
     asked: &'a [FunctionInfo],
     named: &[FunctionInfo],
-) -> Vec<&'a FunctionInfo> {
-    let owned = |method: &FunctionInfo| {
+    types: &Types,
+) -> Vec<Reached<'a>> {
+    let owned_by = |method: &FunctionInfo, class: &str| {
         method
             .qualifier
             .as_deref()
-            .is_some_and(|owner| qualifier_matches_path(owner, receiver))
+            .is_some_and(|owner| qualifier_matches_path(owner, class))
     };
-    let mut found: Vec<&FunctionInfo> = asked.iter().filter(|method| owned(method)).collect();
-    if found.is_empty() && !named.iter().any(owned) {
-        found = asked
+    // The type that holds the method the call names.
+    let ancestors = types.ancestors(receiver);
+    let above = || std::iter::once(receiver).chain(ancestors.iter().map(String::as_str));
+    let holds = |class: &str, fitting: bool| {
+        named
             .iter()
-            .filter(|method| extends(method, receiver))
+            .any(|method| owned_by(method, class) && (!fitting || takes(method, site.arity)))
+    };
+    let holder = above()
+        .find(|class| holds(class, true))
+        .or_else(|| above().find(|class| holds(class, false)));
+
+    let mut found: Vec<Reached> = Vec::new();
+    if let Some(holder) = holder {
+        let own = asked
+            .iter()
+            .filter(|method| owned_by(method, holder))
             .collect();
+        found.extend(
+            prefer_fitting(own, site.arity)
+                .into_iter()
+                .map(|definition| Reached {
+                    definition,
+                    stands_in_for: None,
+                }),
+        );
     }
-    prefer_fitting(found, site.arity)
+
+    // `base.Save()` and `Type.Save()` run what they name.
+    if site.receiver_form == Some(ReceiverForm::Indirect) {
+        let replaceable = match holder {
+            Some(holder) => named
+                .iter()
+                .any(|method| method.is_virtual && owned_by(method, holder)),
+            None => true,
+        };
+        if replaceable {
+            // The types whose method may run: each below the receiver, and
+            // what it inherits. In `class File : Base, IStore`, `Base` may
+            // have what `IStore` asks for.
+            let mut below = BTreeSet::new();
+            for class in types.descendants(receiver) {
+                below.extend(
+                    types
+                        .ancestors(&class)
+                        .into_iter()
+                        .filter(|above| !ancestors.iter().any(|known| same_type(known, above))),
+                );
+                below.insert(class);
+            }
+            let stand_ins = asked
+                .iter()
+                .filter(|method| {
+                    !found
+                        .iter()
+                        .any(|known| std::ptr::eq(known.definition, *method))
+                        && !holder.is_some_and(|holder| owned_by(method, holder))
+                        && method
+                            .qualifier
+                            .as_deref()
+                            .is_some_and(|owner| below.iter().any(|class| same_type(class, owner)))
+                })
+                .collect();
+            found.extend(
+                prefer_fitting(stand_ins, site.arity)
+                    .into_iter()
+                    .map(|definition| Reached {
+                        definition,
+                        stands_in_for: Some(holder.unwrap_or(receiver).to_string()),
+                    }),
+            );
+        }
+    }
+
+    if found.is_empty() && holder.is_none() {
+        let extensions = asked
+            .iter()
+            .filter(|method| above().any(|class| extends(method, class)))
+            .collect();
+        found.extend(
+            prefer_fitting(extensions, site.arity)
+                .into_iter()
+                .map(|definition| Reached {
+                    definition,
+                    stands_in_for: None,
+                }),
+        );
+    }
+    found
 }
 
 /// The overloads that take the arguments of a call, or all of them where
@@ -277,22 +468,63 @@ fn prefer_fitting(mut methods: Vec<&FunctionInfo>, given: Option<u32>) -> Vec<&F
 
 /// Whether a method extends this type, named by any suffix of its path.
 fn extends(method: &FunctionInfo, receiver: &str) -> bool {
-    extended_type(method).flatten().is_some_and(|extended| {
-        qualifier_matches_path(&extended, receiver) || qualifier_matches_path(receiver, &extended)
-    })
+    extended_type(method)
+        .flatten()
+        .is_some_and(|extended| same_type(&extended, receiver))
+}
+
+/// Whether a call on this type could be one of `asked`, though the tree does
+/// not show it.
+pub(crate) fn may_reach(
+    receiver: &str,
+    asked: &[FunctionInfo],
+    named: &[FunctionInfo],
+    types: &Types,
+) -> bool {
+    may_extend(receiver, asked, named, types)
+        || (!types.has(receiver)
+            && !named.iter().any(|method| extends(method, receiver))
+            && asked
+                .iter()
+                .any(|method| overrides_library(method, named, types)))
+}
+
+/// Whether a method overrides one of a library. `Blob : MemoryStream` that
+/// overrides `Read` is reached through `Stream`, and that a `MemoryStream`
+/// is a `Stream` is not in the tree.
+fn overrides_library(method: &FunctionInfo, named: &[FunctionInfo], types: &Types) -> bool {
+    let head = method.body.split(['(', '{']).next().unwrap_or_default();
+    let Some(owner) = method.qualifier.as_deref() else {
+        return false;
+    };
+    head.split_whitespace().any(|word| word == "override")
+        && !types.ancestors(owner).iter().any(|above| {
+            named
+                .iter()
+                .any(|other| other.qualifier.as_deref() == Some(above.as_str()))
+        })
 }
 
 /// Whether a call on this type could be one of the extension methods in
 /// `asked`, though nothing here says so: no method of the name belongs to
 /// the type or extends it.
-pub(crate) fn may_extend(receiver: &str, asked: &[FunctionInfo], named: &[FunctionInfo]) -> bool {
+fn may_extend(
+    receiver: &str,
+    asked: &[FunctionInfo],
+    named: &[FunctionInfo],
+    types: &Types,
+) -> bool {
+    let ancestors = types.ancestors(receiver);
+    let mut above = std::iter::once(receiver).chain(ancestors.iter().map(String::as_str));
     asked.iter().any(|method| extended_type(method).is_some())
-        && !named.iter().any(|method| {
-            method
-                .qualifier
-                .as_deref()
-                .is_some_and(|owner| qualifier_matches_path(owner, receiver))
-                || extends(method, receiver)
+        && !above.any(|class| {
+            named.iter().any(|method| {
+                method
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|owner| qualifier_matches_path(owner, class))
+                    || extends(method, class)
+            })
         })
 }
 
@@ -489,5 +721,126 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    fn call(source: &str, asked: &str, line: u32) -> Vec<String> {
+        let analysis = crate::TreeSitterAnalyzer::new()
+            .unwrap()
+            .analyze_source_with_metadata(source, std::path::Path::new("a.cs"), "hash", None)
+            .unwrap();
+        let mut types = Types::new(analysis.types);
+        types.add_bases(analysis.base_classes);
+        let site = analysis
+            .dispatch_sites
+            .iter()
+            .find(|site| site.line == line && site.member == asked)
+            .unwrap();
+        let named: Vec<FunctionInfo> = analysis
+            .functions
+            .into_iter()
+            .filter(|method| method.name == asked)
+            .collect();
+        let receiver = site.receiver_type.as_deref().unwrap();
+        let mut found: Vec<String> = reached(site, receiver, &named, &named, &types)
+            .into_iter()
+            .map(|found| {
+                let owner = found.definition.qualifier.as_deref().unwrap();
+                match found.stands_in_for {
+                    Some(held) => format!("{owner} for {held}"),
+                    None => owner.to_string(),
+                }
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    const TREE: &str = "\
+interface IStore { void Save(int a); }
+class Base { public virtual void Load() { } public void Own() { } public void Dispose() { } }
+class FileStore : Base, IStore { public override void Load() { } public void Save(int a) { } }
+class WebStore : FileStore { public override void Load() { } }
+class Log { public void Save(int a) { } public void Load() { } }
+class Door : IDisposable { public void Dispose() { } }
+class Keep : Base, IDisposable { }
+class User {
+    void F(IStore a) { a.Save(1); }
+    void F(Base a) { a.Load(); }
+    void F(FileStore a) { a.Load(); }
+    void F(WebStore a) { a.Own(); }
+    void F(WebStore a) { a.Save(1); }
+    void F(System.IDisposable a) { a.Dispose(); }
+}
+class Late : Base { public override void Load() { base.Load(); } }
+";
+
+    #[test]
+    fn a_call_reaches_what_can_stand_in_for_the_method_it_names() {
+        for (line, member, found) in [
+            (9, "Save", &["FileStore for IStore", "IStore"][..]),
+            (
+                10,
+                "Load",
+                &[
+                    "Base",
+                    "FileStore for Base",
+                    "Late for Base",
+                    "WebStore for Base",
+                ],
+            ),
+            (11, "Load", &["FileStore", "WebStore for FileStore"]),
+            // Inherited through two classes.
+            (12, "Own", &["Base"]),
+            (13, "Save", &["FileStore"]),
+            // The interface is not in the tree; the types that name it are.
+            // `Keep` has the method from `Base`.
+            (
+                14,
+                "Dispose",
+                &[
+                    "Base for System::IDisposable",
+                    "Door for System::IDisposable",
+                ],
+            ),
+            // `base.` runs the base's own.
+            (16, "Load", &["Base"]),
+        ] {
+            assert_eq!(call(TREE, member, line), found, "line {line}");
+        }
+    }
+
+    #[test]
+    fn an_override_of_a_library_method_may_be_called_through_the_library() {
+        let analysis = crate::TreeSitterAnalyzer::new()
+            .unwrap()
+            .analyze_source_with_metadata(
+                "class Blob : MemoryStream { public override int Read() { return 0; } }\n\
+                 class Page { public virtual int Read() { return 0; } }\n\
+                 class Book : Page { public override int Read() { return 1; } }\n",
+                std::path::Path::new("a.cs"),
+                "hash",
+                None,
+            )
+            .unwrap();
+        let mut types = Types::new(analysis.types);
+        types.add_bases(analysis.base_classes);
+        let named = analysis.functions;
+        for (owner, receiver, found) in [
+            ("Blob", "Stream", true),
+            ("Blob", "Page", false),
+            ("Page", "Stream", false),
+            ("Book", "Stream", false),
+        ] {
+            let asked: Vec<FunctionInfo> = named
+                .iter()
+                .filter(|method| method.qualifier.as_deref() == Some(owner))
+                .cloned()
+                .collect();
+            assert_eq!(
+                may_reach(receiver, &asked, &named, &types),
+                found,
+                "{owner} through {receiver}"
+            );
+        }
     }
 }

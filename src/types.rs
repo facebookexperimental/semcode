@@ -1691,7 +1691,7 @@ impl DispatchKind {
 
 /// How the receiver variable is declared: by value or through a
 /// pointer or a reference. Stored, so values are append-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReceiverForm {
     /// The receiver holds the value itself (`Base b`).
     Object,

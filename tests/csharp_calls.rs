@@ -26,7 +26,7 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 /// Two classes with a `Load`, each calling its own `Refresh`; a window in
 /// two parts, whose clock is declared in the part that does not use it.
-const FIXTURE: [(&str, &str); 8] = [
+const FIXTURE: [(&str, &str); 9] = [
     (
         "src/Orders.cs",
         "namespace Shop.Orders;\n\
@@ -136,6 +136,27 @@ const FIXTURE: [(&str, &str); 8] = [
              }\n\
          }\n",
     ),
+    (
+        "src/Stores.cs",
+        "namespace Shop.Stores;\n\
+         public interface IStore { void Save(int item); }\n\
+         public abstract class Base\n\
+         {\n\
+             public virtual void Load() { }\n\
+             public Shop.Timer Clock;\n\
+             protected void Log() { }\n\
+         }\n\
+         public class FileStore : Base, IStore\n\
+         {\n\
+             public override void Load() { base.Load(); Log(); }\n\
+             public void Save(int item) { Clock.Tick(); }\n\
+         }\n\
+         public class Copier\n\
+         {\n\
+             void Copy(IStore to, Base from) { from.Load(); to.Save(1); }\n\
+             void Reload(FileStore store) { store.Load(); }\n\
+         }\n",
+    ),
 ];
 
 async fn index_fixture() -> (tempfile::TempDir, Arc<DatabaseManager>, String) {
@@ -237,13 +258,14 @@ async fn callers_of_a_method_are_those_of_its_own_type() {
 async fn a_receiver_declared_elsewhere_is_typed_from_the_index() {
     let (_dir, db, sha) = index_fixture().await;
 
-    // A field in the other part of the class, and a property of a type that
-    // is named with its namespace.
+    // A field in the other part of the class, a property of a type that is
+    // named with its namespace, and a field of a base class.
     assert_eq!(
         callers(&db, "Timer::Tick", &sha).await,
         [
             "Click at editor/Prefs.cs:4",
-            "OnOpen at tools/WindowEvents.cs:9"
+            "OnOpen at tools/WindowEvents.cs:9",
+            "Save at src/Stores.cs:12"
         ]
     );
     for (method, line) in [
@@ -390,4 +412,46 @@ async fn a_dotted_name_is_read_as_an_owner_path() {
     assert!(text.contains("tools/WindowEvents.cs:9"), "{text}");
     let text = calls_text(&db, "UserList.Load", &sha).await;
     assert!(text.contains("Shop::Users::UserList::Refresh"), "{text}");
+}
+
+#[tokio::test]
+async fn a_call_through_an_interface_or_a_base_is_a_caller() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    assert_eq!(
+        callers(&db, "FileStore::Save", &sha).await,
+        ["Copy at src/Stores.cs:16"]
+    );
+    assert_eq!(
+        callers(&db, "IStore::Save", &sha).await,
+        ["Copy at src/Stores.cs:16"]
+    );
+    assert_eq!(
+        callers(&db, "FileStore::Load", &sha).await,
+        ["Copy at src/Stores.cs:16", "Reload at src/Stores.cs:17"]
+    );
+    // `base.Load()` runs the base's own; `store.Load()` never does.
+    assert_eq!(
+        callers(&db, "Base::Load", &sha).await,
+        ["Copy at src/Stores.cs:16", "Load at src/Stores.cs:11"]
+    );
+    let text = callers_text(&db, "FileStore::Save", &sha).await;
+    assert!(text.contains("IStore"), "{text}");
+    let text = calls_text(&db, "Copier::Copy", &sha).await;
+    assert!(text.contains("Shop::Stores::FileStore::Save"), "{text}");
+    assert!(text.contains("Shop::Stores::Base::Load"), "{text}");
+}
+
+#[tokio::test]
+async fn an_inherited_member_is_found_through_the_bases() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    assert_eq!(
+        callers(&db, "Base::Log", &sha).await,
+        ["Load at src/Stores.cs:11"]
+    );
+    // `Clock` is a field of the base.
+    assert!(callers(&db, "Timer::Tick", &sha)
+        .await
+        .contains(&"Save at src/Stores.cs:12".to_string()));
 }
