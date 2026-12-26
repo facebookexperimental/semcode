@@ -89,6 +89,95 @@ pub struct DefinitionSite {
     pub qualifier: Option<String>,
 }
 
+/// Which definition of a name a reader asks about, written behind the name as
+/// `@file:line`: overloads have nothing else that tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefinitionPlace<'a> {
+    pub file: &'a str,
+    pub line: u32,
+}
+
+impl DefinitionPlace<'_> {
+    /// Whether the place is in this definition: any of its lines, in a file
+    /// named by its path or by the end of it.
+    pub fn is_in(&self, definition: &FunctionInfo) -> bool {
+        let named = definition
+            .file_path
+            .strip_suffix(self.file)
+            .is_some_and(|before| before.is_empty() || before.ends_with('/'));
+        named && (definition.line_start..=definition.line_end).contains(&self.line)
+    }
+}
+
+impl std::fmt::Display for DefinitionPlace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
+}
+
+/// The name in `name@file:line`, and the place. Anything else is a name.
+pub fn split_definition_place(asked: &str) -> (&str, Option<DefinitionPlace<'_>>) {
+    // The first `@` after the name's first character: C# writes a name that
+    // is a keyword as `@event`, and a path can hold one too.
+    let split = asked
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| *c == '@')
+        .map(|(at, _)| (&asked[..at], &asked[at + 1..]));
+    if let Some((name, place)) = split {
+        if let Some((file, line)) = place.rsplit_once(':') {
+            if let (false, Ok(line)) = (file.is_empty(), line.parse()) {
+                let file = file.strip_prefix("./").unwrap_or(file);
+                return (name, Some(DefinitionPlace { file, line }));
+            }
+        }
+    }
+    (asked, None)
+}
+
+/// What a call-graph query asked about, and what that is at this revision.
+#[derive(Debug, Clone)]
+pub struct AskedFunction {
+    /// The name as the index spells it, with its owner where one definition
+    /// was picked.
+    pub name: String,
+    /// The place that picked a definition, as the reader wrote it.
+    pub place: Option<String>,
+    pub resolution: Resolution,
+}
+
+impl AskedFunction {
+    /// The definition the reader picked, where the query names one.
+    pub fn picked(&self) -> Option<&FunctionInfo> {
+        match &self.resolution {
+            Resolution::Chosen(chosen) if self.place.is_some() => Some(&chosen.function),
+            _ => None,
+        }
+    }
+
+    /// Drop what other definitions of the name dispatch, where the reader
+    /// picked one.
+    pub fn keep_own(
+        &self,
+        dispatched: &mut std::collections::HashMap<String, Vec<ResolvedDispatch>>,
+    ) {
+        dispatched.retain(|caller, sites| {
+            if *caller == self.name {
+                sites.retain(|site| self.holds(&site.file_path, site.line));
+            }
+            !sites.is_empty()
+        });
+    }
+
+    /// Whether a line can belong to the answer: not to another definition
+    /// where the reader picked one.
+    pub fn holds(&self, file: &str, line: u32) -> bool {
+        self.picked().is_none_or(|one| {
+            one.file_path == file && (one.line_start..=one.line_end).contains(&line)
+        })
+    }
+}
+
 /// " under <guard>" for a definition inside a conditional, nothing at file
 /// scope: the words that tell two arms of one name in one file apart.
 pub fn under(guard: Option<&str>) -> String {
@@ -638,10 +727,24 @@ impl Surface {
     }
 
     /// How to list every definition of a name here.
-    fn list_all(self, name: &str) -> String {
+    pub fn list_all(self, name: &str) -> String {
         match self {
             Surface::Repl => format!("'func {name}' lists them all"),
             Surface::Mcp => format!("find_function '{name}' lists them all"),
+        }
+    }
+
+    /// The query that asks a command about one definition of a name.
+    pub fn ask_one(self, command: &str, definition: &FunctionInfo) -> String {
+        let one = format!(
+            "{}@{}:{}",
+            qualified_name(&definition.name, definition.qualifier.as_deref()),
+            definition.file_path,
+            definition.line_start
+        );
+        match self {
+            Surface::Repl => format!("'{command} {one}'"),
+            Surface::Mcp => format!("find_{command} '{one}'"),
         }
     }
 }
@@ -660,6 +763,19 @@ impl ChosenDefinition {
             function,
             others: Vec::new(),
         }
+    }
+
+    /// Whether a call by name alone can reach another definition than this
+    /// one in the same build: an overload in its file.
+    pub fn has_overloads(&self) -> bool {
+        self.others.iter().any(|site| {
+            site.file_path == self.function.file_path
+                && site.qualifier == self.function.qualifier
+                && !match (site.guard.as_deref(), self.function.guard.as_deref()) {
+                    (Some(one), Some(other)) => crate::guard::excludes(one, other),
+                    _ => false,
+                }
+        })
     }
 
     /// What to tell a reader before an answer about one of several definitions.
@@ -2606,6 +2722,33 @@ mod ambiguity_note_tests {
         };
         let note = chosen.ambiguity_note(Surface::Repl).unwrap();
         assert!(!note.contains("one definition per architecture"), "{note}");
+    }
+}
+
+#[cfg(test)]
+mod definition_place_tests {
+    use super::*;
+
+    #[test]
+    fn a_place_follows_the_name() {
+        let place = |file, line| Some(DefinitionPlace { file, line });
+        for (asked, name, at) in [
+            (
+                "Cart::add@src/cart.h:12",
+                "Cart::add",
+                place("src/cart.h", 12),
+            ),
+            ("add@./cart.h:12", "add", place("cart.h", 12)),
+            ("@event@a@b/E.cs:3", "@event", place("a@b/E.cs", 3)),
+            ("operator()@a.h:1", "operator()", place("a.h", 1)),
+            ("Cart::add", "Cart::add", None),
+            ("memcpy@GLIBC_2.2.5", "memcpy@GLIBC_2.2.5", None),
+            ("add@cart.h", "add@cart.h", None),
+            ("add@:12", "add@:12", None),
+            ("src/cart.h:12", "src/cart.h:12", None),
+        ] {
+            assert_eq!(split_definition_place(asked), (name, at), "{asked}");
+        }
     }
 }
 

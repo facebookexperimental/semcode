@@ -489,30 +489,28 @@ async fn mcp_show_callers(
     let mut buffer = Vec::new();
 
     // Write the header message
-    let spelled = db.csharp_spelling(function_name, git_sha).await?;
-    let function_name = spelled.as_deref().unwrap_or(function_name);
+    let asked = db.ask_function(function_name, git_sha, pin).await?;
+    let function_name = asked.name.as_str();
     writeln!(buffer, "Finding all functions that call: {function_name}")?;
 
     // Read first: a method called only through receivers has callers, and the
     // direct section must not say otherwise above the section listing them.
-    let indirect = db.find_indirect_callers(function_name, git_sha).await?;
+    let about = db
+        .find_indirect_callers_about(function_name, asked.picked(), git_sha)
+        .await?;
+    let indirect = &about.callers;
     let called_through_receivers = indirect.iter().any(|caller| caller.is_confident());
 
     // Find function or macro - both are stored in the functions table
     // Macros are distinguished by having an empty return_type
-    let resolution = db
-        .find_function_git_aware_reporting(function_name, git_sha, pin)
-        .await?;
-
-    match resolution {
+    match &asked.resolution {
         Resolution::Chosen(chosen) => {
             // Callers are found by name, and a name can belong to several
             // functions. An agent reading this has no other way to learn that.
-            if let Some(note) = chosen.ambiguity_note(Surface::Mcp) {
-                writeln!(buffer, "Ambiguous: {note}")?;
-            }
-            let entity = chosen.function;
-            let is_macro = semcode::is_macro_row(&entity);
+            semcode::callchain::write_subject(&asked, chosen, Surface::Mcp, &mut buffer)?;
+            semcode::callchain::write_left_out(&about, "callers", Surface::Mcp, &mut buffer)?;
+            let entity = &chosen.function;
+            let is_macro = semcode::is_macro_row(entity);
             let entity_type = if is_macro { "macro" } else { "function" };
 
             // Callers of THIS definition, not of the name: a caller in
@@ -531,7 +529,8 @@ async fn mcp_show_callers(
                 // unless the line says which build it counted.
                 writeln!(
                     buffer,
-                    "Info: No functions call {entity_type} '{function_name}'{}{}",
+                    "Info: No functions call {entity_type} '{}'{}{}",
+                    about.subject(function_name, entity),
                     scope_suffix(subject_context),
                     absence_suffix(db, git_sha).await
                 )?;
@@ -593,6 +592,7 @@ async fn mcp_show_callers(
                         _ => {}
                     }
                 }
+                semcode::callchain::write_by_name_caveat(chosen, &mut buffer)?;
             }
         }
         Resolution::NoneAdmitted { candidates } => {
@@ -601,8 +601,12 @@ async fn mcp_show_callers(
             writeln!(
                 buffer,
                 "Error: '{function_name}' has {}",
-                semcode::callchain::elsewhere_note(&candidates, pin)
+                semcode::callchain::asked_elsewhere_note(&asked, candidates, pin)
             )?;
+            // The callers of another definition are no answer to this.
+            if asked.place.is_some() {
+                return Ok(String::from_utf8_lossy(&buffer).to_string());
+            }
         }
         Resolution::NotFound => {
             writeln!(
@@ -613,7 +617,7 @@ async fn mcp_show_callers(
         }
     }
 
-    write_indirect_callers(&indirect, &mut buffer)?;
+    write_indirect_callers(indirect, &mut buffer)?;
 
     // Same macro-via edges as the REPL callers path.
     semcode::callchain::write_via_callers(db, function_name, git_sha, pin, &mut buffer).await?;
@@ -807,29 +811,23 @@ async fn mcp_show_calls(
     let mut buffer = Vec::new();
 
     // Write the header message
-    let spelled = db.csharp_spelling(function_name, git_sha).await?;
-    let function_name = spelled.as_deref().unwrap_or(function_name);
+    let asked = db.ask_function(function_name, git_sha, pin).await?;
+    let function_name = asked.name.as_str();
     writeln!(buffer, "Finding all functions called by: {function_name}")?;
 
     // Find function or macro - both are stored in the functions table
     // Macros are distinguished by having an empty return_type
-    let resolution = db
-        .find_function_git_aware_reporting(function_name, git_sha, pin)
-        .await?;
-
-    match resolution {
+    match &asked.resolution {
         Resolution::Chosen(chosen) => {
-            if let Some(note) = chosen.ambiguity_note(Surface::Mcp) {
-                writeln!(buffer, "Ambiguous: {note}")?;
-            }
-            let entity = chosen.function;
-            let is_macro = semcode::is_macro_row(&entity);
+            semcode::callchain::write_subject(&asked, chosen, Surface::Mcp, &mut buffer)?;
+            let entity = &chosen.function;
+            let is_macro = semcode::is_macro_row(entity);
             let entity_type = if is_macro { "Macro" } else { "Function" };
 
             // What this definition calls is answered within its own build and
             // translation unit.
             let subject_context = Context::In(domain_of(&entity.file_path));
-            let root_arms = db.get_definition_arms(&entity, git_sha).await?;
+            let root_arms = db.get_definition_arms(entity, git_sha).await?;
             let call_edges = semcode::callchain::callees_from_arms(&root_arms);
 
             // A call through a typed receiver reaches a definition no
@@ -841,7 +839,12 @@ async fn mcp_show_calls(
                 .unwrap_or_default();
             let typed: Vec<_> = dispatched
                 .get(function_name)
-                .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
+                .map(|sites| {
+                    sites
+                        .iter()
+                        .filter(|site| site.typed_method && asked.holds(&site.file_path, site.line))
+                        .collect()
+                })
                 .unwrap_or_default();
             // Handed functions count as callees: resolve them before the
             // info line below, which is only true when every list,
@@ -901,7 +904,7 @@ async fn mcp_show_calls(
                     semcode::callchain::write_callee_details_for_arms(
                         db,
                         edge,
-                        &entity,
+                        entity,
                         &root_arms,
                         pin,
                         git_sha,
@@ -944,19 +947,14 @@ async fn mcp_show_calls(
                     }
                 }
             }
-            semcode::callchain::write_unplaced_csharp_calls(
-                db,
-                function_name,
-                git_sha,
-                &mut buffer,
-            )
-            .await?;
+            semcode::callchain::write_unplaced_csharp_calls(db, &asked, git_sha, &mut buffer)
+                .await?;
         }
         Resolution::NoneAdmitted { candidates } => {
             writeln!(
                 buffer,
                 "Error: '{function_name}' has {}",
-                semcode::callchain::elsewhere_note(&candidates, pin)
+                semcode::callchain::asked_elsewhere_note(&asked, candidates, pin)
             )?;
         }
         Resolution::NotFound => {
@@ -2277,6 +2275,9 @@ async fn mcp_show_callchain_with_limits(
     // Use a buffer to capture the output - this will match the query tool's efficient implementation
     let mut buffer = Vec::new();
 
+    let asked = db.ask_function(function_name, git_sha, pin).await?;
+    let function_name = asked.name.as_str();
+
     // Write header to match query tool output format
     writeln!(buffer, "Building call chain for: {function_name}")?;
     writeln!(buffer, "Git SHA: {git_sha}")?;
@@ -2290,10 +2291,7 @@ async fn mcp_show_callchain_with_limits(
     // by temporarily redirecting stdout to capture the output
 
     // First, check if function exists
-    let chosen_opt = match db
-        .find_function_git_aware_reporting(function_name, git_sha, pin)
-        .await?
-    {
+    let chosen_opt = match &asked.resolution {
         Resolution::Chosen(chosen) => Some(chosen),
         Resolution::NoneAdmitted { candidates } => {
             // The name is defined, just not in the build this chain was
@@ -2302,7 +2300,7 @@ async fn mcp_show_callchain_with_limits(
             writeln!(
                 buffer,
                 "Error: '{function_name}' has {}",
-                semcode::callchain::elsewhere_note(&candidates, pin)
+                semcode::callchain::asked_elsewhere_note(&asked, candidates, pin)
             )?;
             None
         }
@@ -2335,13 +2333,11 @@ async fn mcp_show_callchain_with_limits(
     // Get the function info first. One chain starts at one definition, so the
     // chain says which one rather than reading as the tree having one.
     if let Some(chosen) = chosen_opt {
-        if let Some(note) = chosen.ambiguity_note(Surface::Mcp) {
-            writeln!(buffer, "Ambiguous: {note}")?;
-        }
-        let func = chosen.function;
+        semcode::callchain::write_subject(&asked, chosen, Surface::Mcp, &mut buffer)?;
+        let func = &chosen.function;
         // What every arm of the root asserts: the root's callees are the union
         // over those arms, so only these facts hold on all of their paths.
-        let root_arms = db.get_definition_arms(&func, git_sha).await?;
+        let root_arms = db.get_definition_arms(func, git_sha).await?;
         let root_facts =
             semcode::guard::shared_facts(root_arms.iter().map(|arm| arm.function.guard.as_deref()));
         // Every hop of this chain is about the definition the root resolved
@@ -2376,9 +2372,12 @@ async fn mcp_show_callchain_with_limits(
         // without this the reverse side of the chain is silent about it while
         // find_callers answers from the same index.
         let dispatched = if up_levels > 0 {
-            semcode::callchain::write_indirect_reverse_chain(
+            let about = db
+                .find_indirect_callers_about(function_name, asked.picked(), git_sha)
+                .await?;
+            semcode::callchain::write_indirect_reverse_chain_about(
                 db,
-                function_name,
+                &about,
                 git_sha,
                 up_levels.saturating_sub(1),
                 if calls_limit == 0 {
@@ -2386,6 +2385,7 @@ async fn mcp_show_callchain_with_limits(
                 } else {
                     calls_limit
                 },
+                Surface::Mcp,
                 &mut buffer,
             )
             .await?
@@ -2529,12 +2529,13 @@ async fn mcp_show_callchain_with_limits(
                     calls_limit
                 )?;
             }
+            semcode::callchain::write_by_name_caveat(chosen, &mut buffer)?;
         }
 
         if !callees.is_empty() && down_levels > 0 {
             semcode::callchain::write_forward_callchain_with_limits(
                 db,
-                &func,
+                func,
                 &root_arms,
                 &root_facts,
                 git_sha,
@@ -2554,7 +2555,10 @@ async fn mcp_show_callchain_with_limits(
         // says nothing reads as a chain that ended.
         let mut reachable: Vec<String> = vec![function_name.to_string()];
         reachable.extend(callees.iter().map(|edge| edge.callee().to_string()));
-        let outgoing_dispatches = db.resolve_dispatches_in(&reachable, git_sha).await;
+        let mut outgoing_dispatches = db.resolve_dispatches_in(&reachable, git_sha).await;
+        if let Ok(dispatched) = &mut outgoing_dispatches {
+            asked.keep_own(dispatched);
+        }
         let has_outgoing_dispatches = outgoing_dispatches
             .as_ref()
             .is_ok_and(|sites| !sites.is_empty());
@@ -3094,7 +3098,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "The name of the function to find callers for"
+                        "description": "The name of the function to find callers for, or name@file:line for one of its definitions (an overload)"
                     },
                     "scope": {
                         "type": "object",
@@ -3208,7 +3212,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "The name of the function to find calls for"
+                        "description": "The name of the function to find calls for, or name@file:line for one of its definitions (an overload)"
                     },
                     "scope": {
                         "type": "object",
@@ -3241,7 +3245,7 @@ fn get_tool_schema(name: &str) -> Option<Value> {
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "The name of the function to analyze the call chain for"
+                        "description": "The name of the function to analyze the call chain for, or name@file:line for one of its definitions (an overload)"
                     },
                     "scope": {
                         "type": "object",
@@ -9005,7 +9009,9 @@ mod tests {
         std::fs::write(
             repo.join("door.cpp"),
             "struct Door {\n\tvoid open() {}\n\tvoid shut() {}\n};\n\
-             void enter()\n{\n\tDoor d;\n\td.open();\n}\n",
+             void enter()\n{\n\tDoor d;\n\td.open();\n}\n\
+             struct Lock {\n\tvoid turn(int) {}\n\tvoid turn(int, int) {}\n};\n\
+             void twice()\n{\n\tLock l;\n\tl.turn(1, 2);\n}\n",
         )
         .unwrap();
         git(&["add", "."]);
@@ -9041,5 +9047,37 @@ mod tests {
             .await
             .unwrap();
         assert!(text.contains("No functions call"), "{text}");
+
+        // An overload without a caller points at the one that has it.
+        let text = mcp_show_callers(&db, "Lock::turn", &sha, Context::Any)
+            .await
+            .unwrap();
+        assert!(!text.contains("twice"), "{text}");
+        assert!(
+            text.contains("No functions call function 'Lock::turn@door.cpp:11'"),
+            "{text}"
+        );
+        assert!(
+            text.contains("find_callers 'Lock::turn@door.cpp:12' for (int, int): 1 call site"),
+            "{text}"
+        );
+        let text = mcp_show_callers(&db, "Lock::turn@door.cpp:99", &sha, Context::Any)
+            .await
+            .unwrap();
+        assert!(
+            text.contains("no single definition at door.cpp:99"),
+            "{text}"
+        );
+        assert!(!text.contains("Callers ==="), "{text}");
+        let picked = "Lock::turn@door.cpp:12";
+        let text = mcp_show_callers(&db, picked, &sha, Context::Any)
+            .await
+            .unwrap();
+        assert!(text.contains("twice at door.cpp:17"), "{text}");
+        assert!(!text.contains("No functions call"), "{text}");
+        let text = mcp_show_callchain_with_limits(&db, picked, &sha, 2, 3, 15, Context::Any)
+            .await
+            .unwrap();
+        assert!(text.contains(":17) calls"), "{text}");
     }
 }

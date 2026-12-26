@@ -158,6 +158,7 @@ These functions all have -v to show you paths and git file shas
 
 ```
 semcode> callers mutex_lock               # Show what calls mutex_lock
+semcode> callers Cart::add@src/cart.h:12  # The same for one of several definitions
 semcode> calls schedule                   # Show what schedule calls
 semcode --include-profile linux           # Enable Linux Kbuild include search roots
 semcode --include-path include            # Add explicit repo-relative #include search root

@@ -294,6 +294,8 @@ async fn show_callchain_with_limits(
     calls_limit: usize,
     pin: semcode::domain::Context,
 ) -> Result<()> {
+    let asked = db.ask_function(function_name, git_sha, pin).await?;
+    let function_name = asked.name.as_str();
     println!("Building call chain for: {}", function_name.cyan());
     println!("Git SHA: {}", git_sha.bright_black());
     println!(
@@ -302,14 +304,18 @@ async fn show_callchain_with_limits(
     );
 
     // First, check if function exists using git-aware query
-    let chosen_opt = db
-        .find_function_git_aware_reporting(function_name, git_sha, pin)
-        .await?
-        .chosen();
-
-    let chosen = match chosen_opt {
-        Some(chosen) => chosen,
-        None => {
+    let chosen = match &asked.resolution {
+        semcode::Resolution::Chosen(chosen) => chosen,
+        semcode::Resolution::NoneAdmitted { candidates } if asked.place.is_some() => {
+            println!(
+                "{} '{}' has {}",
+                "Error:".red(),
+                function_name,
+                semcode::callchain::asked_elsewhere_note(&asked, candidates, pin)
+            );
+            return Ok(());
+        }
+        _ => {
             println!(
                 "{} Function '{}' not found in database at git SHA {}",
                 "Error:".red(),
@@ -321,13 +327,16 @@ async fn show_callchain_with_limits(
     };
     // One chain, so one definition. Say so rather than presenting the choice
     // as the tree's only answer.
-    if let Some(note) = chosen.ambiguity_note(semcode::Surface::Repl) {
-        println!("{} {}", "Ambiguous:".bold().yellow(), note);
-    }
-    let func = chosen.function;
+    semcode::callchain::write_subject(
+        &asked,
+        chosen,
+        semcode::Surface::Repl,
+        &mut anstream::stdout(),
+    )?;
+    let func = &chosen.function;
     // What every arm of the root asserts: the root's callees are the union
     // over those arms, so only these facts hold on all of their paths.
-    let root_arms = db.get_definition_arms(&func, git_sha).await?;
+    let root_arms = db.get_definition_arms(func, git_sha).await?;
     let root_facts =
         semcode::guard::shared_facts(root_arms.iter().map(|arm| arm.function.guard.as_deref()));
 
@@ -362,9 +371,12 @@ async fn show_callchain_with_limits(
     // answers from the same index.
     let reached_through_pointer = if up_levels > 0 {
         let mut out = std::io::stdout();
-        semcode::callchain::write_indirect_reverse_chain(
+        let about = db
+            .find_indirect_callers_about(function_name, asked.picked(), git_sha)
+            .await?;
+        semcode::callchain::write_indirect_reverse_chain_about(
             db,
-            function_name,
+            &about,
             git_sha,
             up_levels.saturating_sub(1),
             if calls_limit == 0 {
@@ -372,6 +384,7 @@ async fn show_callchain_with_limits(
             } else {
                 calls_limit
             },
+            semcode::Surface::Repl,
             &mut out,
         )
         .await?
@@ -539,13 +552,14 @@ async fn show_callchain_with_limits(
                 calls_limit
             );
         }
+        semcode::callchain::write_by_name_caveat(chosen, &mut std::io::stdout())?;
     }
 
     if !callees.is_empty() && down_levels > 0 {
         let mut out = anstream::stdout();
         semcode::callchain::write_forward_callchain_with_limits(
             db,
-            &func,
+            func,
             &root_arms,
             &root_facts,
             git_sha,
@@ -566,7 +580,8 @@ async fn show_callchain_with_limits(
     // svc_xprt_ops::xpo_recvfrom.
     let mut reachable: Vec<String> = vec![function_name.to_string()];
     reachable.extend(callees.iter().map(|edge| edge.callee().to_string()));
-    let dispatched = db.resolve_dispatches_in(&reachable, git_sha).await?;
+    let mut dispatched = db.resolve_dispatches_in(&reachable, git_sha).await?;
+    asked.keep_own(&mut dispatched);
 
     if !dispatched.is_empty() {
         println!("\n{}", "=== Dispatches ===".bold().blue());
@@ -1375,6 +1390,7 @@ pub async fn handle_command(
                     "Usage: callers [-v] [--git <sha>] [--arch <arch>] <function_name>".red()
                 );
                 println!("  Find functions that call the given function, optionally at a specific git commit");
+                println!("  <function_name>@<file>:<line>: One of several definitions, such as an overload");
                 println!(
                     "  -v: Show verbose output with file paths, line numbers, and git file hashes"
                 );
@@ -1469,6 +1485,7 @@ pub async fn handle_command(
                     "Usage: calls [-v] [--git <sha>] [--arch <arch>] <function_name>".red()
                 );
                 println!("  Find functions called by the given function, optionally at a specific git commit");
+                println!("  <function_name>@<file>:<line>: One of several definitions, such as an overload");
                 println!(
                     "  -v: Show verbose output with file paths, line numbers, and git file hashes"
                 );
@@ -1493,6 +1510,7 @@ pub async fn handle_command(
                 println!(
                     "  Show call chain for the given function, optionally at a specific git commit"
                 );
+                println!("  <function_name>@<file>:<line>: One of several definitions, such as an overload");
                 println!(
                     "  --up <levels>:   Number of caller levels to show (default: 2, 0 = no limit)"
                 );

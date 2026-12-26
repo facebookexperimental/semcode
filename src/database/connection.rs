@@ -30,7 +30,8 @@ use crate::database::processed_files::{ProcessedFileRecord, ProcessedFileStore};
 use crate::database::vectors::VectorStore;
 use crate::treesitter_analyzer::TreeSitterAnalyzer;
 use crate::types::{
-    ChosenDefinition, DefinitionSite, FunctionInfo, ReceiverForm, Resolution, TypeInfo, TypedefInfo,
+    AskedFunction, ChosenDefinition, DefinitionSite, FunctionInfo, ReceiverForm, Resolution,
+    TypeInfo, TypedefInfo,
 };
 use crate::vectorizer::CodeVectorizer;
 use crate::workdir::WorkdirIndex;
@@ -2437,7 +2438,24 @@ impl DatabaseManager {
         target: &str,
         git_sha: &str,
     ) -> Result<Vec<crate::database::resolution::IndirectCaller>> {
-        use crate::database::resolution::{at_revision, group_by_data, indirect_callers};
+        Ok(self
+            .find_indirect_callers_about(target, None, git_sha)
+            .await?
+            .callers)
+    }
+
+    /// The same, about one definition of the name: the one the reader
+    /// picked, or else the one a query for the name chooses. The definitions
+    /// whose callers the answer leaves out come back with it.
+    pub async fn find_indirect_callers_about(
+        &self,
+        target: &str,
+        picked: Option<&FunctionInfo>,
+        git_sha: &str,
+    ) -> Result<crate::database::resolution::CallersAbout> {
+        use crate::database::resolution::{
+            at_revision, group_by_data, indirect_callers, CallersAbout, Evidence, OverloadTally,
+        };
 
         let manifest = self.git_manifest_cached(git_sha).await?;
 
@@ -2513,9 +2531,33 @@ impl DatabaseManager {
         self.type_chained_receivers(&mut sites, &manifest).await?;
         self.type_global_receivers(&mut sites, &manifest).await?;
 
+        // A typed row is a direct call to the definition its evidence names.
+        // Where the answer is about one overload of several same-file,
+        // same-owner definitions, rows reaching the other overloads do not
+        // belong under its heading: the call site records only the member
+        // name, so listing them here says another overload's callers are
+        // this one's. A bare name spanning several owners aggregates
+        // across the definitions it addresses by design, so the scoping
+        // stops there: each answer lists the callers of the definitions
+        // it is about.
+        let about = match picked {
+            Some(function) => Some(function.clone()),
+            None => self
+                .find_function_with_manifest_reporting(
+                    target,
+                    &manifest,
+                    crate::domain::Context::Any,
+                )
+                .await?
+                .chosen()
+                .filter(|chosen| !chosen.spans_owners())
+                .map(|chosen| chosen.function),
+        };
+        let mut tally = OverloadTally::new(about.as_ref(), picked.is_some());
+
         let mut found = indirect_callers(&registrations, &group_by_data(sites), &stated);
         found.extend(
-            self.typed_member_callers(member, target, &manifest, &found, git_sha)
+            self.typed_member_callers(member, target, &manifest, &found, git_sha, &mut tally)
                 .await?,
         );
         found.sort_by(|a, b| {
@@ -2537,39 +2579,27 @@ impl DatabaseManager {
                 ))
         });
         found.dedup();
-        // A typed row is a direct call to the definition its evidence names.
-        // Where the answer is about one overload of several same-file,
-        // same-owner definitions, rows reaching the other overloads do not
-        // belong under its heading: the call site records only the member
-        // name, so listing them here says another overload's callers are
-        // this one's. A bare name spanning several owners aggregates
-        // across the definitions it addresses by design, so the scoping
-        // stops there: each answer lists the callers of the definitions
-        // it is about.
-        if let Some(about) = self
-            .find_function_with_manifest_reporting(target, &manifest, crate::domain::Context::Any)
-            .await?
-            .chosen()
-        {
-            if !about.spans_owners() {
-                found.retain(|caller| {
-                    !matches!(&caller.evidence, crate::database::resolution::Evidence::TypedMethod {
-                        owner,
-                        definition_file,
-                        definition_line,
-                        ..
-                    } | crate::database::resolution::Evidence::Override {
-                        owner,
-                        definition_file,
-                        definition_line,
-                        ..
-                    } if Some(owner.as_str()) == about.function.qualifier.as_deref()
-                        && *definition_file == about.function.file_path
-                        && *definition_line != about.function.line_start)
-                });
+        found.retain(|caller| match &caller.evidence {
+            Evidence::TypedMethod {
+                owner,
+                definition_file,
+                definition_line,
+                ..
             }
-        }
-        Ok(found)
+            | Evidence::Override {
+                owner,
+                definition_file,
+                definition_line,
+                ..
+            } => !tally.leaves_out(Some(owner), definition_file, *definition_line),
+            Evidence::StatedAtSite | Evidence::Registered { .. } => true,
+        });
+        let (left_out, undecided) = tally.finish();
+        Ok(CallersAbout {
+            callers: found,
+            left_out,
+            undecided,
+        })
     }
 
     /// Callers that reach an inherent method through its receiver's type.
@@ -2593,21 +2623,23 @@ impl DatabaseManager {
         manifest: &crate::database::resolution::RevisionPaths,
         answered: &[crate::database::resolution::IndirectCaller],
         git_sha: &str,
+        tally: &mut crate::database::resolution::OverloadTally<'_>,
     ) -> Result<Vec<crate::database::resolution::IndirectCaller>> {
         use crate::database::resolution::{at_revision, Evidence, IndirectCaller};
 
         // The definitions the query addresses, owner-filtered the same way
         // the definition lookup filters them: a qualified query joins only
         // its owner's sites, a bare one joins every owner's.
-        let addressed = self.find_all_functions_git_aware(target, git_sha).await?;
-        let mut addressed: Vec<_> = addressed
-            .into_iter()
-            .filter(|func| func.qualifier.is_some())
-            .collect();
-        addressed.extend(
-            self.csharp_declarations(target, manifest, &addressed)
-                .await?,
-        );
+        // A Rust receiver type is recorded without its arguments, so a call
+        // on a `Slot<u16>` addresses `Slot<u8>::put` as well: where one of
+        // them was picked, the others have to compete for the call.
+        let target = match tally.picked() {
+            Some(one) if one.file_path.ends_with(".rs") => member,
+            _ => target,
+        };
+        let mut addressed = self.addressed_functions(target, git_sha, manifest).await?;
+        addressed.retain(|func| func.qualifier.is_some());
+        tally.define(&addressed);
         if addressed.is_empty() {
             return Ok(Vec::new());
         }
@@ -2692,7 +2724,8 @@ impl DatabaseManager {
                     .or_insert_with(|| {
                         super::csharp::reached(site, receiver_type, &addressed, &named, &csharp)
                     });
-                found.extend(Self::csharp_callers(site, reached));
+                tally.count(reached.iter().map(|one| one.definition));
+                found.extend(Self::csharp_callers(site, reached, tally));
                 continue;
             }
             let matching: Vec<_> = Self::prefer_overload(
@@ -2760,8 +2793,9 @@ impl DatabaseManager {
             // does not change with the order rows come back in.
             matching
                 .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            tally.count(matching.iter().copied());
             if !matching.is_empty() {
-                let exemplar = matching[0];
+                let exemplar = tally.preferred(&matching).unwrap_or(matching[0]);
                 found.push(IndirectCaller {
                     caller_name: site.caller_name.clone(),
                     site_file: site.file_path.clone(),
@@ -2820,6 +2854,7 @@ impl DatabaseManager {
                 .collect();
             overrides
                 .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
+            tally.count(overrides.iter().copied());
             // One row per override: the heading the query is about keeps
             // the row evidencing the definition it chose, the way the
             // static scoping below keeps the static row. The row carries
@@ -2871,6 +2906,22 @@ impl DatabaseManager {
         Ok(found)
     }
 
+    /// Every definition a target names, the C# methods without a body
+    /// included.
+    async fn addressed_functions(
+        &self,
+        target: &str,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Result<Vec<FunctionInfo>> {
+        let mut addressed = self.find_all_functions_git_aware(target, git_sha).await?;
+        addressed.extend(
+            self.csharp_declarations(target, manifest, &addressed)
+                .await?,
+        );
+        Ok(addressed)
+    }
+
     /// The C# methods a target names that have no body: a call on an
     /// interface is a call of the interface's method. One whose body is in
     /// `defined`, the other half of a partial method, is no second method.
@@ -2901,6 +2952,7 @@ impl DatabaseManager {
     fn csharp_callers(
         site: &crate::types::DispatchSite,
         reached: &[super::csharp::Reached],
+        tally: &crate::database::resolution::OverloadTally<'_>,
     ) -> Vec<crate::database::resolution::IndirectCaller> {
         use crate::database::resolution::{Evidence, IndirectCaller};
         let count = |held: &Option<String>, owner: &Option<String>| {
@@ -2912,25 +2964,30 @@ impl DatabaseManager {
                 })
                 .count()
         };
+        // Several overloads that fit are one answer about one call: the one
+        // asked about where it is among them.
+        let named: Vec<&FunctionInfo> = reached
+            .iter()
+            .filter(|one| one.stands_in_for.is_none())
+            .map(|one| one.definition)
+            .collect();
+        let answer = tally.preferred(&named).or(named.first().copied());
         let mut found: Vec<IndirectCaller> = Vec::new();
-        let mut answered = false;
         for one in reached {
             let owner = one.definition.qualifier.clone().unwrap_or_default();
             let definition_file = one.definition.file_path.clone();
             let definition_line = one.definition.line_start;
             let definition_count = count(&one.stands_in_for, &one.definition.qualifier);
             let evidence = match &one.stands_in_for {
-                // Several overloads that fit are one answer about one call.
-                None if answered => continue,
-                None => {
-                    answered = true;
-                    Evidence::TypedMethod {
-                        owner,
-                        definition_file,
-                        definition_line,
-                        definition_count,
-                    }
+                None if !answer.is_some_and(|named| std::ptr::eq(named, one.definition)) => {
+                    continue
                 }
+                None => Evidence::TypedMethod {
+                    owner,
+                    definition_file,
+                    definition_line,
+                    definition_count,
+                },
                 Some(held) => Evidence::Override {
                     owner,
                     definition_file,
@@ -4171,6 +4228,83 @@ impl DatabaseManager {
         let git_manifest = self.git_manifest_cached(git_sha).await?;
         self.find_function_with_manifest_reporting(name, &git_manifest, context)
             .await
+    }
+
+    /// Read what a call-graph query asks about: a name, or one definition of
+    /// it as `name@file:line`.
+    ///
+    /// Overloads share their name and their owner, so no spelling of the name
+    /// tells them apart; the place does. A place that names no single
+    /// definition of the name is no answer, and the candidates say where the
+    /// definitions are.
+    pub async fn ask_function(
+        &self,
+        asked: &str,
+        git_sha: &str,
+        context: crate::domain::Context,
+    ) -> Result<AskedFunction> {
+        let (name, place) = crate::types::split_definition_place(asked);
+        let spelled = self.csharp_spelling(name, git_sha).await?;
+        let name = spelled.unwrap_or_else(|| name.to_string());
+        let Some(place) = place else {
+            let resolution = self
+                .find_function_git_aware_reporting(&name, git_sha, context)
+                .await?;
+            return Ok(AskedFunction {
+                name,
+                place: None,
+                resolution,
+            });
+        };
+
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let rows = self.addressed_functions(&name, git_sha, &manifest).await?;
+        let (mut at, mut others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+            place.is_in(row) && context.admits(crate::domain::domain_of(&row.file_path))
+        });
+        // The first line of one definition can be inside another.
+        if at.iter().any(|row| row.line_start == place.line) {
+            let (first, inside) = at.into_iter().partition(|row| row.line_start == place.line);
+            at = first;
+            others.extend(inside);
+        }
+        let sites = |rows: Vec<FunctionInfo>| -> Vec<DefinitionSite> {
+            rows.into_iter()
+                .map(|row| DefinitionSite {
+                    file_path: row.file_path,
+                    line_start: row.line_start,
+                    guard: row.guard,
+                    qualifier: row.qualifier,
+                })
+                .collect()
+        };
+        let (name, resolution) = match at.len() {
+            0 if others.is_empty() => (name, Resolution::NotFound),
+            0 => {
+                let candidates = sites(others);
+                (name, Resolution::NoneAdmitted { candidates })
+            }
+            1 => {
+                let function = at.remove(0);
+                others.retain(|other| other.qualifier == function.qualifier);
+                (
+                    crate::types::qualified_name(&function.name, function.qualifier.as_deref()),
+                    Resolution::Chosen(Box::new(ChosenDefinition {
+                        function,
+                        others: sites(others),
+                    })),
+                )
+            }
+            _ => {
+                let candidates = sites(at);
+                (name, Resolution::NoneAdmitted { candidates })
+            }
+        };
+        Ok(AskedFunction {
+            name,
+            place: Some(place.to_string()),
+            resolution,
+        })
     }
 
     /// Find a function by name using a pre-generated git manifest (fast - no manifest regeneration)
