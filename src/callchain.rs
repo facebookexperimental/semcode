@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::database::macro_via::TruncCause;
-use crate::types::Handover;
+use crate::database::resolution::CallersAbout;
+use crate::types::{AskedFunction, Handover, Surface};
 use crate::{DatabaseManager, FunctionInfo};
 use anstream::stdout;
 use anyhow::Result;
@@ -1516,6 +1517,28 @@ pub fn elsewhere_note(
         crate::domain::Context::In(domain) => domain.describe(),
         crate::domain::Context::Any => "this build".to_string(),
     };
+    format!(
+        "no definition in {here}; defined at {}",
+        listed_sites(candidates)
+    )
+}
+
+/// The same for what a query asked about, which may name a place.
+pub fn asked_elsewhere_note(
+    asked: &AskedFunction,
+    candidates: &[crate::types::DefinitionSite],
+    context: crate::domain::Context,
+) -> String {
+    match &asked.place {
+        Some(place) => format!(
+            "no single definition at {place}; defined at {}",
+            listed_sites(candidates)
+        ),
+        None => elsewhere_note(candidates, context),
+    }
+}
+
+fn listed_sites(candidates: &[crate::types::DefinitionSite]) -> String {
     let mut sites: Vec<String> = candidates
         .iter()
         .map(|site| {
@@ -1531,7 +1554,7 @@ pub fn elsewhere_note(
         .collect();
     sites.sort();
     const SHOWN: usize = 3;
-    let listed = if sites.len() > SHOWN {
+    if sites.len() > SHOWN {
         format!(
             "{}, and {} more",
             sites[..SHOWN].join(", "),
@@ -1539,8 +1562,116 @@ pub fn elsewhere_note(
         )
     } else {
         sites.join(", ")
+    }
+}
+
+/// `(string, bool)`: what tells one overload from the next.
+fn parameter_types(function: &FunctionInfo) -> String {
+    let types: Vec<&str> = function
+        .parameters
+        .iter()
+        .map(|parameter| parameter.type_name.as_str())
+        .collect();
+    format!("({})", types.join(", "))
+}
+
+/// Which definition the answer is about: the choice made between several, or
+/// the one the reader picked.
+pub fn write_subject(
+    asked: &AskedFunction,
+    chosen: &crate::types::ChosenDefinition,
+    surface: Surface,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let (label, text) = if asked.place.is_some() {
+        let function = &chosen.function;
+        let text = format!(
+            "{}{} at {}:{}",
+            crate::types::qualified_name(&function.name, function.qualifier.as_deref()),
+            parameter_types(function),
+            function.file_path,
+            function.line_start
+        );
+        ("About:", text)
+    } else {
+        match chosen.ambiguity_note(surface) {
+            Some(note) => ("Ambiguous:", note),
+            None => return Ok(()),
+        }
     };
-    format!("no definition in {here}; defined at {listed}")
+    match surface {
+        Surface::Repl => writeln!(writer, "{} {}", label.bold().yellow(), text)?,
+        Surface::Mcp => writeln!(writer, "{label} {text}")?,
+    }
+    Ok(())
+}
+
+/// The definitions whose callers an answer leaves out, each with the query
+/// that lists them. One overload's callers read as the callers of the name
+/// otherwise.
+pub fn write_left_out(
+    about: &CallersAbout,
+    command: &str,
+    surface: Surface,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    const SHOWN: usize = 8;
+    if let Some((first, _)) = about.left_out.first() {
+        writeln!(
+            writer,
+            "Not in this answer: the callers of {} other definition{} of '{}':",
+            about.left_out.len(),
+            if about.left_out.len() == 1 { "" } else { "s" },
+            crate::types::qualified_name(&first.name, first.qualifier.as_deref())
+        )?;
+        for (other, sites) in about.left_out.iter().take(SHOWN) {
+            writeln!(
+                writer,
+                "  {} for {}: {sites} call site{}",
+                surface.ask_one(command, other),
+                parameter_types(other),
+                if *sites == 1 { "" } else { "s" }
+            )?;
+        }
+        if about.left_out.len() > SHOWN {
+            writeln!(
+                writer,
+                "  ... and {} more; {}",
+                about.left_out.len() - SHOWN,
+                surface.list_all(&crate::types::qualified_name(
+                    &first.name,
+                    first.qualifier.as_deref()
+                ))
+            )?;
+        }
+    }
+    if about.undecided > 0 {
+        writeln!(
+            writer,
+            "Undecided: {} call site{} below fit{} another definition as well; what the source \
+             shows of the arguments does not tell which.",
+            about.undecided,
+            if about.undecided == 1 { "" } else { "s" },
+            if about.undecided == 1 { "s" } else { "" }
+        )?;
+    }
+    Ok(())
+}
+
+/// The caveat under a list of callers by name where the name has overloads.
+pub fn write_by_name_caveat(
+    chosen: &crate::types::ChosenDefinition,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if chosen.has_overloads() {
+        writeln!(
+            writer,
+            "Note: these are recorded by the name they call and without the arguments. Each \
+             may call another overload of '{}'.",
+            chosen.function.name
+        )?;
+    }
+    Ok(())
 }
 
 fn definition_marker(chosen: &crate::types::ChosenDefinition) -> String {
@@ -1585,24 +1716,19 @@ pub async fn show_callers_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let asked = db.ask_function(name, git_sha, pin).await?;
+    let name = asked.name.as_str();
     let search_msg = format!("Finding all functions that call: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
     // Search for function - macros are now stored as functions
-    let chosen_opt = db
-        .find_function_git_aware_reporting(name, git_sha, pin)
-        .await?
-        .chosen();
-
-    match chosen_opt {
-        Some(chosen) => {
+    match &asked.resolution {
+        crate::types::Resolution::Chosen(chosen) => {
             // Callers are found by name, and a name can belong to several
             // functions. Listing them under one definition's heading says the
             // callers of the others belong to it.
-            if let Some(note) = chosen.ambiguity_note(crate::types::Surface::Repl) {
-                writeln!(writer, "{} {}", "Ambiguous:".bold().yellow(), note)?;
-            }
-            let func = chosen.function;
+            write_subject(&asked, chosen, Surface::Repl, writer)?;
+            let func = &chosen.function;
             let subject_context =
                 crate::domain::Context::In(crate::domain::domain_of(&func.file_path));
             // Callers of THIS definition, not of the name: a caller in
@@ -1610,7 +1736,11 @@ pub async fn show_callers_to_writer_in(
             let callers = db
                 .get_function_callers_in(name, git_sha, subject_context)
                 .await?;
-            let indirect = db.find_indirect_callers(name, git_sha).await?;
+            let about = db
+                .find_indirect_callers_about(name, asked.picked(), git_sha)
+                .await?;
+            write_left_out(&about, "callers", Surface::Repl, writer)?;
+            let indirect = &about.callers;
             // Nothing in the source calls an initcall: the pointer sits in a
             // section that do_initcalls() walks at boot. Saying only that
             // nothing calls it reads as dead code, which is the opposite of
@@ -1807,7 +1937,11 @@ pub async fn show_callers_to_writer_in(
                         name
                     )?;
                 } else {
-                    let info_msg = format!("{} No functions call '{}'", "Info:".yellow(), name);
+                    let info_msg = format!(
+                        "{} No functions call '{}'",
+                        "Info:".yellow(),
+                        about.subject(name, func)
+                    );
                     writeln!(writer, "{info_msg}")?;
                     let note = crate::coverage::absence_note(db, git_sha).await;
                     if !note.is_empty() {
@@ -1894,15 +2028,25 @@ pub async fn show_callers_to_writer_in(
                         }
                     }
                 }
+                write_by_name_caveat(chosen, writer)?;
             }
 
-            show_indirect_callers(&indirect, writer)?;
+            show_indirect_callers(indirect, writer)?;
 
             // What passes through a macro body or a macro parameter on its
             // way here: one shared section, same edges on every surface.
             write_via_callers(db, name, git_sha, pin, writer).await?;
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
-        None => {
+        crate::types::Resolution::NoneAdmitted { candidates } if asked.place.is_some() => {
+            writeln!(
+                writer,
+                "{} '{name}' has {}",
+                "Error:".red(),
+                asked_elsewhere_note(&asked, candidates, pin)
+            )?;
+        }
+        _ => {
             let error_msg = format!(
                 "{} No function '{}' found in database",
                 "Error:".red(),
@@ -1913,9 +2057,159 @@ pub async fn show_callers_to_writer_in(
             if !note.is_empty() {
                 writeln!(writer, "{}", note.bright_black())?;
             }
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
     }
 
+    Ok(())
+}
+
+/// Whether the site names the method without calling it.
+pub fn is_handover(caller: &crate::database::resolution::IndirectCaller) -> bool {
+    caller.site_kind == crate::types::DispatchKind::MethodGroup.as_str()
+}
+
+/// The places that hand a C# method over as a value. They are not calls, and
+/// for an event handler they are all there is: what raises the event is
+/// often a library.
+pub fn write_csharp_handovers(
+    places: &[&&crate::database::resolution::IndirectCaller],
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "{} place{} it over as a value, as an event handler or an argument, to be called later:",
+        places.len(),
+        if places.len() == 1 {
+            " hands"
+        } else {
+            "s hand"
+        }
+    )?;
+    for (i, place) in places.iter().enumerate() {
+        let inside = if place.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            place.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {}. {inside} at {}:{}",
+            i + 1,
+            place.site_file,
+            place.site_line
+        )?;
+    }
+    Ok(())
+}
+
+/// How many calls a note about what an answer leaves out lists.
+const LEFT_OUT_SHOWN: usize = 10;
+
+/// A C# call as a note shows it: `order.Submit`, or `done()` for a delegate.
+fn csharp_call_text(site: &crate::types::DispatchSite) -> String {
+    let receiver = site.receiver_expr.as_deref().unwrap_or_default();
+    if site.member.is_empty() {
+        format!("{receiver}()")
+    } else if receiver.is_empty() || receiver.starts_with("new ") || receiver.starts_with(": ") {
+        site.member.clone()
+    } else {
+        format!("{receiver}.{}", site.member)
+    }
+}
+
+/// The C# calls a callers answer could not decide on: a member of the name
+/// asked about, on a receiver whose type no source file states. They are in
+/// no list above, and without this line an empty list reads as proof that
+/// nothing calls the method.
+pub async fn write_untyped_csharp_callers(
+    db: &DatabaseManager,
+    name: &str,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if let Some(owner) = db.csharp_owner_of_data(name, git_sha).await? {
+        writeln!(
+            writer,
+            "\nNote: '{}' is a field, property or event of {owner}. Where it is read, set or \
+             raised is not recorded; search the source text for it.",
+            crate::types::split_callee_edge(name).0
+        )?;
+    }
+    let sites = db.find_untyped_csharp_calls(name, git_sha).await?;
+    let Some(first) = sites.first() else {
+        return Ok(());
+    };
+    writeln!(
+        writer,
+        "\nNot decided: {} C# call{} of a member named '{}' on a receiver whose type the \
+         source does not state or tie to it, which may or may not be this one:",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+        first.member
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let inside = if site.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            site.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {inside} at {}:{} ({}{})",
+            site.file_path,
+            site.line,
+            csharp_call_text(site),
+            match &site.receiver_type {
+                Some(ty) => format!(" on {ty}"),
+                None => String::new(),
+            }
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
+    Ok(())
+}
+
+/// The calls of a C# function that reach no definition in the index.
+pub async fn write_unplaced_csharp_calls(
+    db: &DatabaseManager,
+    asked: &AskedFunction,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let mut sites = db.find_unplaced_csharp_calls(&asked.name, git_sha).await?;
+    sites.retain(|site| asked.holds(&site.file_path, site.line));
+    if sites.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "\nNot resolved: {} C# call{} to no definition in the index (a library, a delegate, \
+         or a receiver whose type the source does not state):",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let on = match &site.receiver_type {
+            Some(ty) => format!(" on {ty}"),
+            None => String::new(),
+        };
+        writeln!(
+            writer,
+            "  {}{on} ({}:{})",
+            csharp_call_text(site),
+            site.file_path,
+            site.line
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
     Ok(())
 }
 
@@ -2065,6 +2359,10 @@ fn show_indirect_callers(
         }
     }
 
+    let (handed_over, typed): (Vec<_>, Vec<_>) =
+        typed.into_iter().partition(|caller| is_handover(caller));
+    write_csharp_handovers(&handed_over, writer)?;
+
     if !typed.is_empty() {
         writeln!(writer, "{} call sites call it directly:", typed.len())?;
     }
@@ -2176,7 +2474,7 @@ pub async fn show_implementors_to_writer(
             container_type,
             member
         )?;
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     let header = format!("\n{}", "=== Implementors ===".bold().green());
@@ -2231,7 +2529,7 @@ pub async fn show_registrations_to_writer(
         if !note.is_empty() {
             writeln!(writer, "{}", note.bright_black())?;
         }
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     if !found.is_empty() {
@@ -2400,6 +2698,18 @@ pub async fn show_data_accesses_to_writer(
         None => name.to_string(),
     };
     writer.write_all(render_data_accesses(&found, &label, true).as_bytes())?;
+    write_csharp_data_note(db, git_sha, writer).await
+}
+
+async fn write_csharp_data_note(
+    db: &DatabaseManager,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let note = crate::coverage::csharp_data_note(db, git_sha).await;
+    if !note.is_empty() {
+        writeln!(writer, "{note}")?;
+    }
     Ok(())
 }
 
@@ -2535,8 +2845,22 @@ async fn write_callees_per_definition(
     } else {
         Vec::new()
     };
+    // What a definition calls through a member is in no callee list, and
+    // each definition has its own: told apart by the lines they cover.
+    let dispatched = db
+        .resolve_dispatches_in(&[name.to_string()], git_sha)
+        .await?;
+    let dispatched = dispatched.get(name).map(Vec::as_slice).unwrap_or_default();
     let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
     for definition in answering {
+        let through_members: Vec<_> = dispatched
+            .iter()
+            .filter(|site| {
+                site.typed_method
+                    && site.file_path == definition.file_path
+                    && (definition.line_start..=definition.line_end).contains(&site.line)
+            })
+            .collect();
         // The owner first where there is one; an unqualified row reads as
         // it always has.
         if let Some(owner) = definition.qualifier.as_deref() {
@@ -2557,7 +2881,7 @@ async fn write_callees_per_definition(
                 crate::types::under(definition.guard.as_deref()).yellow()
             )?;
         }
-        if definition.callees.is_empty() {
+        if definition.callees.is_empty() && through_members.is_empty() {
             writeln!(writer, "    calls nothing")?;
             continue;
         }
@@ -2593,6 +2917,17 @@ async fn write_callees_per_definition(
                 write_direct_callee_details(db, edge, ctx, git_sha, &mut cache, true, true, writer)
                     .await?;
             }
+        }
+        for site in through_members {
+            writeln!(
+                writer,
+                "    {}{}->{} (line {}) reaches {}",
+                if site.handed_over { "hands over " } else { "" },
+                site.receiver_expr.bright_black(),
+                site.member.cyan(),
+                site.line,
+                site.targets.join(", ").yellow()
+            )?;
         }
     }
     Ok(())
@@ -2732,17 +3067,15 @@ pub async fn show_callees_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let asked = db.ask_function(name, git_sha, pin).await?;
+    let name = asked.name.as_str();
     let search_msg = format!("Finding all functions called by: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
     // Use the reporting resolver to anchor on a definition (not a prototype) and honor `--arch`.
-    match db
-        .find_function_git_aware_reporting(name, git_sha, pin)
-        .await?
-    {
+    match &asked.resolution {
         crate::types::Resolution::Chosen(chosen) => {
-            let ambiguity_note = chosen.ambiguity_note(crate::types::Surface::Repl);
-            let func = chosen.function;
+            let func = &chosen.function;
             // An edge the index cannot record is still an edge. Printing the
             // callees it does have and stopping there says the rest is not
             // there; naming the mechanism and where to look says it is
@@ -2763,7 +3096,7 @@ pub async fn show_callees_to_writer_in(
             let handover_shown = write_macro_handover(db, git_sha, name, pin, writer, true).await?;
 
             // When unpinned and multiple definitions exist, list all rather than picking one.
-            if matches!(pin, crate::domain::Context::Any) {
+            if matches!(pin, crate::domain::Context::Any) && asked.picked().is_none() {
                 let definitions = db
                     .get_function_callees_by_definition_git_aware(name, git_sha)
                     .await?;
@@ -2796,11 +3129,11 @@ pub async fn show_callees_to_writer_in(
                         name
                     )?;
                 }
-            } else if let Some(note) = ambiguity_note {
-                writeln!(writer, "{} {}", "Ambiguous:".bold().yellow(), note)?;
+            } else {
+                write_subject(&asked, chosen, Surface::Repl, writer)?;
             }
 
-            let root_arms = db.get_definition_arms(&func, git_sha).await?;
+            let root_arms = db.get_definition_arms(func, git_sha).await?;
             let call_edges = callees_from_arms(&root_arms);
 
             // A call through a typed receiver reaches a definition no
@@ -2811,7 +3144,12 @@ pub async fn show_callees_to_writer_in(
                 .await?;
             let typed: Vec<_> = dispatched
                 .get(name)
-                .map(|sites| sites.iter().filter(|site| site.typed_method).collect())
+                .map(|sites| {
+                    sites
+                        .iter()
+                        .filter(|site| site.typed_method && asked.holds(&site.file_path, site.line))
+                        .collect()
+                })
                 .unwrap_or_default();
             if call_edges.is_empty() && typed.is_empty() && !handover_shown {
                 let info_msg = format!(
@@ -2857,7 +3195,7 @@ pub async fn show_callees_to_writer_in(
                     // Only perform extra lookups in verbose mode
                     if verbose {
                         write_callee_details_for_arms(
-                            db, edge, &func, &root_arms, pin, git_sha, &mut cache, true, true,
+                            db, edge, func, &root_arms, pin, git_sha, &mut cache, true, true,
                             writer,
                         )
                         .await?;
@@ -2874,8 +3212,9 @@ pub async fn show_callees_to_writer_in(
                     let where_ = format!("{}:{}", site.file_path, site.line);
                     writeln!(
                         writer,
-                        "{} {}->{} ({})",
+                        "{} {}{}->{} ({})",
                         name.cyan(),
+                        if site.handed_over { "hands over " } else { "" },
                         site.receiver_expr.bright_black(),
                         site.member.cyan(),
                         where_.bright_black()
@@ -2897,13 +3236,14 @@ pub async fn show_callees_to_writer_in(
                     }
                 }
             }
+            write_unplaced_csharp_calls(db, &asked, git_sha, writer).await?;
         }
         crate::types::Resolution::NoneAdmitted { candidates } => {
             writeln!(
                 writer,
                 "{} {}",
                 "Info:".yellow(),
-                elsewhere_note(&candidates, pin)
+                asked_elsewhere_note(&asked, candidates, pin)
             )?;
         }
         crate::types::Resolution::NotFound => {
@@ -3104,9 +3444,25 @@ pub async fn write_indirect_reverse_chain(
     limit: usize,
     writer: &mut dyn Write,
 ) -> Result<IndirectChainSummary> {
+    let about = db.find_indirect_callers_about(name, None, git_sha).await?;
+    write_indirect_reverse_chain_about(db, &about, git_sha, depth, limit, Surface::Repl, writer)
+        .await
+}
+
+/// The same for callers read already, which may be those of one definition.
+pub async fn write_indirect_reverse_chain_about(
+    db: &DatabaseManager,
+    about: &CallersAbout,
+    git_sha: &str,
+    depth: usize,
+    limit: usize,
+    surface: Surface,
+    writer: &mut dyn Write,
+) -> Result<IndirectChainSummary> {
     use crate::database::resolution::Evidence;
 
-    let indirect = db.find_indirect_callers(name, git_sha).await?;
+    write_left_out(about, "callchain", surface, writer)?;
+    let indirect = &about.callers;
     if indirect.is_empty() {
         return Ok(IndirectChainSummary::default());
     }
@@ -3222,24 +3578,20 @@ pub async fn show_callchain_to_writer(
     writer: &mut dyn Write,
     git_sha: &str,
 ) -> Result<()> {
+    let asked = db
+        .ask_function(name, git_sha, crate::domain::Context::Any)
+        .await?;
+    let name = asked.name.as_str();
     let search_msg = format!("Building call chain for: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
-    // Use provided git SHA
-    let chosen_opt = db
-        .find_function_git_aware_reporting(name, git_sha, crate::domain::Context::Any)
-        .await?
-        .chosen();
-
-    match chosen_opt {
-        Some(chosen) => {
+    match &asked.resolution {
+        crate::types::Resolution::Chosen(chosen) => {
             // A chain is read as one path, so it starts at one definition. It
             // said which file that was and not that there had been a choice,
             // which reads as the tree having one.
-            if let Some(note) = chosen.ambiguity_note(crate::types::Surface::Repl) {
-                writeln!(writer, "{} {}", "Ambiguous:".bold().yellow(), note)?;
-            }
-            let func = chosen.function;
+            write_subject(&asked, chosen, Surface::Repl, writer)?;
+            let func = &chosen.function;
             let header = format!("{}", "=== Function Call Chain ===".bold().green());
             writeln!(writer, "{header}")?;
 
@@ -3260,7 +3612,7 @@ pub async fn show_callchain_to_writer(
 
             // Always use git-aware queries for callers and callees
             let callers = db.get_function_callers_git_aware(name, git_sha).await?;
-            let root_arms = db.get_definition_arms(&func, git_sha).await?;
+            let root_arms = db.get_definition_arms(func, git_sha).await?;
             let callees = callees_from_arms(&root_arms);
 
             // Show reverse callchain (callers)
@@ -3273,9 +3625,22 @@ pub async fn show_callchain_to_writer(
                     build_reverse_callchain_with_git(db, name, 3, Some(git_sha)).await?;
                 annotate_tree_with_via(db, git_sha, &mut reverse_chain, false).await?;
                 print_callchain_tree_to_writer(&reverse_chain, 0, writer)?;
+                write_by_name_caveat(chosen, writer)?;
             }
 
-            let dispatched = write_indirect_reverse_chain(db, name, git_sha, 2, 10, writer).await?;
+            let about = db
+                .find_indirect_callers_about(name, asked.picked(), git_sha)
+                .await?;
+            let dispatched = write_indirect_reverse_chain_about(
+                db,
+                &about,
+                git_sha,
+                2,
+                10,
+                Surface::Repl,
+                writer,
+            )
+            .await?;
 
             // Show forward callchain (callees)
             if !callees.is_empty() {
@@ -3285,7 +3650,7 @@ pub async fn show_callchain_to_writer(
 
                 let mut forward_chain = build_forward_callchain_for_root(
                     db,
-                    &func,
+                    func,
                     &root_arms,
                     3,
                     git_sha,
@@ -3308,7 +3673,15 @@ pub async fn show_callchain_to_writer(
                 writeln!(writer, "{info_msg}")?;
             }
         }
-        None => {
+        crate::types::Resolution::NoneAdmitted { candidates } if asked.place.is_some() => {
+            writeln!(
+                writer,
+                "{} '{name}' has {}",
+                "Error:".red(),
+                asked_elsewhere_note(&asked, candidates, crate::domain::Context::Any)
+            )?;
+        }
+        _ => {
             let error_msg = format!(
                 "{} Function '{}' not found in database",
                 "Error:".red(),

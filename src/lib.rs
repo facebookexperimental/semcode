@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Module declarations
 pub mod asm;
+mod csharp;
 mod database;
 pub mod database_utils;
 pub mod date_utils;
@@ -62,11 +63,12 @@ pub use treesitter_analyzer::{
 pub use types::Handover;
 pub use types::{
     path_is_other_program, path_language, qualified_name, row_defines_the_function,
-    split_python_owner, strip_subscript_head, under, AccessKind, ArgumentFunction, BaseClass,
-    CallEdge, ChosenDefinition, DataAccess, DefinitionSite, DispatchKind, DispatchSite,
-    EdgeLocation, FieldInfo, FileInclude, FunctionInfo, GitCommitInfo, GitFileEntry,
-    GitFileManifestEntry, GlobalTypeRegistry, LoreEmailInfo, ParameterInfo, ReceiverForm,
-    Registration, RegistrationKind, Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
+    split_definition_place, split_python_owner, strip_subscript_head, under, AccessKind,
+    ArgumentFunction, AskedFunction, BaseClass, CallEdge, ChosenDefinition, DataAccess,
+    DefinitionPlace, DefinitionSite, DispatchKind, DispatchSite, EdgeLocation, FieldInfo,
+    FileInclude, FunctionInfo, GitCommitInfo, GitFileEntry, GitFileManifestEntry,
+    GlobalTypeRegistry, LoreEmailInfo, ParameterInfo, ReceiverForm, Registration, RegistrationKind,
+    Resolution, Surface, TypeInfo, TypedefInfo, UnresolvedEdge,
 };
 pub use vectorizer::CodeVectorizer;
 pub use workdir::WorkdirIndex;

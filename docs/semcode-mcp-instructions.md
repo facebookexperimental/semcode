@@ -20,6 +20,8 @@ Cross-tool guidance:
   `find_data_accesses` accept `scope: {"arch": "<arch>"}` to disambiguate
   per-architecture definitions; other tools refuse `scope`, as do unsupported
   axes or absent architectures.
+- Overloads: `find_callers`, `find_calls` and `find_callchain` answer about one
+  definition. Ask for another as `name@file:line`; the answer lists them.
 - Pagination & limits: commit searches take a 1-based `page` of 50
   rendered lines (omit for full results). Booleans
   default to `false`; `limit: 0` means unlimited, except where a tool declares
