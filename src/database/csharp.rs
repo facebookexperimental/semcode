@@ -549,6 +549,22 @@ fn takes(method: &FunctionInfo, arguments: Option<u32>) -> bool {
     fits(given) || (is_extension(method) && fits(given + 1))
 }
 
+/// Whether two rows take the same parameters. A default is written on one
+/// half of a partial method and not on the other.
+pub(crate) fn same_parameters(one: &FunctionInfo, other: &FunctionInfo) -> bool {
+    let types = |method: &FunctionInfo| -> Vec<String> {
+        method
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let written = parameter.type_name.as_str();
+                written.split(" = ").next().unwrap_or(written).to_string()
+            })
+            .collect()
+    };
+    types(one) == types(other)
+}
+
 fn is_extension(method: &FunctionInfo) -> bool {
     method
         .parameters

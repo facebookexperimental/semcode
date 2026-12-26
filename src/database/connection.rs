@@ -3050,13 +3050,17 @@ impl DatabaseManager {
     }
 
     /// The methods without a body that have none elsewhere either: the half of
-    /// a partial method that `defined` completes is no second method.
+    /// a partial method that `defined` completes is no second method. An
+    /// abstract overload beside one with a body is.
     fn declared_alone(
         mut declared: Vec<FunctionInfo>,
         defined: &[FunctionInfo],
     ) -> Vec<FunctionInfo> {
         declared.retain(|row| {
-            row.qualifier.is_some() && !defined.iter().any(|other| other.qualifier == row.qualifier)
+            row.qualifier.is_some()
+                && !defined.iter().any(|other| {
+                    other.qualifier == row.qualifier && super::csharp::same_parameters(other, row)
+                })
         });
         declared
     }

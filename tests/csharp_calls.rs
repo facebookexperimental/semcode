@@ -26,7 +26,7 @@ fn git_run(repo: &Path, args: &[&str]) {
 
 /// Two classes with a `Load`, each calling its own `Refresh`; a window in
 /// two parts, whose clock is declared in the part that does not use it.
-const FIXTURE: [(&str, &str); 9] = [
+const FIXTURE: [(&str, &str); 10] = [
     (
         "src/Orders.cs",
         "namespace Shop.Orders;\n\
@@ -155,6 +155,36 @@ const FIXTURE: [(&str, &str); 9] = [
          {\n\
              void Copy(IStore to, Base from) { from.Load(); to.Save(1); }\n\
              void Reload(FileStore store) { store.Load(); }\n\
+         }\n",
+    ),
+    (
+        "src/Printing.cs",
+        "namespace Shop.Printing;\n\
+         public interface IQueue\n\
+         {\n\
+             void Send(int page);\n\
+             void Send(int page, bool urgent);\n\
+         }\n\
+         public abstract class Printer\n\
+         {\n\
+             public abstract void Print(string text);\n\
+             public void Print(string text, int copies) { }\n\
+             public static string Trim(string text, bool all = false) => Trim(text, all, true);\n\
+             public static string Trim(string text, bool all, bool lower) { return text; }\n\
+             partial void Done(int page);\n\
+             partial void Done(int page) { }\n\
+         }\n\
+         public class Desk\n\
+         {\n\
+             void Work(IQueue queue, Printer printer)\n\
+             {\n\
+                 queue.Send(1);\n\
+                 queue.Send(2, true);\n\
+                 printer.Print(\"a\");\n\
+                 printer.Print(\"a\", 2);\n\
+                 Printer.Trim(\"a\");\n\
+                 Printer.Trim(\"a\", true, true);\n\
+             }\n\
          }\n",
     ),
 ];
@@ -454,4 +484,53 @@ async fn an_inherited_member_is_found_through_the_bases() {
     assert!(callers(&db, "Timer::Tick", &sha)
         .await
         .contains(&"Save at src/Stores.cs:12".to_string()));
+}
+
+#[tokio::test]
+async fn every_overload_has_its_own_callers() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    // Of a method, of an interface, and of one without a body beside one
+    // that has it.
+    for (name, line, other, site, other_site) in [
+        ("Printer::Trim", 11, 12, 24, 25),
+        ("IQueue::Send", 4, 5, 20, 21),
+        ("Printer::Print", 10, 9, 23, 22),
+    ] {
+        let at = |line| format!("Work at src/Printing.cs:{line}");
+        for (line, other, site, other_site) in [
+            (line, other, site, other_site),
+            (other, line, other_site, site),
+        ] {
+            let asked = format!("{name}@src/Printing.cs:{line}");
+            let text = callers_text(&db, &asked, &sha).await;
+            assert!(text.contains(&at(site)), "{text}");
+            assert!(!text.contains(&at(other_site)), "{text}");
+            let hint = format!("{name}@src/Printing.cs:{other}' for (");
+            assert!(text.contains(&hint), "{text}");
+        }
+        let text = callers_text(&db, name, &sha).await;
+        assert!(text.contains(&at(site)), "{text}");
+        assert!(!text.contains(&at(other_site)), "{text}");
+        assert!(
+            text.contains(&format!("{name}@src/Printing.cs:{other}' for (")),
+            "{text}"
+        );
+    }
+    // The one that forwards to the other is its caller.
+    let text = callers_text(&db, "Printer::Trim@Printing.cs:12", &sha).await;
+    assert!(text.contains("Trim at src/Printing.cs:11"), "{text}");
+    // Two halves of one method are no overloads.
+    let text = callers_text(&db, "Printer::Done", &sha).await;
+    assert!(!text.contains("Not in this answer"), "{text}");
+}
+
+#[tokio::test]
+async fn calls_are_those_of_the_overload_asked_for() {
+    let (_dir, db, sha) = index_fixture().await;
+
+    let text = calls_text(&db, "Printer.Trim@src/Printing.cs:11", &sha).await;
+    assert!(text.contains("Shop::Printing::Printer::Trim"), "{text}");
+    let text = calls_text(&db, "Printer.Trim@src/Printing.cs:12", &sha).await;
+    assert!(text.contains("doesn't call any other functions"), "{text}");
 }
