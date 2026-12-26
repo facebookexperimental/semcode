@@ -394,14 +394,22 @@ impl TypeStore {
 
     /// Get all types without resolving content hashes - much faster for dumps
     pub async fn get_all_metadata_only(&self) -> Result<Vec<TypeInfo>> {
+        self.get_metadata(None).await
+    }
+
+    /// The types a filter selects, without their text.
+    pub async fn get_metadata(&self, filter: Option<&str>) -> Result<Vec<TypeInfo>> {
         let table = self.connection.open_table("types").execute().await?;
         let mut all_types = Vec::new();
         let batch_size = 10000;
         let mut offset = 0;
 
         loop {
-            let results = table
-                .query()
+            let query = match filter {
+                Some(filter) => table.query().only_if(filter),
+                None => table.query(),
+            };
+            let results = query
                 .limit(batch_size)
                 .offset(offset)
                 .execute()

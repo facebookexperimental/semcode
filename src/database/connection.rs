@@ -1662,6 +1662,36 @@ impl DatabaseManager {
         self.argument_function_store.find_by_target(target).await
     }
 
+    /// The dispatch sites written in a function, at a revision.
+    ///
+    /// A site records the bare name of the function it is in. `Box::open`
+    /// therefore reads the sites filed under `open` and keeps those inside
+    /// the definitions the owner addresses; asking for the qualified name
+    /// itself finds none, which reads as a function that calls nothing.
+    async fn dispatch_sites_in(
+        &self,
+        caller: &str,
+        git_sha: &str,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let (bare_name, owner) = crate::types::split_callee_edge(caller);
+        let mut sites = crate::database::resolution::at_revision(
+            self.dispatch_site_store.find_by_caller(bare_name).await?,
+            manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        if owner.is_some() && !sites.is_empty() {
+            let definitions = self.find_all_functions_git_aware(caller, git_sha).await?;
+            sites.retain(|site| {
+                definitions.iter().any(|definition| {
+                    definition.file_path == site.file_path
+                        && (definition.line_start..=definition.line_end).contains(&site.line)
+                })
+            });
+        }
+        Ok(sites)
+    }
+
     /// Everything installed in one member of one type, at a revision.
     /// What each dispatch inside these functions can reach.
     ///
@@ -1687,11 +1717,7 @@ impl DatabaseManager {
             std::collections::HashMap::new();
 
         for caller in callers {
-            let mut sites = at_revision(
-                self.dispatch_site_store.find_by_caller(caller).await?,
-                &manifest,
-                |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
-            );
+            let mut sites = self.dispatch_sites_in(caller, git_sha, &manifest).await?;
             if sites.is_empty() {
                 continue;
             }
@@ -3075,7 +3101,11 @@ impl DatabaseManager {
             std::collections::HashMap::new();
 
         for site in sites.iter_mut() {
-            if site.receiver_type.is_some() || site.receiver_base_type.is_some() {
+            // C# has no file-scope variables, and its receivers are finished.
+            if site.receiver_type.is_some()
+                || site.receiver_base_type.is_some()
+                || site.file_path.ends_with(".cs")
+            {
                 continue;
             }
             let Some(receiver) = site.receiver_expr.as_deref() else {
@@ -3126,8 +3156,17 @@ impl DatabaseManager {
         let mut resolved: std::collections::HashMap<(String, String), Option<String>> =
             std::collections::HashMap::new();
 
+        if sites.iter().any(|site| site.file_path.ends_with(".cs")) {
+            let types = self.csharp_types(manifest).await?;
+            for site in sites.iter_mut() {
+                if site.file_path.ends_with(".cs") {
+                    site.receiver_type = types.receiver(site);
+                }
+            }
+        }
+
         for site in sites.iter_mut() {
-            if site.receiver_type.is_some() {
+            if site.receiver_type.is_some() || site.file_path.ends_with(".cs") {
                 continue;
             }
             let (Some(base), Some(field)) = (
@@ -3162,6 +3201,88 @@ impl DatabaseManager {
         }
 
         Ok(())
+    }
+
+    /// The C# types of a revision.
+    async fn csharp_types(
+        &self,
+        manifest: &crate::database::resolution::RevisionPaths,
+    ) -> Result<super::csharp::Types> {
+        let rows = self.type_store.get_metadata(Some("file_path LIKE '%.cs'"));
+        Ok(super::csharp::Types::new(
+            crate::database::resolution::at_revision(rows.await?, manifest, |t| {
+                (t.file_path.as_str(), t.git_file_hash.as_str())
+            }),
+        ))
+    }
+
+    /// Calls of a C# member of this name whose receiver no file types.
+    ///
+    /// `var order = Outside.Get(); order.Submit();` says nothing about `order` that
+    /// this index can read, so the call is in no caller list. It may well be
+    /// a call of the method asked about: an answer that leaves it out has to
+    /// say so.
+    pub async fn find_untyped_csharp_calls(
+        &self,
+        target: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let (member, _) = crate::types::split_callee_edge(target);
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let mut sites = crate::database::resolution::at_revision(
+            self.dispatch_site_store.find_by_data(member).await?,
+            &manifest,
+            |s| (s.file_path.as_str(), s.git_file_hash.as_str()),
+        );
+        sites.retain(|site| site.file_path.ends_with(".cs") && site.member == member);
+        self.type_chained_receivers(&mut sites, &manifest).await?;
+        sites.retain(|site| site.receiver_type.is_none());
+        sites.sort_by(|a, b| {
+            (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))
+        });
+        Ok(sites)
+    }
+
+    /// Calls written in a C# function that reach no definition in the index:
+    /// a library's method, or a receiver whose type no file states.
+    pub async fn find_unplaced_csharp_calls(
+        &self,
+        caller: &str,
+        git_sha: &str,
+    ) -> Result<Vec<crate::types::DispatchSite>> {
+        let manifest = self.git_manifest_cached(git_sha).await?;
+        let mut sites = self.dispatch_sites_in(caller, git_sha, &manifest).await?;
+        sites.retain(|site| site.file_path.ends_with(".cs"));
+        if sites.is_empty() {
+            return Ok(sites);
+        }
+        let placed = self
+            .resolve_dispatches_in(&[caller.to_string()], git_sha)
+            .await?;
+        let placed: std::collections::HashSet<(&str, u32, &str, &str)> = placed
+            .values()
+            .flatten()
+            .map(|site| {
+                (
+                    site.file_path.as_str(),
+                    site.line,
+                    site.receiver_expr.as_str(),
+                    site.member.as_str(),
+                )
+            })
+            .collect();
+        sites.retain(|site| {
+            !placed.contains(&(
+                site.file_path.as_str(),
+                site.line,
+                site.receiver_expr.as_deref().unwrap_or_default(),
+                site.member.as_str(),
+            ))
+        });
+        sites.sort_by(|a, b| {
+            (&a.file_path, a.line, a.byte_start).cmp(&(&b.file_path, b.line, b.byte_start))
+        });
+        Ok(sites)
     }
 
     /// Dispatch sites that go through the named data.
@@ -4661,7 +4782,20 @@ impl DatabaseManager {
     }
 
     /// Find all type definitions with an exact name at a specific git commit.
+    /// A name with an owner, `ui::Window`, selects among the types called
+    /// `Window` those whose owner ends in the path.
     pub async fn find_types_git_aware(&self, name: &str, git_sha: &str) -> Result<Vec<TypeInfo>> {
+        if let (leaf, Some(owner)) = crate::types::split_callee_edge(name) {
+            let mut owned = Box::pin(self.find_types_git_aware(leaf, git_sha)).await?;
+            owned.retain(|ty| {
+                ty.qualifier
+                    .as_deref()
+                    .is_some_and(|qualifier| crate::types::qualifier_matches_path(qualifier, owner))
+            });
+            if !owned.is_empty() {
+                return Ok(owned);
+            }
+        }
         let Some(files) = self.type_files(name, git_sha).await? else {
             return self
                 .types_not_at_revision(name, git_sha, Absent::PathsNotInTree)
