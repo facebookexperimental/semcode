@@ -65,6 +65,7 @@ chrono-english = "0.2"  # Natural language date parsing
 base64 = "0.23"         # Base64 decoding for MIME-encoded email bodies
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 tokio-util = "0.7"     # CancellationToken shared with rmcp
+tree-sitter-c-sharp = "0.25"
 
 [dev-dependencies]
 # Tests reach lance's WriteParams, which lancedb does not re-export.  Pin

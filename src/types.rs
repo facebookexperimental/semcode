@@ -1004,6 +1004,10 @@ pub fn row_defines_the_function(return_type: &str, body: &str) -> bool {
 /// real body. Parenthesised groups go away before the brace test; strings
 /// ride along untouched so a paren inside one cannot unbalance the scan.
 ///
+/// A C# member may give its body as an expression, `int F() => 1;`: that is
+/// a definition that ends like a prototype. `<=>` is C++'s operator, whose
+/// declaration is a prototype like any other.
+///
 /// A C++20 constrained declaration keeps its requirement body outside
 /// every parenthesis (`... requires requires(T x) { x.y; };`), so it reads
 /// as a definition. Constraints with requirement bodies are rare in indexed
@@ -1036,7 +1040,8 @@ pub fn text_is_prototype(body: &str) -> bool {
         return false;
     }
     let flat = strip_parenthesised(code);
-    !code.starts_with('#') && !flat.contains('{') && code.ends_with(';')
+    let has_arrow_body = flat.replace("<=>", "").contains("=>");
+    !code.starts_with('#') && !flat.contains('{') && !has_arrow_body && code.ends_with(';')
 }
 
 /// The text with every parenthesised group removed: `int g(int n = {})`
@@ -1585,6 +1590,9 @@ pub struct ResolvedDispatch {
     /// targets are qualified definitions. The calls surface lists only
     /// these rows; the chain surfaces list every row alike.
     pub typed_method: bool,
+    /// The member is named here and not called: a C# method group, which
+    /// whoever receives it calls.
+    pub handed_over: bool,
 }
 
 /// The member recorded for a call through, or an installation into, an
@@ -1636,6 +1644,9 @@ pub enum DispatchKind {
     /// `call_void_hook(hook, ...)`: dispatches to every implementation
     /// installed in the hook slot; every implementation runs.
     LsmHookVoid,
+    /// A C# method named without being called: `button.Click += OnClick`,
+    /// `items.ForEach(Print)`. Whoever is handed it calls it.
+    MethodGroup,
 }
 
 impl DispatchKind {
@@ -1652,6 +1663,7 @@ impl DispatchKind {
             DispatchKind::StaticCall => "static_call",
             DispatchKind::LsmHookInt => "lsm_hook_int",
             DispatchKind::LsmHookVoid => "lsm_hook_void",
+            DispatchKind::MethodGroup => "method_group",
         }
     }
 
@@ -1671,6 +1683,7 @@ impl DispatchKind {
             "static_call" => Some(DispatchKind::StaticCall),
             "lsm_hook_int" => Some(DispatchKind::LsmHookInt),
             "lsm_hook_void" => Some(DispatchKind::LsmHookVoid),
+            "method_group" => Some(DispatchKind::MethodGroup),
             _ => None,
         }
     }
@@ -1678,7 +1691,7 @@ impl DispatchKind {
 
 /// How the receiver variable is declared: by value or through a
 /// pointer or a reference. Stored, so values are append-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReceiverForm {
     /// The receiver holds the value itself (`Base b`).
     Object,

@@ -46,6 +46,7 @@ pub enum Language {
     Rust,
     Python,
     Zig,
+    CSharp,
 }
 
 /// Shared extraction logic: queries, tag encoding, qualifier and guard
@@ -62,6 +63,7 @@ pub const TREE_SITTER_CPP_VERSION: &str = "0.23.4";
 pub const TREE_SITTER_PYTHON_VERSION: &str = "0.25.0";
 pub const TREE_SITTER_RUST_VERSION: &str = "0.24.2";
 pub const TREE_SITTER_ZIG_VERSION: &str = "1.1.2";
+pub const TREE_SITTER_C_SHARP_VERSION: &str = "0.25.0";
 
 /// Whole-file extraction revision per language: widening capture in one
 /// language re-reads only files a grammar reads, and each language's
@@ -80,6 +82,7 @@ pub const EXTRACTION_REVISION_CPP: u32 = 2;
 pub const EXTRACTION_REVISION_RUST: u32 = 1;
 pub const EXTRACTION_REVISION_PYTHON: u32 = 22;
 pub const EXTRACTION_REVISION_ZIG: u32 = 1;
+pub const EXTRACTION_REVISION_CSHARP: u32 = 2;
 
 /// Revision of the rule that reads a `.h` file as C or C++ by its text
 /// (`header_language`). A bump re-reads headers and nothing else.
@@ -93,6 +96,7 @@ fn grammar_version(language: Language) -> String {
         Language::Python => format!("tree-sitter-python-{TREE_SITTER_PYTHON_VERSION}"),
         Language::Rust => format!("tree-sitter-rust-{TREE_SITTER_RUST_VERSION}"),
         Language::Zig => format!("tree-sitter-zig-{TREE_SITTER_ZIG_VERSION}"),
+        Language::CSharp => format!("tree-sitter-c-sharp-{TREE_SITTER_C_SHARP_VERSION}"),
     };
     let extraction = match language {
         Language::C => EXTRACTION_REVISION_C,
@@ -100,6 +104,7 @@ fn grammar_version(language: Language) -> String {
         Language::Python => EXTRACTION_REVISION_PYTHON,
         Language::Rust => EXTRACTION_REVISION_RUST,
         Language::Zig => EXTRACTION_REVISION_ZIG,
+        Language::CSharp => EXTRACTION_REVISION_CSHARP,
     };
     format!("{grammar}+da.{extraction}")
 }
@@ -134,6 +139,7 @@ pub fn extractor_versions() -> std::collections::HashMap<Language, String> {
         Language::Rust,
         Language::Python,
         Language::Zig,
+        Language::CSharp,
     ]
     .into_iter()
     .map(|language| (language, extractor_version(language)))
@@ -204,6 +210,7 @@ impl Language {
                 "rs" => Some(Language::Rust),
                 "py" => Some(Language::Python),
                 "zig" => Some(Language::Zig),
+                "cs" => Some(Language::CSharp),
                 _ => None,
             })
     }
@@ -872,6 +879,7 @@ pub struct TreeSitterAnalyzer {
     rust_parser: Parser,
     python_parser: Parser,
     zig_parser: Parser,
+    csharp_parser: Parser,
     c_queries: &'static LanguageQueries,
     cpp_queries: &'static LanguageQueries,
     rust_queries: &'static LanguageQueries,
@@ -1358,6 +1366,10 @@ impl TreeSitterAnalyzer {
         let mut zig_parser = Parser::new();
         zig_parser.set_language(&zig_language)?;
 
+        // C# has a parser and no queries: see csharp.rs.
+        let mut csharp_parser = Parser::new();
+        csharp_parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into())?;
+
         // Compiled once for the process, not once per analyzer: see
         // c_queries() below.
         let c_queries = Self::c_queries()?;
@@ -1372,6 +1384,7 @@ impl TreeSitterAnalyzer {
             rust_parser,
             python_parser,
             zig_parser,
+            csharp_parser,
             c_queries,
             cpp_queries,
             rust_queries,
@@ -2509,6 +2522,7 @@ impl TreeSitterAnalyzer {
             Language::Rust => &mut self.rust_parser,
             Language::Python => &mut self.python_parser,
             Language::Zig => &mut self.zig_parser,
+            Language::CSharp => &mut self.csharp_parser,
         }
     }
 
@@ -2520,6 +2534,8 @@ impl TreeSitterAnalyzer {
             Language::Rust => self.rust_queries,
             Language::Python => self.python_queries,
             Language::Zig => self.zig_queries,
+            // Routed away at both entry points, before any query runs.
+            Language::CSharp => unreachable!("C# is read by csharp.rs, not by queries"),
         }
     }
 
@@ -2551,6 +2567,12 @@ impl TreeSitterAnalyzer {
         let language = self
             .language_for(file_path, &source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
+
+        if language == Language::CSharp {
+            let git_hash = compute_file_hash(file_path)?.unwrap_or_default();
+            let analysis = self.analyze_csharp(&source_code, file_path, &git_hash, source_root)?;
+            return Ok((analysis.functions, analysis.types, analysis.macros));
+        }
 
         let parser = self.get_parser(language);
         let tree = parser
@@ -2628,6 +2650,22 @@ impl TreeSitterAnalyzer {
         Ok((functions, types, macros))
     }
 
+    /// C# is read by its own walk, not by the queries: see csharp.rs.
+    fn analyze_csharp(
+        &mut self,
+        source: &str,
+        file_path: &Path,
+        git_hash: &str,
+        source_root: Option<&Path>,
+    ) -> Result<FileAnalysis> {
+        let relative_path = self.make_relative_path(file_path, source_root);
+        let mut analysis =
+            crate::csharp::analyze(&mut self.csharp_parser, source, &relative_path, git_hash)?;
+        analysis.functions =
+            self.deduplicate_functions_within_file(analysis.functions, Language::CSharp);
+        Ok(analysis)
+    }
+
     /// Parse a code snippet and extract function definitions
     pub fn analyze_code_snippet(&mut self, code: &str) -> Result<Vec<FunctionInfo>> {
         // Default to C language for code snippets (can be enhanced to accept language parameter)
@@ -2687,6 +2725,10 @@ impl TreeSitterAnalyzer {
         let language = self
             .language_for(file_path, source_code)
             .ok_or_else(|| anyhow::anyhow!("Unsupported file type: {}", file_path.display()))?;
+
+        if language == Language::CSharp {
+            return self.analyze_csharp(source_code, file_path, git_hash, source_root);
+        }
 
         let parser = self.get_parser(language);
         let tree = parser.parse(source_code, None).ok_or_else(|| {
@@ -9296,6 +9338,7 @@ impl TreeSitterAnalyzer {
                     Language::C | Language::Cpp => Self::guard_of(node, ctx.source),
                     Language::Python => Self::python_guard(node, ctx.source),
                     Language::Zig => Self::zig_guard(node, ctx.source),
+                    Language::CSharp => None,
                 }),
                 qualifier,
                 is_static,
@@ -21926,7 +21969,8 @@ impl TreeSitterAnalyzer {
             Language::Cpp => Self::cpp_owner_qualifier(node, source),
             Language::Python => Self::python_owner_qualifier(node, source, file_path),
             Language::Zig => Self::zig_owner_qualifier(node, source, file_path),
-            Language::C => None,
+            // C# rows get theirs in csharp.rs.
+            Language::C | Language::CSharp => None,
         }
     }
 
@@ -23303,8 +23347,8 @@ impl TreeSitterAnalyzer {
     /// discriminator the key keeps until a signature column separates them.
     /// A declaration whose types match no definition in the group announces
     /// an overload with no body in this file and survives as its own row.
-    /// With no definition in the group at all, only C++ keeps one row per
-    /// line: other languages have no overloading, so a repeated prototype
+    /// With no definition in the group at all, only C++ and C# keep one row
+    /// per line: other languages have no overloading, so a repeated prototype
     /// is one row however often it is written.
     fn deduplicate_functions_within_file(
         &self,
@@ -23313,10 +23357,10 @@ impl TreeSitterAnalyzer {
     ) -> Vec<FunctionInfo> {
         use std::collections::HashMap;
 
-        // Only C++ overloads, so only there does a declaration have to
+        // Only C++ and C# overload, so only there does a declaration have to
         // announce the definition it folds into; elsewhere the key names
         // the one definition and the prototype folds into it.
-        let match_parameters = language == Language::Cpp;
+        let match_parameters = matches!(language, Language::Cpp | Language::CSharp);
 
         // Track declarations without `guard` so `static` forward declarations in
         // `#if`/`#else` arms propagate internal linkage to a later unguarded definition.
@@ -23359,7 +23403,7 @@ impl TreeSitterAnalyzer {
                     crate::types::row_defines_the_function(&row.return_type, &row.body)
                 });
             if definitions.is_empty() {
-                // No definition to fold into. Only C++ overloads, so only
+                // No definition to fold into. Only C++ and C# overload, so only
                 // there are declarations at different lines different
                 // identities (the normal header shape): each line survives.
                 // Elsewhere every declaration announces the same definition
@@ -23625,13 +23669,13 @@ impl TreeSitterAnalyzer {
 const MAX_INTERVENING_LINES: usize = 3;
 
 /// Source lines and comment spans shared by all definitions in a file.
-struct LeadingComments<'a> {
+pub(crate) struct LeadingComments<'a> {
     lines: Vec<&'a str>,
     comments: Vec<(u32, u32, &'a str)>,
 }
 
 impl<'a> LeadingComments<'a> {
-    fn new(source: &'a str, mut comments: Vec<(u32, u32, &'a str)>) -> Self {
+    pub(crate) fn new(source: &'a str, mut comments: Vec<(u32, u32, &'a str)>) -> Self {
         comments.sort_by_key(|&(start_line, _, _)| start_line);
         let lines = if comments.is_empty() {
             Vec::new()
@@ -23641,7 +23685,7 @@ impl<'a> LeadingComments<'a> {
         Self { lines, comments }
     }
 
-    fn with_definition(&self, definition: &str, start_line: u32) -> String {
+    pub(crate) fn with_definition(&self, definition: &str, start_line: u32) -> String {
         let leading = self.leading_at(start_line);
         if leading.is_empty() {
             return definition.to_owned();
@@ -26403,6 +26447,7 @@ mod rust_receiver_tests {
             ("tree-sitter-python", TREE_SITTER_PYTHON_VERSION),
             ("tree-sitter-rust", TREE_SITTER_RUST_VERSION),
             ("tree-sitter-zig", TREE_SITTER_ZIG_VERSION),
+            ("tree-sitter-c-sharp", TREE_SITTER_C_SHARP_VERSION),
         ] {
             assert_eq!(
                 versions.get(krate).map(String::as_str),

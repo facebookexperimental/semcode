@@ -928,6 +928,20 @@ impl FunctionStore {
         Ok(result)
     }
 
+    /// Every row of these names with an empty body, for a reader that needs
+    /// the signature alone.
+    pub(crate) async fn signatures_by_names(&self, names: &[String]) -> Result<Vec<FunctionInfo>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (rows, _) = self.fetch_metadata_by_names(names).await?;
+        let no_bodies = std::collections::HashMap::new();
+        Ok(rows
+            .into_iter()
+            .map(|row| Self::metadata_into_function(row, &no_bodies))
+            .collect())
+    }
+
     /// Metadata-first batched read for macro classification: one batched
     /// metadata read per frontier, with bodies bulk-fetched only for rows
     /// passing the empty-return-type filter. A full `get_by_names` would
