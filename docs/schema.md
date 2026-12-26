@@ -113,7 +113,8 @@ file_path           (Utf8, NOT NULL)     - Source file path
 git_file_hash       (Utf8, NOT NULL)     - SHA-1 hash of file content as hex string
 line                (Int64, NOT NULL)    - Line number where type is defined
 kind                (Utf8, NOT NULL)     - Type kind: "struct", "union", "enum", "typedef" (a C++
-                                           `using X = ...;` alias is a "typedef" too)
+                                           `using X = ...;` alias is a "typedef" too); in C#
+                                           also "class", "record", "interface", "delegate"
 size                (Int64, nullable)    - Size in bytes (if available)
 fields              (Utf8, NOT NULL)     - JSON string of field/member information
 definition_hash     (Utf8, nullable)     - Blake3 hash referencing content table as hex string (nullable for empty definitions)
@@ -123,7 +124,12 @@ qualifier           (Utf8, NOT NULL)     - Owning entity (`ns` for `ns::Box`), "
 
 The `types` merge key is `(name, kind, file_path, git_file_hash, qualifier)`.
 A method's `functions.qualifier` joins as `types.qualifier` plus the separator
-plus `types.name` (`::` for Rust/C++, `.` for Python/Zig).
+plus `types.name` (`::` for Rust/C++/C#, `.` for Python/Zig).
+
+A C# owner carries no type parameters, and the key holds no arity: the
+parts of a partial type in one file, and `Result` beside `Result<T>`, are
+one row with the members and the text of each. The text has `{ ... }` for
+the body of a member, which is in the row of that member.
 
 **Content Storage:**
 - Type definitions are stored in sharded content tables, referenced by `definition_hash`
@@ -473,7 +479,8 @@ arity               (Int64, nullable)    - How many arguments the call passes
 arg_types           (Utf8, nullable)     - JSON array of the type of each argument, where proven
 receiver_form       (Utf8, nullable)     - How the receiver is declared: `object` or `indirect`
 kind                (Utf8, NOT NULL)     - member_arrow, member_dot, pointer_param, pointer_local,
-                                           pointer_deref, macro_declared, module_bare
+                                           pointer_deref, macro_declared, module_bare,
+                                           method_group (C#: named, not called)
 target              (Utf8, NOT NULL)     - A target the site names itself, empty otherwise;
                                            for file-scope Python rows the S5 proof kind
                                            (`file:class`, `file:def`, `file:from`, `file:module`):
@@ -656,6 +663,59 @@ target              (Utf8, NOT NULL)     - A target the site names itself, empty
 
 **Indices:**
 - BTree on `member`, `target` and `caller_name`
+
+**C#** files every call that names an owner here, including the calls a
+type makes to its own methods: a caller is then a file and a line, where an
+edge would give a bare name that many types share.
+
+- `receiver_type` is the owner path with `::` and without type arguments.
+  It comes from what the file states: the declared type of a field,
+  property, parameter or local, `new T()`, a cast, `as`, `is T x`, a
+  `foreach` over a typed array or standard collection, a `where T : X`
+  constraint, or what a member, a call, an index or an `await` on such a
+  value yields where the file declares it. `F()` and
+  `this.F()` have the enclosing type. `new T(...)`, `: base(...)` and
+  `: this(...)` are calls of the member `T` of `T`
+- What a file cannot finish is stored as `receiver_base_type` and
+  `receiver_field` and finished at query time from the types in the index.
+  `order.Customer` is the type of `order` and `Customer`. A path that opens
+  with a name the file does not explain is stored with the enclosing type,
+  behind `?` where the name may be a member that a base or another part of
+  the type declares, and behind `:` where it can only be a type
+  (`:Context.Current`). C#'s order is followed: a member of any part of the
+  type, then a type and its members. An inherited member of a type outside
+  the index is not seen by this rule
+- A type name is stored as written. Where the tree has several types of
+  that name, it means the one in the nearest namespace around the code.
+  Where none encloses it a `using` decides, which is not recorded: the
+  receiver then counts as unknown. A type outside the index is told apart
+  from one of the same name inside it only when it is written with its
+  namespace
+- The steps in `receiver_field` are joined with `.`: a member by its name,
+  a call as `Load()`, and `[]`, `[i]` and `await` for what an element, an
+  index and an awaited task are. Standard collections and tasks are known
+  by name; no other type outside the index is
+- A receiver nothing states (`var x = Get();`, a lambda parameter without
+  a type) joins no definition. `callers` counts these beside its answer
+  and shows where they are
+- `kind` is "method_group" where a method is named and not called: a
+  handler (`timer.Done += OnDone`) or an argument (`items.ForEach(Add)`).
+  `callers` lists these apart from the calls
+- An overload is told by the count of arguments. A parameter with a
+  default may be left out, `params` takes any number, and an extension
+  method is given one less than it declares. Overloads that all fit are
+  one answer: which of them runs is not decided
+- An extension method (`this T` first in `parameters`) is reached by a call
+  on the type it names. A call on another type is shown as undecided,
+  since conversions are not in the source
+- A property, indexer or event with code of its own is a row in
+  `functions` (`Title`, `this[]`), and so is an operator (`operator+`):
+  the calls it makes have it as caller. Reads, writes and event raises of
+  one are not recorded, and `callers` says so
+- A call in an initializer has an empty `caller_name`
+- Not recorded: uses of an operator, attributes, reflection, `dynamic`
+- Every arm of an `#if` is read, not only the first, and `guard` holds the
+  arm's condition as it does for C
 
 ### 13. data_accesses
 

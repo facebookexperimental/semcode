@@ -1585,6 +1585,8 @@ pub async fn show_callers_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     let search_msg = format!("Finding all functions that call: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
@@ -1901,6 +1903,7 @@ pub async fn show_callers_to_writer_in(
             // What passes through a macro body or a macro parameter on its
             // way here: one shared section, same edges on every surface.
             write_via_callers(db, name, git_sha, pin, writer).await?;
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
         None => {
             let error_msg = format!(
@@ -1913,9 +1916,158 @@ pub async fn show_callers_to_writer_in(
             if !note.is_empty() {
                 writeln!(writer, "{}", note.bright_black())?;
             }
+            write_untyped_csharp_callers(db, name, git_sha, writer).await?;
         }
     }
 
+    Ok(())
+}
+
+/// Whether the site names the method without calling it.
+pub fn is_handover(caller: &crate::database::resolution::IndirectCaller) -> bool {
+    caller.site_kind == crate::types::DispatchKind::MethodGroup.as_str()
+}
+
+/// The places that hand a C# method over as a value. They are not calls, and
+/// for an event handler they are all there is: what raises the event is
+/// often a library.
+pub fn write_csharp_handovers(
+    places: &[&&crate::database::resolution::IndirectCaller],
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "{} place{} it over as a value, as an event handler or an argument, to be called later:",
+        places.len(),
+        if places.len() == 1 {
+            " hands"
+        } else {
+            "s hand"
+        }
+    )?;
+    for (i, place) in places.iter().enumerate() {
+        let inside = if place.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            place.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {}. {inside} at {}:{}",
+            i + 1,
+            place.site_file,
+            place.site_line
+        )?;
+    }
+    Ok(())
+}
+
+/// How many calls a note about what an answer leaves out lists.
+const LEFT_OUT_SHOWN: usize = 10;
+
+/// A C# call as a note shows it: `order.Submit`, or `done()` for a delegate.
+fn csharp_call_text(site: &crate::types::DispatchSite) -> String {
+    let receiver = site.receiver_expr.as_deref().unwrap_or_default();
+    if site.member.is_empty() {
+        format!("{receiver}()")
+    } else if receiver.is_empty() || receiver.starts_with("new ") || receiver.starts_with(": ") {
+        site.member.clone()
+    } else {
+        format!("{receiver}.{}", site.member)
+    }
+}
+
+/// The C# calls a callers answer could not decide on: a member of the name
+/// asked about, on a receiver whose type no source file states. They are in
+/// no list above, and without this line an empty list reads as proof that
+/// nothing calls the method.
+pub async fn write_untyped_csharp_callers(
+    db: &DatabaseManager,
+    name: &str,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if let Some(owner) = db.csharp_owner_of_data(name, git_sha).await? {
+        writeln!(
+            writer,
+            "\nNote: '{}' is a field, property or event of {owner}. Where it is read, set or \
+             raised is not recorded; search the source text for it.",
+            crate::types::split_callee_edge(name).0
+        )?;
+    }
+    let sites = db.find_untyped_csharp_calls(name, git_sha).await?;
+    let Some(first) = sites.first() else {
+        return Ok(());
+    };
+    writeln!(
+        writer,
+        "\nNot decided: {} C# call{} of a member named '{}' on a receiver whose type the \
+         source does not state or tie to it, which may or may not be this one:",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+        first.member
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let inside = if site.caller_name.is_empty() {
+            "(file scope)"
+        } else {
+            site.caller_name.as_str()
+        };
+        writeln!(
+            writer,
+            "  {inside} at {}:{} ({}{})",
+            site.file_path,
+            site.line,
+            csharp_call_text(site),
+            match &site.receiver_type {
+                Some(ty) => format!(" on {ty}"),
+                None => String::new(),
+            }
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
+    Ok(())
+}
+
+/// The calls of a C# function that reach no definition in the index.
+pub async fn write_unplaced_csharp_calls(
+    db: &DatabaseManager,
+    name: &str,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let sites = db.find_unplaced_csharp_calls(name, git_sha).await?;
+    if sites.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "\nNot resolved: {} C# call{} to no definition in the index (a library, a delegate, \
+         or a receiver whose type the source does not state):",
+        sites.len(),
+        if sites.len() == 1 { "" } else { "s" },
+    )?;
+    for site in sites.iter().take(LEFT_OUT_SHOWN) {
+        let on = match &site.receiver_type {
+            Some(ty) => format!(" on {ty}"),
+            None => String::new(),
+        };
+        writeln!(
+            writer,
+            "  {}{on} ({}:{})",
+            csharp_call_text(site),
+            site.file_path,
+            site.line
+        )?;
+    }
+    if sites.len() > LEFT_OUT_SHOWN {
+        writeln!(writer, "  ... and {} more", sites.len() - LEFT_OUT_SHOWN)?;
+    }
     Ok(())
 }
 
@@ -2065,6 +2217,10 @@ fn show_indirect_callers(
         }
     }
 
+    let (handed_over, typed): (Vec<_>, Vec<_>) =
+        typed.into_iter().partition(|caller| is_handover(caller));
+    write_csharp_handovers(&handed_over, writer)?;
+
     if !typed.is_empty() {
         writeln!(writer, "{} call sites call it directly:", typed.len())?;
     }
@@ -2176,7 +2332,7 @@ pub async fn show_implementors_to_writer(
             container_type,
             member
         )?;
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     let header = format!("\n{}", "=== Implementors ===".bold().green());
@@ -2231,7 +2387,7 @@ pub async fn show_registrations_to_writer(
         if !note.is_empty() {
             writeln!(writer, "{}", note.bright_black())?;
         }
-        return Ok(());
+        return write_csharp_data_note(db, git_sha, writer).await;
     }
 
     if !found.is_empty() {
@@ -2400,6 +2556,18 @@ pub async fn show_data_accesses_to_writer(
         None => name.to_string(),
     };
     writer.write_all(render_data_accesses(&found, &label, true).as_bytes())?;
+    write_csharp_data_note(db, git_sha, writer).await
+}
+
+async fn write_csharp_data_note(
+    db: &DatabaseManager,
+    git_sha: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let note = crate::coverage::csharp_data_note(db, git_sha).await;
+    if !note.is_empty() {
+        writeln!(writer, "{note}")?;
+    }
     Ok(())
 }
 
@@ -2535,8 +2703,22 @@ async fn write_callees_per_definition(
     } else {
         Vec::new()
     };
+    // What a definition calls through a member is in no callee list, and
+    // each definition has its own: told apart by the lines they cover.
+    let dispatched = db
+        .resolve_dispatches_in(&[name.to_string()], git_sha)
+        .await?;
+    let dispatched = dispatched.get(name).map(Vec::as_slice).unwrap_or_default();
     let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
     for definition in answering {
+        let through_members: Vec<_> = dispatched
+            .iter()
+            .filter(|site| {
+                site.typed_method
+                    && site.file_path == definition.file_path
+                    && (definition.line_start..=definition.line_end).contains(&site.line)
+            })
+            .collect();
         // The owner first where there is one; an unqualified row reads as
         // it always has.
         if let Some(owner) = definition.qualifier.as_deref() {
@@ -2557,7 +2739,7 @@ async fn write_callees_per_definition(
                 crate::types::under(definition.guard.as_deref()).yellow()
             )?;
         }
-        if definition.callees.is_empty() {
+        if definition.callees.is_empty() && through_members.is_empty() {
             writeln!(writer, "    calls nothing")?;
             continue;
         }
@@ -2593,6 +2775,17 @@ async fn write_callees_per_definition(
                 write_direct_callee_details(db, edge, ctx, git_sha, &mut cache, true, true, writer)
                     .await?;
             }
+        }
+        for site in through_members {
+            writeln!(
+                writer,
+                "    {}{}->{} (line {}) reaches {}",
+                if site.handed_over { "hands over " } else { "" },
+                site.receiver_expr.bright_black(),
+                site.member.cyan(),
+                site.line,
+                site.targets.join(", ").yellow()
+            )?;
         }
     }
     Ok(())
@@ -2732,6 +2925,8 @@ pub async fn show_callees_to_writer_in(
     git_sha: &str,
     pin: crate::domain::Context,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     let search_msg = format!("Finding all functions called by: {}", name.cyan());
     writeln!(writer, "{search_msg}")?;
 
@@ -2874,8 +3069,9 @@ pub async fn show_callees_to_writer_in(
                     let where_ = format!("{}:{}", site.file_path, site.line);
                     writeln!(
                         writer,
-                        "{} {}->{} ({})",
+                        "{} {}{}->{} ({})",
                         name.cyan(),
+                        if site.handed_over { "hands over " } else { "" },
                         site.receiver_expr.bright_black(),
                         site.member.cyan(),
                         where_.bright_black()
@@ -2897,6 +3093,7 @@ pub async fn show_callees_to_writer_in(
                     }
                 }
             }
+            write_unplaced_csharp_calls(db, name, git_sha, writer).await?;
         }
         crate::types::Resolution::NoneAdmitted { candidates } => {
             writeln!(
