@@ -1499,495 +1499,6 @@ pub fn scope_at_file(map: &PreprocMap, file: &str, name: &str, line: u32) -> Opt
     })
 }
 
-#[cfg(test)]
-mod scope_tests {
-    use super::*;
-
-    #[test]
-    fn work_budget_trips_at_limit() {
-        let snapshot = ViaSnapshot::default();
-        for _ in 0..WORK_LIMIT_CLASSIFIED - 1 {
-            assert!(!snapshot.charge_work());
-        }
-        assert!(!snapshot.exhausted());
-        assert!(snapshot.charge_work());
-        assert!(snapshot.exhausted());
-        assert!(snapshot.tripped_since(WORK_LIMIT_CLASSIFIED - 1));
-        assert!(!snapshot.tripped_since(WORK_LIMIT_CLASSIFIED));
-    }
-
-    fn husk(name: &str) -> ViaNode {
-        ViaNode {
-            hop: ViaHop {
-                macro_name: name.to_string(),
-                file_path: "h.h".to_string(),
-                line: 1,
-                guard: None,
-            },
-            callers: Vec::new(),
-            deeper: Vec::new(),
-            truncated: false,
-            depth_cut: false,
-        }
-    }
-
-    #[test]
-    fn husk_nodes_prune_but_truncated_survive() {
-        let mut productive = husk("KEEP");
-        productive
-            .callers
-            .push(("caller".to_string(), "u.c".to_string()));
-        let mut nested = husk("OUTER");
-        nested.deeper.push(productive);
-        let mut truncated = husk("CUT");
-        truncated.truncated = true;
-        let mut nodes = vec![husk("EMPTY"), nested, truncated];
-        prune_husk_nodes(&mut nodes);
-        let names: Vec<&str> = nodes.iter().map(|n| n.hop.macro_name.as_str()).collect();
-        assert_eq!(names, vec!["OUTER", "CUT"]);
-        assert_eq!(nodes[0].deeper.len(), 1);
-    }
-
-    #[test]
-    fn classifies_from_directive_text() {
-        assert!(is_function_like_macro_body("#define P(x) (x)\n"));
-        assert!(is_function_like_macro_body("# define P(x) (x)\n"));
-        assert!(is_function_like_macro_body("#define P() 0\n"));
-        assert!(!is_function_like_macro_body("#define P 0\n"));
-        assert!(!is_function_like_macro_body("int f(void)\n{\n}\n"));
-        assert!(!is_function_like_macro_body("#define_foo(x) (x)\n"));
-        assert!(!is_function_like_macro_body(""));
-    }
-
-    #[test]
-    fn rescan_finds_positions_and_guards() {
-        let source = "#define A(x) (x)\n#ifdef X\n#define B 1\n#undef A\n#endif\n";
-        let map = rescan_preprocessor(source);
-        assert_eq!(map.defines.len(), 2);
-        assert_eq!(map.defines[0].name, "A");
-        assert_eq!(map.defines[0].line, 1);
-        assert!(map.defines[0].has_params);
-        assert_eq!(map.defines[0].guard, "");
-        assert_eq!(map.defines[1].name, "B");
-        assert_eq!(map.defines[1].guard, "defined(X)");
-        assert_eq!(map.undefs.len(), 1);
-        assert_eq!(map.undefs[0].name, "A");
-        assert_eq!(map.undefs[0].guard, "defined(X)");
-    }
-
-    #[test]
-    fn rescan_records_includes_and_elif() {
-        let source = "#include <a.h>\n#  include_next <b.h>\n#if A\n#define X 1\n#elif B\n#define X 2\n#else\n#define X 3\n#endif\n";
-        let map = rescan_preprocessor(source);
-        assert_eq!(map.includes, vec![1, 2]);
-        assert_eq!(map.defines.len(), 3);
-        // `#elif B` after `#if A` holds where A did not and B does.
-        assert_eq!(map.defines[0].guard, "A");
-        assert_eq!(map.defines[1].guard, "!A && B");
-        assert_eq!(map.defines[2].guard, "!A && !B");
-    }
-
-    #[test]
-    fn evidence_parses() {
-        assert_eq!(
-            parse_parameter_evidence("_p_func (parameter 0)"),
-            Some(("_p_func".to_string(), 0))
-        );
-        assert_eq!(
-            parse_parameter_evidence("cb (parameter 2)"),
-            Some(("cb".to_string(), 2))
-        );
-        assert_eq!(parse_parameter_evidence("nope"), None);
-    }
-
-    #[test]
-    fn body_invocations_parse_calls_and_actuals() {
-        let flat = |definition: &str| {
-            body_call_tree(definition)
-                .into_iter()
-                .map(|call| (call.callee, call.actuals))
-                .collect::<Vec<_>>()
-        };
-        let invs = flat("#define LOG_MSG(s) EMIT_WRAP(other_fn, s)");
-        assert_eq!(
-            invs,
-            vec![(
-                "EMIT_WRAP".to_string(),
-                vec![Some("other_fn".to_string()), Some("s".to_string())]
-            )]
-        );
-        // Pasted bodies yield nothing.
-        assert!(flat("#define M(f) __##f(x)").is_empty());
-        // Not a define.
-        assert!(flat("int f(void) { }").is_empty());
-    }
-
-    #[test]
-    fn body_call_tree_links_nested_calls_to_their_slot() {
-        // `cb()` runs only when DROP evaluates slot 0; the tree records
-        // where it sits so the executability proof can decide.
-        let tree = body_call_tree("#define OUT(cb) DROP(cb())");
-        assert_eq!(tree.len(), 2);
-        assert_eq!(tree[0].callee, "DROP");
-        assert_eq!(tree[0].parent, None);
-        assert_eq!(tree[1].callee, "cb");
-        assert_eq!(tree[1].parent, Some((0, 0)));
-    }
-
-    #[test]
-    fn sequential_redefinitions_are_scoped() {
-        // debug.c `P(` style: back-to-back definitions are sequential,
-        // never arms. A call between them binds the earlier one.
-        // Object-like defines scope too: an alias hop is live exactly
-        // where its `#define` is, and `#undef` ends it the same way.
-        let source =
-            "#define P(x) f(x)\nint a = P(1);\n#define P(x) g(x)\nint b = P(2);\n#define Q 0\n";
-        let map = rescan_preprocessor(source);
-        let first = scope_at_file(&map, "t.h", "P", 2).expect("call after first define");
-        assert_eq!(first.defines, vec![("t.h".to_string(), 1)]);
-        let second = scope_at_file(&map, "t.h", "P", 4).expect("call after second define");
-        assert_eq!(second.defines, vec![("t.h".to_string(), 3)]);
-        let object = scope_at_file(&map, "t.h", "Q", 5).expect("object-like scopes");
-        assert_eq!(object.defines, vec![("t.h".to_string(), 5)]);
-    }
-
-    #[test]
-    fn space_before_paren_is_object_like() {
-        // C reads `#define M (expr)` as object-like: the paren must touch
-        // the name to take parameters. Object-like still scopes: an alias
-        // hop is live exactly where its `#define` is.
-        let map = rescan_preprocessor("#define M (x)\nint a = M;\n");
-        assert!(map.defines.iter().all(|define| !define.has_params));
-        let live = scope_at_file(&map, "t.h", "M", 2).expect("object-like scopes");
-        assert_eq!(live.defines, vec![("t.h".to_string(), 1)]);
-        assert!(!is_function_like_macro_body("#define M (x)"));
-        assert!(is_function_like_macro_body("#define M(x) x"));
-    }
-
-    #[test]
-    fn block_comment_is_whitespace_not_nothing() {
-        // C replaces comments with a single space: `#undef/**/RUN`
-        // undefines RUN. Deleting the comment fuses the tokens.
-        let map = rescan_preprocessor("#define RUN(cb) cb()\n#undef/**/RUN\n");
-        assert!(
-            map.undefs.iter().any(|undef| undef.name == "RUN"),
-            "comment-glued undef parses: {:?}",
-            map.undefs
-        );
-    }
-
-    #[test]
-    fn line_comment_continuation_swallows_the_next_line() {
-        let source = "// note \\\n#define HIDDEN 1\n#define M(x) f(x)\n";
-        let map = rescan_preprocessor(source);
-        assert!(map.defines.iter().all(|define| define.name != "HIDDEN"));
-    }
-
-    #[test]
-    fn nested_restatement_reads_once() {
-        let source = "#ifndef T_H\n#ifndef T_H\n#define M(x) f(x)\n#endif\n#endif\n";
-        let map = rescan_preprocessor(source);
-        let scope = scope_at_file(&map, "t.h", "M", 3).expect("nested define scopes");
-        assert_eq!(scope.guard, "!defined(T_H)", "{}", scope.guard);
-        assert_eq!(
-            dedupe_conjuncts("defined(A) && defined(A) && B"),
-            "defined(A) && B"
-        );
-    }
-
-    #[test]
-    fn glued_if_bang_keeps_its_frame() {
-        let map = rescan_preprocessor("#if!defined(FOO)\n#define M(x) f(x)\n#endif\n");
-        let scope = scope_at_file(&map, "t.h", "M", 2).expect("guarded define scopes");
-        assert!(scope.guard.contains("defined(FOO)"), "{}", scope.guard);
-    }
-
-    #[test]
-    fn glued_if_paren_pushes_a_frame() {
-        let map = rescan_preprocessor("#if(FOO)\n#define M(x) f(x)\n#endif\n");
-        let scope = scope_at_file(&map, "t.h", "M", 2).expect("guarded define scopes");
-        assert!(scope.guard.contains("FOO"), "{}", scope.guard);
-    }
-
-    #[test]
-    fn restatement_after_conditional_undef_is_a_change() {
-        // Under A the `#undef FLAG` fires, so the later `#define FLAG 1`
-        // re-establishes it: HIDDEN (defined while FLAG is down) stays
-        // live under A past the `#undef HIDDEN` that only fires where
-        // FLAG is up.
-        let src = "#define FLAG 1\n#ifdef A\n#undef FLAG\n#endif\n#ifndef FLAG\n#define HIDDEN(cb) cb()\n#endif\n#define FLAG 1\n#ifndef FLAG\n#undef HIDDEN\n#endif\nint k = HIDDEN(1);\n";
-        let map = rescan_preprocessor(src);
-        assert!(scope_at_file(&map, "m.h", "HIDDEN", 12).is_some());
-    }
-
-    #[test]
-    fn control_plain_restatement_is_no_change() {
-        let src = "#define FLAG 1\n#ifndef FLAG\n#define HIDDEN(cb) cb()\n#endif\n#define FLAG 1\n#ifndef FLAG\n#undef HIDDEN\n#endif\nint k = HIDDEN(1);\n";
-        let map = rescan_preprocessor(src);
-        assert!(scope_at_file(&map, "m.h", "HIDDEN", 9).is_none());
-    }
-
-    #[test]
-    fn reread_spelling_is_normalized() {
-        // Under A: M defined, A undefined, the inner `#if defined A` is
-        // false, the `#undef M` never fires. The re-read vocabulary must
-        // normalize like the terms it is compared against.
-        let src = "#ifdef A\n#define M(x) x()\n#undef A\n#if defined A\n#undef M\n#endif\n#endif\nint k = M(1);\n";
-        let map = rescan_preprocessor(src);
-        assert!(scope_at_file(&map, "m.h", "M", 8).is_some());
-    }
-
-    #[test]
-    fn dead_if0_arm_records_nothing() {
-        let src = "#define RUN(cb) cb()\n#if 0\n#undef RUN\n#endif\nint k = RUN(1);\n";
-        let map = rescan_preprocessor(src);
-        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
-        assert_eq!(map.dead, vec![(3u32, 3u32)]);
-        assert!(scope_at_file(&map, "m.h", "RUN", 5).is_some());
-        assert_eq!(map.dead, vec![(3u32, 3u32)]);
-    }
-
-    #[test]
-    fn reread_control_paren_spelling() {
-        let src = "#ifdef A\n#define M(x) x()\n#undef A\n#if defined(A)\n#undef M\n#endif\n#endif\nint k = M(1);\n";
-        let map = rescan_preprocessor(src);
-        assert!(scope_at_file(&map, "m.h", "M", 8).is_some());
-    }
-
-    #[test]
-    fn block_comments_hide_directives() {
-        let source = "#define M(x) f(x)\n/* #undef M */\nint a = M(1);\n";
-        let map = rescan_preprocessor(source);
-        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
-        assert!(scope_at_file(&map, "t.h", "M", 3).is_some());
-        // A comment spanning lines hides every directive inside it; a
-        // trailing-comment `#endif` still pops its frame.
-        let source = "/*\n#undef M\n*/\n#if A\n#define N(x) g(x)\n#endif /* A */\n";
-        let map = rescan_preprocessor(source);
-        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
-        assert!(scope_at_file(&map, "t.h", "N", 5).is_some());
-        // String and character literals are opaque: the `/*` inside one
-        // opens no comment, so the `#undef` below still counts.
-        let source = "static const char text[] = \"/*\";\n#define M(x) f(x)\n#undef M\n";
-        let map = rescan_preprocessor(source);
-        assert_eq!(map.undefs.len(), 1, "{:?}", map.undefs);
-        assert_eq!(map.undefs[0].line, 3);
-        assert!(scope_at_file(&map, "t.h", "M", 4).is_none());
-    }
-
-    #[test]
-    fn multiline_conditions_join() {
-        let source = "#if A && \\\n B\n#define M(x) f(x)\n#endif\n";
-        let map = rescan_preprocessor(source);
-        let scope = scope_at_file(&map, "t.h", "M", 3).expect("define under split guard");
-        let terms = normalize_terms(&scope.guard);
-        assert!(terms.contains(&"A".to_string()), "{terms:?}");
-        assert!(terms.contains(&"B".to_string()), "{terms:?}");
-    }
-
-    #[test]
-    fn else_arm_undef_does_not_end_the_interval() {
-        // The `#else` of `#ifdef M` fires only where M is absent: it can
-        // never meet the live definition, so the interval survives past
-        // the `#endif` instead of ending at the `#undef`.
-        let source = "#define M(x) f(x)\n#ifdef M\n#else\n#undef M\n#endif\nint a = M(1);\n";
-        let map = rescan_preprocessor(source);
-        assert!(
-            scope_at_file(&map, "t.h", "M", 6).is_some(),
-            "survives the dead undef"
-        );
-    }
-
-    #[test]
-    fn identical_redefinition_keeps_stability() {
-        // Restating `#define A 1` changes nothing the guard read: the
-        // `#undef M` still fully ends the interval.
-        let source =
-            "#define A 1\n#if A\n#define M(x) f(x)\n#endif\n#if A\n#define A 1\n#undef M\n#endif\n";
-        let map = rescan_preprocessor(source);
-        let intervals = scope_intervals(&map, "M");
-        assert_eq!(intervals.len(), 1);
-        assert_eq!(intervals[0].end, 7, "{intervals:?}");
-    }
-
-    #[test]
-    fn changed_redefinition_breaks_stability() {
-        // `#define A 2` over `#define A 1` moves what the guard read: the
-        // `#undef M` can no longer fully end the interval.
-        let source =
-            "#define A 1\n#if A\n#define M(x) f(x)\n#endif\n#if A\n#define A 2\n#undef M\n#endif\n";
-        let map = rescan_preprocessor(source);
-        let intervals = scope_intervals(&map, "M");
-        assert_eq!(intervals.len(), 1);
-        assert_eq!(intervals[0].end, u32::MAX, "{intervals:?}");
-    }
-
-    #[test]
-    fn write_before_guard_evaluation_breaks_stability() {
-        // `#undef A` at line 2 runs before the second `#if A` is
-        // evaluated: the `#undef M` under it never fires, so the interval
-        // must survive.
-        let source = "#if A\n#undef A\n#define M(x) f(x)\n#endif\n#if A\n#undef M\n#endif\n";
-        let map = rescan_preprocessor(source);
-        let intervals = scope_intervals(&map, "M");
-        assert_eq!(intervals.len(), 1);
-        assert_eq!(intervals[0].end, u32::MAX, "{intervals:?}");
-    }
-
-    #[test]
-    fn unguarded_undef_ends_the_interval() {
-        // An unguarded `#undef` fires in every build: it genuinely ends
-        // the interval (the empty guard is the full overlap, not a gap in
-        // the reasoning).
-        let map = rescan_preprocessor("#define M(x) f(x)\n#undef M\nint a = M(1);\n");
-        assert!(scope_at_file(&map, "t.h", "M", 3).is_none());
-    }
-
-    #[test]
-    fn parenthesized_negations_normalize() {
-        assert_eq!(
-            normalize_terms("(!(defined(X)))"),
-            vec!["!defined(X)".to_string()]
-        );
-        // Not a defined-predicate: De Morgan stays out, but the redundant
-        // group still distributes to the bare negation.
-        assert_eq!(normalize_terms("(!(X))"), vec!["!(X)".to_string()]);
-    }
-
-    #[test]
-    fn stringized_params_prove_nothing() {
-        // `#f` is not a call: the body proves no invocation.
-        assert!(body_call_tree("#define S(f) g(#f)").is_empty());
-    }
-
-    #[test]
-    fn va_elision_reads_as_the_bundle_marker() {
-        assert_eq!(
-            scrub_va_elision("emit2(fmt, ##__VA_ARGS__)"),
-            "emit2(fmt, __VA_ARGS__)".to_string()
-        );
-        // Other pastes are untouched: still silent downstream.
-        assert!(scrub_va_elision("x##y").contains("##"));
-        let tree = body_call_tree("#define LOG2(fmt, ...) emit2(fmt, ##__VA_ARGS__)");
-        assert_eq!(tree.len(), 1);
-        assert_eq!(tree[0].callee, "emit2");
-        assert_eq!(
-            tree[0].actuals,
-            vec![Some("fmt".to_string()), Some(BUNDLE_MARKER.to_string())]
-        );
-    }
-
-    #[test]
-    fn pasted_callee_severs_its_subtree() {
-        // A paste never parses as a callee: the error poisons the whole
-        // tree, which parses to nothing.
-        assert!(body_call_tree("#define M(f) g(__##h(f))").is_empty());
-        // A call through a pointer parses but names no callee: whatever
-        // nests under it threads through an anonymous node, never promoted
-        // to top level. Its arguments still evaluate, so the nested call
-        // stands under the anonymous call's slot.
-        let tree = body_call_tree("#define M(cb) g((*fp)(cb()))");
-        assert_eq!(tree.len(), 3);
-        assert_eq!(tree[0].callee, "g");
-        assert_eq!(tree[0].actuals, vec![None]);
-        assert_eq!(tree[0].parent, None);
-        assert_eq!(tree[1].callee, "");
-        assert_eq!(tree[1].parent, Some((0, 0)));
-        assert_eq!(tree[2].callee, "cb");
-        assert_eq!(tree[2].parent, Some((1, 0)));
-    }
-
-    #[test]
-    fn undef_gap_has_no_scope() {
-        let source = "#define M(x) f(x)\nint a = M(1);\n#undef M\nint b = 0;\n#define M(x) g(x)\nint c = M(2);\n";
-        let map = rescan_preprocessor(source);
-        assert_eq!(
-            scope_at_file(&map, "t.h", "M", 2).unwrap().defines,
-            vec![("t.h".to_string(), 1)]
-        );
-        assert!(
-            scope_at_file(&map, "t.h", "M", 4).is_none(),
-            "call between undef and redefine"
-        );
-        assert_eq!(
-            scope_at_file(&map, "t.h", "M", 6).unwrap().defines,
-            vec![("t.h".to_string(), 5)]
-        );
-    }
-
-    #[test]
-    fn sibling_arms_join_after_endif() {
-        // refcount.c style: `#if`/`#else` arms join with unioned guards.
-        let source =
-            "#if C\n#define R(x) pr_err(x)\n#else\n#define R(x) 0\n#endif\nint k = R(1);\n";
-        let map = rescan_preprocessor(source);
-        let scope = scope_at_file(&map, "t.h", "R", 6).expect("post-endif call");
-        assert_eq!(
-            scope.defines,
-            vec![("t.h".to_string(), 2), ("t.h".to_string(), 4)]
-        );
-        assert!(
-            scope.guard.contains("C"),
-            "guard shows the arm: {}",
-            scope.guard
-        );
-        // Joined arms union their guards exactly: no `C && !(!C)`
-        // fragment from treating the `#else` arm as a redefinition.
-        let mut arms: Vec<&str> = scope.guard.split(" || ").collect();
-        arms.sort();
-        assert_eq!(arms, vec!["!C", "C"], "union guard: {}", scope.guard);
-    }
-
-    #[test]
-    fn same_block_undef_ends_the_interval() {
-        // debug.c :887/:925 style: define and undef in one `#ifdef` block.
-        let source =
-            "#ifdef X\n#define M(x) f(x)\nint a = M(1);\n#undef M\n#endif\nint b = M(2);\n";
-        let map = rescan_preprocessor(source);
-        assert_eq!(
-            scope_at_file(&map, "t.h", "M", 3).unwrap().defines,
-            vec![("t.h".to_string(), 2)]
-        );
-        assert!(
-            scope_at_file(&map, "t.h", "M", 6).is_none(),
-            "post-endif call is past the undef"
-        );
-    }
-
-    #[test]
-    fn partial_overlap_survives_on_the_complement() {
-        // 7990.c style: unguarded define, guarded undef. The leg survives
-        // for builds without the guard, carrying the leftover guard text.
-        let source =
-            "#define W(x) out(x)\nint a = W(1);\n#ifdef H\n#undef W\n#endif\nint b = W(2);\n";
-        let map = rescan_preprocessor(source);
-        let before = scope_at_file(&map, "t.h", "W", 2).unwrap();
-        assert_eq!(before.defines, vec![("t.h".to_string(), 1)]);
-        let after = scope_at_file(&map, "t.h", "W", 6).expect("complement survives");
-        assert_eq!(after.defines, vec![("t.h".to_string(), 1)]);
-        assert!(
-            after.guard.contains("!defined(H)") || after.guard.contains("!(defined(H))"),
-            "leftover guard kept: {}",
-            after.guard
-        );
-    }
-
-    #[test]
-    fn nested_chain_keeps_inner_and_stub() {
-        // rwsem.c style: an inner chain inside `#ifndef OUTER`, plus the
-        // outer `#else` stub. Post-`#endif` callers see both, guarded.
-        let source = "#ifndef OUTER\n#if A\n#define M(x) f(x)\n#else\n#define M(x) g(x)\n#endif\n#else\n#define M(x) 0\n#endif\nint k = M(1);\n";
-        let map = rescan_preprocessor(source);
-        let scope = scope_at_file(&map, "t.h", "M", 9).expect("post-endif call");
-        assert_eq!(scope.defines.len(), 3);
-        assert!(
-            scope.guard.contains("OUTER"),
-            "guards shown: {}",
-            scope.guard
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Query-time traversal: snapshot, content, classification, both directions.
 // ---------------------------------------------------------------------------
@@ -8984,4 +8495,493 @@ pub fn body_call_tree(definition: &str) -> Vec<BodyCall> {
     let mut out: Vec<BodyCall> = Vec::new();
     walk(tree.root_node(), source, None, pasted, &mut out);
     out
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn work_budget_trips_at_limit() {
+        let snapshot = ViaSnapshot::default();
+        for _ in 0..WORK_LIMIT_CLASSIFIED - 1 {
+            assert!(!snapshot.charge_work());
+        }
+        assert!(!snapshot.exhausted());
+        assert!(snapshot.charge_work());
+        assert!(snapshot.exhausted());
+        assert!(snapshot.tripped_since(WORK_LIMIT_CLASSIFIED - 1));
+        assert!(!snapshot.tripped_since(WORK_LIMIT_CLASSIFIED));
+    }
+
+    fn husk(name: &str) -> ViaNode {
+        ViaNode {
+            hop: ViaHop {
+                macro_name: name.to_string(),
+                file_path: "h.h".to_string(),
+                line: 1,
+                guard: None,
+            },
+            callers: Vec::new(),
+            deeper: Vec::new(),
+            truncated: false,
+            depth_cut: false,
+        }
+    }
+
+    #[test]
+    fn husk_nodes_prune_but_truncated_survive() {
+        let mut productive = husk("KEEP");
+        productive
+            .callers
+            .push(("caller".to_string(), "u.c".to_string()));
+        let mut nested = husk("OUTER");
+        nested.deeper.push(productive);
+        let mut truncated = husk("CUT");
+        truncated.truncated = true;
+        let mut nodes = vec![husk("EMPTY"), nested, truncated];
+        prune_husk_nodes(&mut nodes);
+        let names: Vec<&str> = nodes.iter().map(|n| n.hop.macro_name.as_str()).collect();
+        assert_eq!(names, vec!["OUTER", "CUT"]);
+        assert_eq!(nodes[0].deeper.len(), 1);
+    }
+
+    #[test]
+    fn classifies_from_directive_text() {
+        assert!(is_function_like_macro_body("#define P(x) (x)\n"));
+        assert!(is_function_like_macro_body("# define P(x) (x)\n"));
+        assert!(is_function_like_macro_body("#define P() 0\n"));
+        assert!(!is_function_like_macro_body("#define P 0\n"));
+        assert!(!is_function_like_macro_body("int f(void)\n{\n}\n"));
+        assert!(!is_function_like_macro_body("#define_foo(x) (x)\n"));
+        assert!(!is_function_like_macro_body(""));
+    }
+
+    #[test]
+    fn rescan_finds_positions_and_guards() {
+        let source = "#define A(x) (x)\n#ifdef X\n#define B 1\n#undef A\n#endif\n";
+        let map = rescan_preprocessor(source);
+        assert_eq!(map.defines.len(), 2);
+        assert_eq!(map.defines[0].name, "A");
+        assert_eq!(map.defines[0].line, 1);
+        assert!(map.defines[0].has_params);
+        assert_eq!(map.defines[0].guard, "");
+        assert_eq!(map.defines[1].name, "B");
+        assert_eq!(map.defines[1].guard, "defined(X)");
+        assert_eq!(map.undefs.len(), 1);
+        assert_eq!(map.undefs[0].name, "A");
+        assert_eq!(map.undefs[0].guard, "defined(X)");
+    }
+
+    #[test]
+    fn rescan_records_includes_and_elif() {
+        let source = "#include <a.h>\n#  include_next <b.h>\n#if A\n#define X 1\n#elif B\n#define X 2\n#else\n#define X 3\n#endif\n";
+        let map = rescan_preprocessor(source);
+        assert_eq!(map.includes, vec![1, 2]);
+        assert_eq!(map.defines.len(), 3);
+        // `#elif B` after `#if A` holds where A did not and B does.
+        assert_eq!(map.defines[0].guard, "A");
+        assert_eq!(map.defines[1].guard, "!A && B");
+        assert_eq!(map.defines[2].guard, "!A && !B");
+    }
+
+    #[test]
+    fn evidence_parses() {
+        assert_eq!(
+            parse_parameter_evidence("_p_func (parameter 0)"),
+            Some(("_p_func".to_string(), 0))
+        );
+        assert_eq!(
+            parse_parameter_evidence("cb (parameter 2)"),
+            Some(("cb".to_string(), 2))
+        );
+        assert_eq!(parse_parameter_evidence("nope"), None);
+    }
+
+    #[test]
+    fn body_invocations_parse_calls_and_actuals() {
+        let flat = |definition: &str| {
+            body_call_tree(definition)
+                .into_iter()
+                .map(|call| (call.callee, call.actuals))
+                .collect::<Vec<_>>()
+        };
+        let invs = flat("#define LOG_MSG(s) EMIT_WRAP(other_fn, s)");
+        assert_eq!(
+            invs,
+            vec![(
+                "EMIT_WRAP".to_string(),
+                vec![Some("other_fn".to_string()), Some("s".to_string())]
+            )]
+        );
+        // Pasted bodies yield nothing.
+        assert!(flat("#define M(f) __##f(x)").is_empty());
+        // Not a define.
+        assert!(flat("int f(void) { }").is_empty());
+    }
+
+    #[test]
+    fn body_call_tree_links_nested_calls_to_their_slot() {
+        // `cb()` runs only when DROP evaluates slot 0; the tree records
+        // where it sits so the executability proof can decide.
+        let tree = body_call_tree("#define OUT(cb) DROP(cb())");
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].callee, "DROP");
+        assert_eq!(tree[0].parent, None);
+        assert_eq!(tree[1].callee, "cb");
+        assert_eq!(tree[1].parent, Some((0, 0)));
+    }
+
+    #[test]
+    fn sequential_redefinitions_are_scoped() {
+        // debug.c `P(` style: back-to-back definitions are sequential,
+        // never arms. A call between them binds the earlier one.
+        // Object-like defines scope too: an alias hop is live exactly
+        // where its `#define` is, and `#undef` ends it the same way.
+        let source =
+            "#define P(x) f(x)\nint a = P(1);\n#define P(x) g(x)\nint b = P(2);\n#define Q 0\n";
+        let map = rescan_preprocessor(source);
+        let first = scope_at_file(&map, "t.h", "P", 2).expect("call after first define");
+        assert_eq!(first.defines, vec![("t.h".to_string(), 1)]);
+        let second = scope_at_file(&map, "t.h", "P", 4).expect("call after second define");
+        assert_eq!(second.defines, vec![("t.h".to_string(), 3)]);
+        let object = scope_at_file(&map, "t.h", "Q", 5).expect("object-like scopes");
+        assert_eq!(object.defines, vec![("t.h".to_string(), 5)]);
+    }
+
+    #[test]
+    fn space_before_paren_is_object_like() {
+        // C reads `#define M (expr)` as object-like: the paren must touch
+        // the name to take parameters. Object-like still scopes: an alias
+        // hop is live exactly where its `#define` is.
+        let map = rescan_preprocessor("#define M (x)\nint a = M;\n");
+        assert!(map.defines.iter().all(|define| !define.has_params));
+        let live = scope_at_file(&map, "t.h", "M", 2).expect("object-like scopes");
+        assert_eq!(live.defines, vec![("t.h".to_string(), 1)]);
+        assert!(!is_function_like_macro_body("#define M (x)"));
+        assert!(is_function_like_macro_body("#define M(x) x"));
+    }
+
+    #[test]
+    fn block_comment_is_whitespace_not_nothing() {
+        // C replaces comments with a single space: `#undef/**/RUN`
+        // undefines RUN. Deleting the comment fuses the tokens.
+        let map = rescan_preprocessor("#define RUN(cb) cb()\n#undef/**/RUN\n");
+        assert!(
+            map.undefs.iter().any(|undef| undef.name == "RUN"),
+            "comment-glued undef parses: {:?}",
+            map.undefs
+        );
+    }
+
+    #[test]
+    fn line_comment_continuation_swallows_the_next_line() {
+        let source = "// note \\\n#define HIDDEN 1\n#define M(x) f(x)\n";
+        let map = rescan_preprocessor(source);
+        assert!(map.defines.iter().all(|define| define.name != "HIDDEN"));
+    }
+
+    #[test]
+    fn nested_restatement_reads_once() {
+        let source = "#ifndef T_H\n#ifndef T_H\n#define M(x) f(x)\n#endif\n#endif\n";
+        let map = rescan_preprocessor(source);
+        let scope = scope_at_file(&map, "t.h", "M", 3).expect("nested define scopes");
+        assert_eq!(scope.guard, "!defined(T_H)", "{}", scope.guard);
+        assert_eq!(
+            dedupe_conjuncts("defined(A) && defined(A) && B"),
+            "defined(A) && B"
+        );
+    }
+
+    #[test]
+    fn glued_if_bang_keeps_its_frame() {
+        let map = rescan_preprocessor("#if!defined(FOO)\n#define M(x) f(x)\n#endif\n");
+        let scope = scope_at_file(&map, "t.h", "M", 2).expect("guarded define scopes");
+        assert!(scope.guard.contains("defined(FOO)"), "{}", scope.guard);
+    }
+
+    #[test]
+    fn glued_if_paren_pushes_a_frame() {
+        let map = rescan_preprocessor("#if(FOO)\n#define M(x) f(x)\n#endif\n");
+        let scope = scope_at_file(&map, "t.h", "M", 2).expect("guarded define scopes");
+        assert!(scope.guard.contains("FOO"), "{}", scope.guard);
+    }
+
+    #[test]
+    fn restatement_after_conditional_undef_is_a_change() {
+        // Under A the `#undef FLAG` fires, so the later `#define FLAG 1`
+        // re-establishes it: HIDDEN (defined while FLAG is down) stays
+        // live under A past the `#undef HIDDEN` that only fires where
+        // FLAG is up.
+        let src = "#define FLAG 1\n#ifdef A\n#undef FLAG\n#endif\n#ifndef FLAG\n#define HIDDEN(cb) cb()\n#endif\n#define FLAG 1\n#ifndef FLAG\n#undef HIDDEN\n#endif\nint k = HIDDEN(1);\n";
+        let map = rescan_preprocessor(src);
+        assert!(scope_at_file(&map, "m.h", "HIDDEN", 12).is_some());
+    }
+
+    #[test]
+    fn control_plain_restatement_is_no_change() {
+        let src = "#define FLAG 1\n#ifndef FLAG\n#define HIDDEN(cb) cb()\n#endif\n#define FLAG 1\n#ifndef FLAG\n#undef HIDDEN\n#endif\nint k = HIDDEN(1);\n";
+        let map = rescan_preprocessor(src);
+        assert!(scope_at_file(&map, "m.h", "HIDDEN", 9).is_none());
+    }
+
+    #[test]
+    fn reread_spelling_is_normalized() {
+        // Under A: M defined, A undefined, the inner `#if defined A` is
+        // false, the `#undef M` never fires. The re-read vocabulary must
+        // normalize like the terms it is compared against.
+        let src = "#ifdef A\n#define M(x) x()\n#undef A\n#if defined A\n#undef M\n#endif\n#endif\nint k = M(1);\n";
+        let map = rescan_preprocessor(src);
+        assert!(scope_at_file(&map, "m.h", "M", 8).is_some());
+    }
+
+    #[test]
+    fn dead_if0_arm_records_nothing() {
+        let src = "#define RUN(cb) cb()\n#if 0\n#undef RUN\n#endif\nint k = RUN(1);\n";
+        let map = rescan_preprocessor(src);
+        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
+        assert_eq!(map.dead, vec![(3u32, 3u32)]);
+        assert!(scope_at_file(&map, "m.h", "RUN", 5).is_some());
+        assert_eq!(map.dead, vec![(3u32, 3u32)]);
+    }
+
+    #[test]
+    fn reread_control_paren_spelling() {
+        let src = "#ifdef A\n#define M(x) x()\n#undef A\n#if defined(A)\n#undef M\n#endif\n#endif\nint k = M(1);\n";
+        let map = rescan_preprocessor(src);
+        assert!(scope_at_file(&map, "m.h", "M", 8).is_some());
+    }
+
+    #[test]
+    fn block_comments_hide_directives() {
+        let source = "#define M(x) f(x)\n/* #undef M */\nint a = M(1);\n";
+        let map = rescan_preprocessor(source);
+        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
+        assert!(scope_at_file(&map, "t.h", "M", 3).is_some());
+        // A comment spanning lines hides every directive inside it; a
+        // trailing-comment `#endif` still pops its frame.
+        let source = "/*\n#undef M\n*/\n#if A\n#define N(x) g(x)\n#endif /* A */\n";
+        let map = rescan_preprocessor(source);
+        assert!(map.undefs.is_empty(), "{:?}", map.undefs);
+        assert!(scope_at_file(&map, "t.h", "N", 5).is_some());
+        // String and character literals are opaque: the `/*` inside one
+        // opens no comment, so the `#undef` below still counts.
+        let source = "static const char text[] = \"/*\";\n#define M(x) f(x)\n#undef M\n";
+        let map = rescan_preprocessor(source);
+        assert_eq!(map.undefs.len(), 1, "{:?}", map.undefs);
+        assert_eq!(map.undefs[0].line, 3);
+        assert!(scope_at_file(&map, "t.h", "M", 4).is_none());
+    }
+
+    #[test]
+    fn multiline_conditions_join() {
+        let source = "#if A && \\\n B\n#define M(x) f(x)\n#endif\n";
+        let map = rescan_preprocessor(source);
+        let scope = scope_at_file(&map, "t.h", "M", 3).expect("define under split guard");
+        let terms = normalize_terms(&scope.guard);
+        assert!(terms.contains(&"A".to_string()), "{terms:?}");
+        assert!(terms.contains(&"B".to_string()), "{terms:?}");
+    }
+
+    #[test]
+    fn else_arm_undef_does_not_end_the_interval() {
+        // The `#else` of `#ifdef M` fires only where M is absent: it can
+        // never meet the live definition, so the interval survives past
+        // the `#endif` instead of ending at the `#undef`.
+        let source = "#define M(x) f(x)\n#ifdef M\n#else\n#undef M\n#endif\nint a = M(1);\n";
+        let map = rescan_preprocessor(source);
+        assert!(
+            scope_at_file(&map, "t.h", "M", 6).is_some(),
+            "survives the dead undef"
+        );
+    }
+
+    #[test]
+    fn identical_redefinition_keeps_stability() {
+        // Restating `#define A 1` changes nothing the guard read: the
+        // `#undef M` still fully ends the interval.
+        let source =
+            "#define A 1\n#if A\n#define M(x) f(x)\n#endif\n#if A\n#define A 1\n#undef M\n#endif\n";
+        let map = rescan_preprocessor(source);
+        let intervals = scope_intervals(&map, "M");
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].end, 7, "{intervals:?}");
+    }
+
+    #[test]
+    fn changed_redefinition_breaks_stability() {
+        // `#define A 2` over `#define A 1` moves what the guard read: the
+        // `#undef M` can no longer fully end the interval.
+        let source =
+            "#define A 1\n#if A\n#define M(x) f(x)\n#endif\n#if A\n#define A 2\n#undef M\n#endif\n";
+        let map = rescan_preprocessor(source);
+        let intervals = scope_intervals(&map, "M");
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].end, u32::MAX, "{intervals:?}");
+    }
+
+    #[test]
+    fn write_before_guard_evaluation_breaks_stability() {
+        // `#undef A` at line 2 runs before the second `#if A` is
+        // evaluated: the `#undef M` under it never fires, so the interval
+        // must survive.
+        let source = "#if A\n#undef A\n#define M(x) f(x)\n#endif\n#if A\n#undef M\n#endif\n";
+        let map = rescan_preprocessor(source);
+        let intervals = scope_intervals(&map, "M");
+        assert_eq!(intervals.len(), 1);
+        assert_eq!(intervals[0].end, u32::MAX, "{intervals:?}");
+    }
+
+    #[test]
+    fn unguarded_undef_ends_the_interval() {
+        // An unguarded `#undef` fires in every build: it genuinely ends
+        // the interval (the empty guard is the full overlap, not a gap in
+        // the reasoning).
+        let map = rescan_preprocessor("#define M(x) f(x)\n#undef M\nint a = M(1);\n");
+        assert!(scope_at_file(&map, "t.h", "M", 3).is_none());
+    }
+
+    #[test]
+    fn parenthesized_negations_normalize() {
+        assert_eq!(
+            normalize_terms("(!(defined(X)))"),
+            vec!["!defined(X)".to_string()]
+        );
+        // Not a defined-predicate: De Morgan stays out, but the redundant
+        // group still distributes to the bare negation.
+        assert_eq!(normalize_terms("(!(X))"), vec!["!(X)".to_string()]);
+    }
+
+    #[test]
+    fn stringized_params_prove_nothing() {
+        // `#f` is not a call: the body proves no invocation.
+        assert!(body_call_tree("#define S(f) g(#f)").is_empty());
+    }
+
+    #[test]
+    fn va_elision_reads_as_the_bundle_marker() {
+        assert_eq!(
+            scrub_va_elision("emit2(fmt, ##__VA_ARGS__)"),
+            "emit2(fmt, __VA_ARGS__)".to_string()
+        );
+        // Other pastes are untouched: still silent downstream.
+        assert!(scrub_va_elision("x##y").contains("##"));
+        let tree = body_call_tree("#define LOG2(fmt, ...) emit2(fmt, ##__VA_ARGS__)");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].callee, "emit2");
+        assert_eq!(
+            tree[0].actuals,
+            vec![Some("fmt".to_string()), Some(BUNDLE_MARKER.to_string())]
+        );
+    }
+
+    #[test]
+    fn pasted_callee_severs_its_subtree() {
+        // A paste never parses as a callee: the error poisons the whole
+        // tree, which parses to nothing.
+        assert!(body_call_tree("#define M(f) g(__##h(f))").is_empty());
+        // A call through a pointer parses but names no callee: whatever
+        // nests under it threads through an anonymous node, never promoted
+        // to top level. Its arguments still evaluate, so the nested call
+        // stands under the anonymous call's slot.
+        let tree = body_call_tree("#define M(cb) g((*fp)(cb()))");
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree[0].callee, "g");
+        assert_eq!(tree[0].actuals, vec![None]);
+        assert_eq!(tree[0].parent, None);
+        assert_eq!(tree[1].callee, "");
+        assert_eq!(tree[1].parent, Some((0, 0)));
+        assert_eq!(tree[2].callee, "cb");
+        assert_eq!(tree[2].parent, Some((1, 0)));
+    }
+
+    #[test]
+    fn undef_gap_has_no_scope() {
+        let source = "#define M(x) f(x)\nint a = M(1);\n#undef M\nint b = 0;\n#define M(x) g(x)\nint c = M(2);\n";
+        let map = rescan_preprocessor(source);
+        assert_eq!(
+            scope_at_file(&map, "t.h", "M", 2).unwrap().defines,
+            vec![("t.h".to_string(), 1)]
+        );
+        assert!(
+            scope_at_file(&map, "t.h", "M", 4).is_none(),
+            "call between undef and redefine"
+        );
+        assert_eq!(
+            scope_at_file(&map, "t.h", "M", 6).unwrap().defines,
+            vec![("t.h".to_string(), 5)]
+        );
+    }
+
+    #[test]
+    fn sibling_arms_join_after_endif() {
+        // refcount.c style: `#if`/`#else` arms join with unioned guards.
+        let source =
+            "#if C\n#define R(x) pr_err(x)\n#else\n#define R(x) 0\n#endif\nint k = R(1);\n";
+        let map = rescan_preprocessor(source);
+        let scope = scope_at_file(&map, "t.h", "R", 6).expect("post-endif call");
+        assert_eq!(
+            scope.defines,
+            vec![("t.h".to_string(), 2), ("t.h".to_string(), 4)]
+        );
+        assert!(
+            scope.guard.contains("C"),
+            "guard shows the arm: {}",
+            scope.guard
+        );
+        // Joined arms union their guards exactly: no `C && !(!C)`
+        // fragment from treating the `#else` arm as a redefinition.
+        let mut arms: Vec<&str> = scope.guard.split(" || ").collect();
+        arms.sort();
+        assert_eq!(arms, vec!["!C", "C"], "union guard: {}", scope.guard);
+    }
+
+    #[test]
+    fn same_block_undef_ends_the_interval() {
+        // debug.c :887/:925 style: define and undef in one `#ifdef` block.
+        let source =
+            "#ifdef X\n#define M(x) f(x)\nint a = M(1);\n#undef M\n#endif\nint b = M(2);\n";
+        let map = rescan_preprocessor(source);
+        assert_eq!(
+            scope_at_file(&map, "t.h", "M", 3).unwrap().defines,
+            vec![("t.h".to_string(), 2)]
+        );
+        assert!(
+            scope_at_file(&map, "t.h", "M", 6).is_none(),
+            "post-endif call is past the undef"
+        );
+    }
+
+    #[test]
+    fn partial_overlap_survives_on_the_complement() {
+        // 7990.c style: unguarded define, guarded undef. The leg survives
+        // for builds without the guard, carrying the leftover guard text.
+        let source =
+            "#define W(x) out(x)\nint a = W(1);\n#ifdef H\n#undef W\n#endif\nint b = W(2);\n";
+        let map = rescan_preprocessor(source);
+        let before = scope_at_file(&map, "t.h", "W", 2).unwrap();
+        assert_eq!(before.defines, vec![("t.h".to_string(), 1)]);
+        let after = scope_at_file(&map, "t.h", "W", 6).expect("complement survives");
+        assert_eq!(after.defines, vec![("t.h".to_string(), 1)]);
+        assert!(
+            after.guard.contains("!defined(H)") || after.guard.contains("!(defined(H))"),
+            "leftover guard kept: {}",
+            after.guard
+        );
+    }
+
+    #[test]
+    fn nested_chain_keeps_inner_and_stub() {
+        // rwsem.c style: an inner chain inside `#ifndef OUTER`, plus the
+        // outer `#else` stub. Post-`#endif` callers see both, guarded.
+        let source = "#ifndef OUTER\n#if A\n#define M(x) f(x)\n#else\n#define M(x) g(x)\n#endif\n#else\n#define M(x) 0\n#endif\nint k = M(1);\n";
+        let map = rescan_preprocessor(source);
+        let scope = scope_at_file(&map, "t.h", "M", 9).expect("post-endif call");
+        assert_eq!(scope.defines.len(), 3);
+        assert!(
+            scope.guard.contains("OUTER"),
+            "guards shown: {}",
+            scope.guard
+        );
+    }
 }
