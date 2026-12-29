@@ -470,7 +470,7 @@ mod tests {
         );
         // samples/bpf builds *_user.c for the host and *_kern.c as BPF
         // objects: neither is the kernel image, which is what
-        // tests/ambiguous_single_answer.rs asserts too.
+        // tests/resolution/ambiguous_single_answer.rs asserts too.
         assert_eq!(
             domain_of("samples/bpf/sockex1_kern.c").program,
             Program::Host
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn this_is_the_taxonomy_choose_definition_already_used() {
-        // tests/ambiguous_single_answer.rs asserts exactly these.
+        // tests/resolution/ambiguous_single_answer.rs asserts exactly these.
         assert!(path_is_other_program("arch/x86/tools/insn_decoder_test.c"));
         assert!(path_is_other_program("tools/lib/bpf/relo_core.c"));
         assert!(path_is_other_program("samples/bpf/sockex1_kern.c"));

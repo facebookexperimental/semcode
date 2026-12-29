@@ -61,9 +61,12 @@ Shared git hooks in `hooks/` enforce this. Enable them with
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests.
 
-Integration tests live in `tests/`. Tests that create their own git
-repositories must not depend on the caller's `GIT_*` environment variables
-(the pre-commit hook unsets them for this reason).
+Integration tests live in `tests/`. Prefer adding a module to an existing
+suite and declaring it in `tests/<suite>/main.rs` to avoid linking another
+copy of the database dependencies. See `CONTRIBUTING.md` for focused test
+commands. Tests that create their own git repositories must not depend on
+the caller's `GIT_*` environment variables (the pre-commit hook unsets them
+for this reason).
 
 ## Repository layout
 
@@ -180,7 +183,7 @@ Points that are easy to get wrong:
 - Call relationships live in `call_edges`; indirect calls in
   `dispatch_sites` and `registrations`.
 - `schema_meta` records what wrote the index; schema changes need a version
-  bump (see `tests/schema_version.rs`).
+  bump (see `tests/database/schema_version.rs`).
 
 ## Code conventions
 
