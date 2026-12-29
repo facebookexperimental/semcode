@@ -3,6 +3,7 @@ use crate::types::row_defines_the_function;
 use crate::{CodeVectorizer, DatabaseManager};
 use anstream::stdout;
 use anyhow::Result;
+use futures::{stream, StreamExt, TryStreamExt};
 use owo_colors::OwoColorize as _;
 use std::fs::File;
 use std::io::Write;
@@ -34,6 +35,9 @@ pub struct LoreSearchOptions<'a> {
     pub snip_output: bool,
 }
 
+/// Per-match call lookups in flight at once for a regex function query.
+const CONCURRENT_LOOKUPS: usize = 16;
+
 /// Get functions called by the given function name - git-aware version
 async fn get_function_calls_git_aware(
     db: &DatabaseManager,
@@ -44,11 +48,6 @@ async fn get_function_calls_git_aware(
     db.get_function_callees_git_aware(function_name, git_sha)
         .await
         .or_else(|_| Ok(vec![]))
-}
-
-/// Get functions that call the given function name
-async fn get_function_callers(db: &DatabaseManager, function_name: &str) -> Result<Vec<String>> {
-    db.get_function_callers(function_name).await
 }
 
 /// Display call relationships for a function with truncation control
@@ -1312,7 +1311,9 @@ async fn query_function_or_macro_to_writer_with_options(
         }
         true => {
             // No exact match found, try regex search
-            let regex_functions = db.search_functions_regex_git_aware(name, git_sha).await?;
+            let mut regex_functions = db.search_functions_regex_git_aware(name, git_sha).await?;
+            regex_functions
+                .sort_by(|a, b| (&a.file_path, a.line_start).cmp(&(&b.file_path, b.line_start)));
 
             match regex_functions.is_empty() {
                 false => {
@@ -1329,13 +1330,17 @@ async fn query_function_or_macro_to_writer_with_options(
                         .iter()
                         .filter(|func| row_defines_the_function(&func.return_type, &func.body))
                         .collect();
-                    for func in &regex_definitions {
+                    // One lookup per match: run them concurrently, in match order.
+                    let calls_per_definition: Vec<Vec<String>> = stream::iter(&regex_definitions)
+                        .map(|func| get_function_calls_git_aware(db, &func.name, git_sha))
+                        .buffered(CONCURRENT_LOOKUPS)
+                        .try_collect()
+                        .await?;
+                    for (func, calls) in regex_definitions.iter().zip(&calls_per_definition) {
                         display_function_to_writer_with_options(func, writer, true)?;
-                        // Get and display calls (outgoing) for each function definition
-                        let calls = get_function_calls_git_aware(db, &func.name, git_sha).await?;
                         display_call_relationships_with_options(
                             &func.name,
-                            &calls,
+                            calls,
                             &[],
                             writer,
                             &DisplayCallOptions {
@@ -1348,11 +1353,13 @@ async fn query_function_or_macro_to_writer_with_options(
                     }
 
                     // Collect and display callers for all matched function definitions
-                    let mut all_callers = std::collections::HashSet::new();
-                    for func in &regex_definitions {
-                        let func_callers = get_function_callers(db, &func.name).await?;
-                        all_callers.extend(func_callers);
-                    }
+                    let callers_per_definition: Vec<Vec<String>> = stream::iter(&regex_definitions)
+                        .map(|func| db.get_function_callers_git_aware(&func.name, git_sha))
+                        .buffered(CONCURRENT_LOOKUPS)
+                        .try_collect()
+                        .await?;
+                    let all_callers: std::collections::BTreeSet<String> =
+                        callers_per_definition.into_iter().flatten().collect();
                     if !all_callers.is_empty() {
                         let callers: Vec<String> = all_callers.into_iter().collect();
                         writeln!(

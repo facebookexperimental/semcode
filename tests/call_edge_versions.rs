@@ -81,6 +81,23 @@ async fn callers_at(db: &DatabaseManager, callee: &str, revision: &str) -> Vec<S
     names
 }
 
+/// The callers `func <pattern>` prints at `revision`, in printed order.
+async fn regex_callers_at(db: &DatabaseManager, pattern: &str, revision: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    semcode::search::query_function_or_macro_to_writer_verbose(
+        db, pattern, revision, &mut out, true,
+    )
+    .await
+    .unwrap();
+    let printed = anstream::adapter::strip_bytes(&out).into_vec();
+    String::from_utf8(printed)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("← "))
+        .map(str::to_string)
+        .collect()
+}
+
 /// `a.c` changes in c1 and again in c2, and each change is indexed by its
 /// own `process_git_range()` call. The second run writes the edges of the
 /// second version of `a.c`; the first version's edges must still answer
@@ -242,6 +259,19 @@ async fn check_callers_at_each_tip(order: &[&str]) {
         callers_at(&db, "add_numbers", &branches.baseline).await,
         ["compute", "report"],
         "callers of add_numbers at the baseline tip"
+    );
+
+    // `func` with a pattern lists the callers of everything it matched, and
+    // those are read at the queried revision too.
+    assert_eq!(
+        regex_callers_at(&db, "add_num.*", &branches.master).await,
+        ["compute", "report", "scaled_sum"],
+        "callers listed by func add_num.* at the master tip"
+    );
+    assert_eq!(
+        regex_callers_at(&db, "add_num.*", &branches.baseline).await,
+        ["compute", "report"],
+        "callers listed by func add_num.* at the baseline tip"
     );
 }
 
