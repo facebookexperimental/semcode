@@ -72,6 +72,20 @@ enum StatCheck {
     MaybeDirty { racy: bool },
 }
 
+/// What reading a file the stat pass could not clear says about it.
+enum ContentCheck {
+    /// Missing, or not text.
+    Unreadable,
+    /// Unchanged since the previous build of the overlay.
+    Cached,
+    /// The content is HEAD's.
+    Clean,
+    Dirty {
+        meta: std::fs::Metadata,
+        content: String,
+    },
+}
+
 impl WorkdirIndex {
     /// Build a WorkdirIndex by scanning the working directory for uncommitted changes.
     ///
@@ -255,30 +269,62 @@ impl WorkdirIndex {
             .collect::<Result<_>>()?;
         let stat_clean = tracked.len() - unclean.len();
 
-        for (file, check) in &unclean {
-            let rel_path = file.path;
+        // Every file is unclean when the stats in the git index are stale, as
+        // in a copied checkout, so read and hash them in parallel. Only dirty
+        // content is kept.
+        let object_hash = repo.object_hash();
+        let check_content = |(file, check): &(&TrackedFile, StatCheck)| -> ContentCheck {
             let StatCheck::MaybeDirty { racy } = *check else {
-                continue; // File doesn't exist on disk (deleted)
+                return ContentCheck::Unreadable; // File doesn't exist on disk (deleted)
             };
-            let abs_path = workdir.join(rel_path);
+            let abs_path = workdir.join(file.path);
 
             // Slow path: the entry may be dirty, so stat the target now
             // for the cache keys.
-            let meta = match std::fs::metadata(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(meta) = std::fs::metadata(&abs_path) else {
+                return ContentCheck::Unreadable;
             };
             let (mtime_secs, mtime_nanos) = mtime_from_metadata(&meta);
-            let size = meta.len();
 
             // A racy stat match needs a content check even if the cache matches.
-            if let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) {
+            if let Some(cached) = prev_cache.and_then(|c| c.get(file.path)) {
                 if !racy
                     && cached.mtime_secs == mtime_secs
                     && cached.mtime_nanos == mtime_nanos
-                    && cached.size == size
+                    && cached.size == meta.len()
                 {
+                    return ContentCheck::Cached;
+                }
+            }
+
+            // Need to read and check this file
+            let Ok(content) = std::fs::read_to_string(&abs_path) else {
+                return ContentCheck::Unreadable;
+            };
+
+            // Compare content hash against HEAD OID directly. A file in the
+            // index but not in HEAD is staged and new.
+            let is_clean = file.head_oid.is_some_and(|head_oid| {
+                gix::objs::compute_hash(object_hash, gix::object::Kind::Blob, content.as_bytes())
+                    .is_ok_and(|workdir_oid| workdir_oid == head_oid)
+            });
+            if is_clean {
+                ContentCheck::Clean
+            } else {
+                ContentCheck::Dirty { meta, content }
+            }
+        };
+        let checked: Vec<ContentCheck> = unclean.par_iter().map(check_content).collect();
+
+        for ((file, _), check) in unclean.iter().zip(checked) {
+            let rel_path = file.path;
+            match check {
+                ContentCheck::Unreadable => {}
+                ContentCheck::Cached => {
                     // File unchanged since last workdir build — reuse cached results
+                    let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) else {
+                        continue;
+                    };
                     dirty_manifest.insert(rel_path.to_string(), cached.content_hash.clone());
                     insert_symbols(
                         &cached.functions,
@@ -290,49 +336,26 @@ impl WorkdirIndex {
                     );
                     file_cache.insert(rel_path.to_string(), cached.clone());
                     cache_hits += 1;
-                    continue;
                 }
-            }
-
-            // Need to read and check this file
-            let content = match std::fs::read_to_string(&abs_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            files_read += 1;
-
-            // Compare content hash against HEAD OID directly
-            let is_dirty = if let Some(head_oid) = file.head_oid {
-                match gix::objs::compute_hash(
-                    repo.object_hash(),
-                    gix::object::Kind::Blob,
-                    content.as_bytes(),
-                ) {
-                    Ok(workdir_oid) => {
-                        if workdir_oid != head_oid {
-                            tracked_hash_dirty += 1;
-                            true
-                        } else {
-                            tracked_hash_clean += 1;
-                            false
-                        }
+                ContentCheck::Clean => {
+                    files_read += 1;
+                    tracked_hash_clean += 1;
+                }
+                ContentCheck::Dirty { meta, content } => {
+                    files_read += 1;
+                    if file.head_oid.is_some() {
+                        tracked_hash_dirty += 1;
                     }
-                    Err(_) => true,
+                    mark_dirty_file(
+                        rel_path,
+                        &workdir.join(rel_path),
+                        &meta,
+                        content,
+                        &mut dirty_manifest,
+                        &mut dirty_files_to_analyze,
+                        &mut file_cache,
+                    );
                 }
-            } else {
-                true // In index but not in HEAD (staged new file)
-            };
-
-            if is_dirty {
-                mark_dirty_file(
-                    rel_path,
-                    &abs_path,
-                    &meta,
-                    content,
-                    &mut dirty_manifest,
-                    &mut dirty_files_to_analyze,
-                    &mut file_cache,
-                );
             }
         }
 
