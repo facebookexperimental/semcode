@@ -46,7 +46,7 @@ Run before every commit; all must pass:
 
 ```bash
 cargo fmt
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features bench -- -D warnings
 cargo test
 ```
 
@@ -57,7 +57,7 @@ Shared git hooks in `hooks/` enforce this. Enable them with
 `./setup-hooks.sh` (or `git config core.hooksPath hooks`):
 
 - `pre-commit`: `cargo fmt --check`, `cargo check --all-targets`, `cargo test`
-- `pre-push`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- `pre-push`: `cargo fmt --check`, `cargo clippy --all-targets --features bench -- -D warnings`, `cargo test`
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests.
 

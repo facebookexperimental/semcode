@@ -25,7 +25,7 @@ fi
 
 # Check clippy
 echo -ne "Checking clippy... "
-if cargo clippy --all-targets -- -D warnings &> /dev/null; then
+if cargo clippy --all-targets --features bench -- -D warnings &> /dev/null; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗${NC}"
