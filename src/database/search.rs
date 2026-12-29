@@ -846,11 +846,11 @@ impl SearchManager {
     /// Search types using regex patterns on the name column (git-aware)
     pub async fn search_types_regex_git_aware(
         &self,
-        pattern: &str,
+        regex: &regex::Regex,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
         let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
+        let escaped_pattern = regex.as_str().replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
         let files = self
@@ -918,14 +918,6 @@ impl SearchManager {
                         continue;
                     }
 
-                    // Apply regex matching in code since LanceDB has issues with combined conditions
-                    let regex = match regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        Ok(r) => r,
-                        Err(_) => continue, // Skip invalid regex patterns
-                    };
                     if !regex.is_match(name) {
                         continue;
                     }
@@ -1050,11 +1042,11 @@ impl SearchManager {
     /// Search typedefs using regex patterns on the name column (git-aware)
     pub async fn search_typedefs_regex_git_aware(
         &self,
-        pattern: &str,
+        regex: &regex::Regex,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
         let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
+        let escaped_pattern = regex.as_str().replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
         let files = self
@@ -1112,14 +1104,6 @@ impl SearchManager {
                         continue;
                     }
 
-                    // Apply regex matching in code since LanceDB has issues with combined conditions
-                    let regex = match regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        Ok(r) => r,
-                        Err(_) => continue, // Skip invalid regex patterns
-                    };
                     if !regex.is_match(name) {
                         continue;
                     }
@@ -1177,25 +1161,16 @@ impl SearchManager {
     /// Search functions using regex patterns on the name column (git-aware)
     pub async fn search_functions_regex_git_aware(
         &self,
-        pattern: &str,
+        regex: &regex::Regex,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
         let table = self.connection.open_table("functions").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
+        let escaped_pattern = regex.as_str().replace("'", "''");
 
         let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
         let files = self
             .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        // Apply regex matching in code
-        let regex = match regex::RegexBuilder::new(pattern)
-            .case_insensitive(true)
-            .build()
-        {
-            Ok(r) => r,
-            Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
-        };
 
         let mut metadata = Vec::new();
         for chunk in files.chunks(100) {
@@ -1207,7 +1182,7 @@ impl SearchManager {
                 .try_collect::<Vec<_>>()
                 .await?;
 
-            self.collect_functions(&results, Some(&regex), &mut metadata)?;
+            self.collect_functions(&results, Some(regex), &mut metadata)?;
         }
         self.function_store.load_function_bodies(metadata).await
     }
