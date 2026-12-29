@@ -872,11 +872,6 @@ pub struct TreeSitterAnalyzer {
     rust_parser: Parser,
     python_parser: Parser,
     zig_parser: Parser,
-    c_queries: &'static LanguageQueries,
-    cpp_queries: &'static LanguageQueries,
-    rust_queries: &'static LanguageQueries,
-    python_queries: &'static LanguageQueries,
-    zig_queries: &'static LanguageQueries,
     /// Read every `.h` file as C++, rather than choosing by its text.
     /// Per-index state, recorded in `schema_meta` when the index is built;
     /// off everywhere else, including every test.
@@ -1358,25 +1353,12 @@ impl TreeSitterAnalyzer {
         let mut zig_parser = Parser::new();
         zig_parser.set_language(&zig_language)?;
 
-        // Compiled once for the process, not once per analyzer: see
-        // c_queries() below.
-        let c_queries = Self::c_queries()?;
-        let cpp_queries = Self::cpp_queries()?;
-        let rust_queries = Self::rust_queries()?;
-        let python_queries = Self::python_queries()?;
-        let zig_queries = Self::zig_queries()?;
-
         Ok(TreeSitterAnalyzer {
             c_parser,
             cpp_parser,
             rust_parser,
             python_parser,
             zig_parser,
-            c_queries,
-            cpp_queries,
-            rust_queries,
-            python_queries,
-            zig_queries,
             headers_as_cpp: false,
         })
     }
@@ -1401,10 +1383,11 @@ impl TreeSitterAnalyzer {
     /// Compiled queries for one language, built on first use and shared by
     /// every analyzer after that.
     ///
-    /// Every file is analyzed with the same queries, and compiling them is
-    /// what building an analyzer costs, so they are built once rather than
-    /// once per file. A `Query` is immutable and `Send + Sync`, so one copy
-    /// serves every thread; a `Parser` is neither, and stays per-analyzer.
+    /// Every file is analyzed with the same queries, and compiling them takes
+    /// far longer than analyzing a file, so they are built once rather than
+    /// once per file, and only for a language some file is read as. A `Query`
+    /// is immutable and `Send + Sync`, so one copy serves every thread; a
+    /// `Parser` is neither, and stays per-analyzer.
     ///
     /// `OnceLock` takes no fallible initialiser, so a compile failure is kept
     /// as its message and returned to each caller.
@@ -2512,14 +2495,14 @@ impl TreeSitterAnalyzer {
         }
     }
 
-    /// Get the appropriate queries for a language
-    fn get_queries(&self, language: Language) -> &LanguageQueries {
+    /// Get the appropriate queries for a language, compiling them on first use
+    fn get_queries(&self, language: Language) -> Result<&'static LanguageQueries> {
         match language {
-            Language::C => self.c_queries,
-            Language::Cpp => self.cpp_queries,
-            Language::Rust => self.rust_queries,
-            Language::Python => self.python_queries,
-            Language::Zig => self.zig_queries,
+            Language::C => Self::c_queries(),
+            Language::Cpp => Self::cpp_queries(),
+            Language::Rust => Self::rust_queries(),
+            Language::Python => Self::python_queries(),
+            Language::Zig => Self::zig_queries(),
         }
     }
 
@@ -2568,7 +2551,7 @@ impl TreeSitterAnalyzer {
             source_root,
             language,
         };
-        let comments = self.extract_comments(&ctx);
+        let comments = self.extract_comments(&ctx)?;
         let raw_functions = self.extract_functions(&ctx, &comments)?;
         let mut raw_types = self.extract_types(&ctx, &comments)?;
         let mut raw_macros = Vec::new();
@@ -2649,7 +2632,7 @@ impl TreeSitterAnalyzer {
             source_root: None,
             language,
         };
-        self.extract_functions(&ctx, &self.extract_comments(&ctx))
+        self.extract_functions(&ctx, &self.extract_comments(&ctx)?)
     }
 
     /// Analyze source code directly with specified file path and git hash
@@ -3298,7 +3281,7 @@ impl TreeSitterAnalyzer {
     ) -> Result<FileAnalysis> {
         // Single pass: extract all calls once and map them to functions by byte ranges
         let mut extraction = Self::extract_all_calls_optimized(
-            self.get_queries(language),
+            self.get_queries(language)?,
             tree,
             source_code,
             language,
@@ -3325,7 +3308,7 @@ impl TreeSitterAnalyzer {
             source_root,
             language,
         };
-        let comments = self.extract_comments(&ctx);
+        let comments = self.extract_comments(&ctx)?;
 
         // Extract functions with embedded call data
         let ExtractedFunctions {
@@ -8846,7 +8829,7 @@ impl TreeSitterAnalyzer {
             }
             _ => Vec::new(),
         };
-        let queries = self.get_queries(ctx.language);
+        let queries = self.get_queries(ctx.language)?;
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(
             &queries.function_query,
@@ -9521,7 +9504,7 @@ impl TreeSitterAnalyzer {
     ) -> Result<Vec<FunctionInfo>> {
         // Use the optimized approach but without pre-computed calls (for compatibility)
         let extraction = Self::extract_all_calls_optimized(
-            self.get_queries(ctx.language),
+            self.get_queries(ctx.language)?,
             ctx.tree,
             ctx.source,
             ctx.language,
@@ -9532,8 +9515,8 @@ impl TreeSitterAnalyzer {
         Ok(functions)
     }
 
-    fn extract_comments<'a>(&self, ctx: &ExtractionContext<'a>) -> LeadingComments<'a> {
-        let queries = self.get_queries(ctx.language);
+    fn extract_comments<'a>(&self, ctx: &ExtractionContext<'a>) -> Result<LeadingComments<'a>> {
+        let queries = self.get_queries(ctx.language)?;
         let mut cursor = QueryCursor::new();
         let mut captures = cursor.captures(
             &queries.comment_query,
@@ -9552,7 +9535,7 @@ impl TreeSitterAnalyzer {
             }
         }
 
-        LeadingComments::new(ctx.source, comments)
+        Ok(LeadingComments::new(ctx.source, comments))
     }
 
     /// Every direct base each C++ class names, as written: `class Mid :
@@ -10135,7 +10118,7 @@ impl TreeSitterAnalyzer {
             source_root,
             language,
         } = *ctx;
-        let queries = self.get_queries(language);
+        let queries = self.get_queries(language)?;
         let mut cursor = QueryCursor::new();
         let mut captures =
             cursor.captures(&queries.type_query, tree.root_node(), source.as_bytes());
@@ -10282,7 +10265,7 @@ impl TreeSitterAnalyzer {
         language: Language,
     ) -> Result<Vec<TypeInfo>> {
         let typedef_query = self
-            .get_queries(language)
+            .get_queries(language)?
             .typedef_query
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No typedef query available for this language"))?;
@@ -10415,7 +10398,7 @@ impl TreeSitterAnalyzer {
         let mut registrations: Vec<Registration> = Vec::new();
         let mut argument_functions: Vec<ArgumentFunction> = Vec::new();
         let mut unresolved_edges: Vec<crate::types::UnresolvedEdge> = Vec::new();
-        let queries = self.get_queries(language);
+        let queries = self.get_queries(language)?;
         let mut cursor = QueryCursor::new();
         // matches(), not captures(): a match arrives once with every capture
         // present. captures() yields the same match repeatedly as each
@@ -24718,15 +24701,24 @@ mod tests {
 
     #[test]
     fn every_analyzer_shares_one_set_of_queries() {
-        // Compiling them is the whole cost of an analyzer, and one is built
+        // Compiling them dwarfs the rest of an analyzer, and one is built
         // per file. Two analyzers must point at the same queries, not hold
         // two copies of them.
         let first = TreeSitterAnalyzer::new().unwrap();
         let second = TreeSitterAnalyzer::new().unwrap();
 
-        assert!(std::ptr::eq(first.c_queries, second.c_queries));
-        assert!(std::ptr::eq(first.rust_queries, second.rust_queries));
-        assert!(std::ptr::eq(first.python_queries, second.python_queries));
+        for language in [
+            Language::C,
+            Language::Cpp,
+            Language::Rust,
+            Language::Python,
+            Language::Zig,
+        ] {
+            assert!(std::ptr::eq(
+                first.get_queries(language).unwrap(),
+                second.get_queries(language).unwrap()
+            ));
+        }
     }
 
     #[test]

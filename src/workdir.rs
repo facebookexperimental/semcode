@@ -10,6 +10,7 @@
 
 use anyhow::Result;
 use gix::bstr::ByteSlice;
+use rayon::prelude::*;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -60,6 +61,31 @@ pub struct WorkdirIndex {
     head_sha: Option<String>,
 }
 
+/// What comparing a tracked file's lstat with the git index says about it.
+enum StatCheck {
+    /// Unchanged since it was staged, and staged as HEAD has it.
+    Clean,
+    /// Not on disk.
+    Missing,
+    /// The content has to be checked. `racy` when the stat matched but is too
+    /// recent to be trusted.
+    MaybeDirty { racy: bool },
+}
+
+/// What reading a file the stat pass could not clear says about it.
+enum ContentCheck {
+    /// Missing, or not text.
+    Unreadable,
+    /// Unchanged since the previous build of the overlay.
+    Cached,
+    /// The content is HEAD's.
+    Clean,
+    Dirty {
+        meta: std::fs::Metadata,
+        content: String,
+    },
+}
+
 impl WorkdirIndex {
     /// Build a WorkdirIndex by scanning the working directory for uncommitted changes.
     ///
@@ -108,67 +134,94 @@ impl WorkdirIndex {
         let git_index = repo.open_index()?;
         let index_timestamp = git_index.timestamp();
         let stat_options = repo.stat_options()?;
+        tracing::info!("workdir: read git index: {:?}", t.elapsed());
 
-        // Build index map: path -> (stat, oid) for tracked files with supported extensions
-        struct IndexEntry {
-            stat: gix::index::entry::Stat,
-            oid: gix::ObjectId,
-        }
-        let mut index_map: HashMap<String, IndexEntry> = HashMap::new();
-        // Committed links are not files to parse: the indexer skips
-        // non-blob entries, so the overlay must too. Keyed on the index
-        // mode, not the workdir file kind: on a core.symlinks=false
-        // checkout the link is a plain text file, and only the mode says
-        // it is a link. Recorded separately so a regular file committed
-        // over a link still counts as new content below.
-        let mut link_paths: HashSet<String> = HashSet::new();
-        for entry in git_index.entries() {
-            let path = entry.path_in(git_index.path_backing());
-            if let Ok(path_str) = std::str::from_utf8(path) {
-                if is_supported_for_analysis(path_str) {
-                    if entry.mode == gix::index::entry::Mode::SYMLINK {
-                        link_paths.insert(path_str.to_string());
-                        continue;
-                    }
-                    index_map.insert(
-                        path_str.to_string(),
-                        IndexEntry {
-                            stat: entry.stat,
-                            oid: entry.id,
-                        },
-                    );
-                }
-            }
-        }
-        tracing::info!(
-            "workdir: read git index ({} tracked supported files): {:?}",
-            index_map.len(),
-            t.elapsed()
-        );
-
-        // Build HEAD tree manifest: relative_path -> git blob OID
-        // Only for supported files (used to detect staged-but-not-committed changes)
+        // HEAD's blobs, relative_path -> git blob OID, for supported files
+        // (used to detect staged-but-not-committed changes). Like `git
+        // status`, skip the tree walk when the index's cached root tree says
+        // that the index holds exactly HEAD's tree: git and gix invalidate
+        // that record on every staged change.
         let t = std::time::Instant::now();
+        let head_tree = repo.head_commit().ok().and_then(|c| c.tree().ok());
+        let index_is_head = !git_index.is_sparse()
+            && git_index
+                .tree()
+                .zip(head_tree.as_ref())
+                .is_some_and(|(cached, head)| cached.num_entries.is_some() && cached.id == head.id);
         let mut head_oids: HashMap<String, gix::ObjectId> = HashMap::new();
-        if let Ok(head_commit) = repo.head_commit() {
-            if let Ok(tree) = head_commit.tree() {
-                use gix::traverse::tree::Recorder;
-                let mut recorder = Recorder::default();
-                if tree.traverse().breadthfirst(&mut recorder).is_ok() {
-                    for entry in &recorder.records {
-                        if entry.mode.is_blob() {
-                            let path = entry.filepath.to_str_lossy();
-                            if is_supported_for_analysis(&path) {
-                                head_oids.insert(path.to_string(), entry.oid);
-                            }
+        if let Some(tree) = head_tree.filter(|_| !index_is_head) {
+            use gix::traverse::tree::Recorder;
+            let mut recorder = Recorder::default();
+            if tree.traverse().breadthfirst(&mut recorder).is_ok() {
+                for entry in &recorder.records {
+                    if entry.mode.is_blob() {
+                        let path = entry.filepath.to_str_lossy();
+                        if is_supported_for_analysis(&path) {
+                            head_oids.insert(path.to_string(), entry.oid);
                         }
                     }
                 }
             }
         }
         tracing::info!(
-            "workdir: HEAD tree walk ({} supported files): {:?}",
+            "workdir: HEAD tree (same as index: {}, {} supported files walked): {:?}",
+            index_is_head,
             head_oids.len(),
+            t.elapsed()
+        );
+
+        // Tracked files with supported extensions, in index order. Each
+        // takes its HEAD blob out of `head_oids`, which is left holding the
+        // files HEAD has and the index does not.
+        struct TrackedFile<'a> {
+            path: &'a str,
+            stat: gix::index::entry::Stat,
+            oid: gix::ObjectId,
+            head_oid: Option<gix::ObjectId>,
+        }
+        let t = std::time::Instant::now();
+        let mut tracked: Vec<TrackedFile> = Vec::new();
+        // Committed links are not files to parse: the indexer skips
+        // non-blob entries, so the overlay must too. Keyed on the index
+        // mode, not the workdir file kind: on a core.symlinks=false
+        // checkout the link is a plain text file, and only the mode says
+        // it is a link. Recorded separately so a regular file committed
+        // over a link still counts as new content below.
+        let mut link_paths: Vec<&str> = Vec::new();
+        for entry in git_index.entries() {
+            let Ok(path) = std::str::from_utf8(entry.path_in(git_index.path_backing())) else {
+                continue;
+            };
+            if !is_supported_for_analysis(path) {
+                continue;
+            }
+            if entry.mode == gix::index::entry::Mode::SYMLINK {
+                link_paths.push(path);
+                continue;
+            }
+            // An unmerged path has one entry per stage, side by side: the
+            // last one stands for the file.
+            if let Some(last) = tracked.last_mut().filter(|last| last.path == path) {
+                last.stat = entry.stat;
+                last.oid = entry.id;
+                continue;
+            }
+            let head_oid = if index_is_head {
+                // A submodule is not a blob, whatever its name ends in.
+                (!entry.mode.is_submodule()).then_some(entry.id)
+            } else {
+                head_oids.remove(path)
+            };
+            tracked.push(TrackedFile {
+                path,
+                stat: entry.stat,
+                oid: entry.id,
+                head_oid,
+            });
+        }
+        tracing::info!(
+            "workdir: {} tracked supported files: {:?}",
+            tracked.len(),
             t.elapsed()
         );
 
@@ -185,49 +238,94 @@ impl WorkdirIndex {
         let mut macros: HashMap<String, Vec<FunctionInfo>> = HashMap::new();
 
         let t = std::time::Instant::now();
-        let mut stat_clean = 0usize;
         let mut cache_hits = 0usize;
         let mut files_read = 0usize;
         let mut tracked_hash_dirty = 0usize;
         let mut tracked_hash_clean = 0usize;
 
-        for (rel_path, idx_entry) in &index_map {
-            let abs_path = workdir.join(rel_path);
-
-            let gix_meta = match gix::index::fs::Metadata::from_path_no_follow(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue, // File doesn't exist on disk (deleted)
-            };
-            // Fast path first: a no-follow lstat is all a clean file
-            // costs. The target stat and the content read wait for a file
-            // the fast path did not clear.
+        // Fast path first: a no-follow lstat is all a clean file costs, and
+        // one per tracked file adds up, so they run in parallel. The target
+        // stat and the content read wait for a file the fast path did not
+        // clear.
+        let check_stat = |file: &TrackedFile| -> Result<StatCheck> {
+            let gix_meta =
+                match gix::index::fs::Metadata::from_path_no_follow(&workdir.join(file.path)) {
+                    Ok(m) => m,
+                    Err(_) => return Ok(StatCheck::Missing),
+                };
             let workdir_stat = gix::index::entry::Stat::from_fs(&gix_meta)?;
-            let matches_index = idx_entry.stat.matches(&workdir_stat, stat_options);
+            let matches_index = file.stat.matches(&workdir_stat, stat_options);
             // A stat match at the index timestamp can hide a same-size edit.
             let racy = matches_index && workdir_stat.is_racy(index_timestamp, stat_options);
-            if matches_index && !racy && head_oids.get(rel_path) == Some(&idx_entry.oid) {
-                stat_clean += 1;
-                continue;
+            if matches_index && !racy && file.head_oid == Some(file.oid) {
+                return Ok(StatCheck::Clean);
             }
+            Ok(StatCheck::MaybeDirty { racy })
+        };
+        let unclean: Vec<(&TrackedFile, StatCheck)> = tracked
+            .par_iter()
+            .map(|file| Ok((file, check_stat(file)?)))
+            .filter(|checked| !matches!(checked, Ok((_, StatCheck::Clean))))
+            .collect::<Result<_>>()?;
+        let stat_clean = tracked.len() - unclean.len();
+
+        // Every file is unclean when the stats in the git index are stale, as
+        // in a copied checkout, so read and hash them in parallel. Only dirty
+        // content is kept.
+        let object_hash = repo.object_hash();
+        let check_content = |(file, check): &(&TrackedFile, StatCheck)| -> ContentCheck {
+            let StatCheck::MaybeDirty { racy } = *check else {
+                return ContentCheck::Unreadable; // File doesn't exist on disk (deleted)
+            };
+            let abs_path = workdir.join(file.path);
 
             // Slow path: the entry may be dirty, so stat the target now
             // for the cache keys.
-            let meta = match std::fs::metadata(&abs_path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(meta) = std::fs::metadata(&abs_path) else {
+                return ContentCheck::Unreadable;
             };
             let (mtime_secs, mtime_nanos) = mtime_from_metadata(&meta);
-            let size = meta.len();
 
             // A racy stat match needs a content check even if the cache matches.
-            if let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) {
+            if let Some(cached) = prev_cache.and_then(|c| c.get(file.path)) {
                 if !racy
                     && cached.mtime_secs == mtime_secs
                     && cached.mtime_nanos == mtime_nanos
-                    && cached.size == size
+                    && cached.size == meta.len()
                 {
+                    return ContentCheck::Cached;
+                }
+            }
+
+            // Need to read and check this file
+            let Ok(content) = std::fs::read_to_string(&abs_path) else {
+                return ContentCheck::Unreadable;
+            };
+
+            // Compare content hash against HEAD OID directly. A file in the
+            // index but not in HEAD is staged and new.
+            let is_clean = file.head_oid.is_some_and(|head_oid| {
+                gix::objs::compute_hash(object_hash, gix::object::Kind::Blob, content.as_bytes())
+                    .is_ok_and(|workdir_oid| workdir_oid == head_oid)
+            });
+            if is_clean {
+                ContentCheck::Clean
+            } else {
+                ContentCheck::Dirty { meta, content }
+            }
+        };
+        let checked: Vec<ContentCheck> = unclean.par_iter().map(check_content).collect();
+
+        for ((file, _), check) in unclean.iter().zip(checked) {
+            let rel_path = file.path;
+            match check {
+                ContentCheck::Unreadable => {}
+                ContentCheck::Cached => {
                     // File unchanged since last workdir build — reuse cached results
-                    dirty_manifest.insert(rel_path.clone(), cached.content_hash.clone());
+                    let Some(cached) = prev_cache.and_then(|c| c.get(rel_path)) else {
+                        continue;
+                    };
+                    dirty_manifest.insert(rel_path.to_string(), cached.content_hash.clone());
                     insert_symbols(
                         &cached.functions,
                         &cached.types,
@@ -236,51 +334,28 @@ impl WorkdirIndex {
                         &mut types,
                         &mut macros,
                     );
-                    file_cache.insert(rel_path.clone(), cached.clone());
+                    file_cache.insert(rel_path.to_string(), cached.clone());
                     cache_hits += 1;
-                    continue;
                 }
-            }
-
-            // Need to read and check this file
-            let content = match std::fs::read_to_string(&abs_path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            files_read += 1;
-
-            // Compare content hash against HEAD OID directly
-            let is_dirty = if let Some(head_oid) = head_oids.get(rel_path) {
-                match gix::objs::compute_hash(
-                    repo.object_hash(),
-                    gix::object::Kind::Blob,
-                    content.as_bytes(),
-                ) {
-                    Ok(workdir_oid) => {
-                        if workdir_oid != *head_oid {
-                            tracked_hash_dirty += 1;
-                            true
-                        } else {
-                            tracked_hash_clean += 1;
-                            false
-                        }
+                ContentCheck::Clean => {
+                    files_read += 1;
+                    tracked_hash_clean += 1;
+                }
+                ContentCheck::Dirty { meta, content } => {
+                    files_read += 1;
+                    if file.head_oid.is_some() {
+                        tracked_hash_dirty += 1;
                     }
-                    Err(_) => true,
+                    mark_dirty_file(
+                        rel_path,
+                        &workdir.join(rel_path),
+                        &meta,
+                        content,
+                        &mut dirty_manifest,
+                        &mut dirty_files_to_analyze,
+                        &mut file_cache,
+                    );
                 }
-            } else {
-                true // In index but not in HEAD (staged new file)
-            };
-
-            if is_dirty {
-                mark_dirty_file(
-                    rel_path,
-                    &abs_path,
-                    &meta,
-                    content,
-                    &mut dirty_manifest,
-                    &mut dirty_files_to_analyze,
-                    &mut file_cache,
-                );
             }
         }
 
@@ -326,11 +401,16 @@ impl WorkdirIndex {
             dirty_files_to_analyze.len()
         );
 
-        // Check for deleted files (in HEAD but not on disk)
+        // Check for deleted files (in HEAD but not on disk). A file the stat
+        // pass found clean is on disk.
         let t = std::time::Instant::now();
-        for rel_path in head_oids.keys() {
+        let unclean_in_head = unclean
+            .iter()
+            .filter(|(file, _)| file.head_oid.is_some())
+            .map(|(file, _)| file.path);
+        for rel_path in unclean_in_head.chain(head_oids.keys().map(String::as_str)) {
             if !workdir.join(rel_path).exists() {
-                deleted_files.insert(rel_path.clone());
+                deleted_files.insert(rel_path.to_string());
             }
         }
         tracing::info!(
@@ -980,6 +1060,36 @@ int multiply(int a, int b) {
         assert!(!index.is_empty());
         assert!(index.is_dirty("new.c"));
         assert!(index.find_function("multiply").is_some());
+    }
+
+    /// The index can hold a whole, valid tree that is not HEAD's: after a
+    /// soft reset every file matches the index, and what HEAD lacks shows
+    /// only against HEAD's own tree.
+    #[test]
+    fn a_soft_reset_leaves_the_commit_dirty() {
+        let (_tmpdir, repo_path) = create_test_repo();
+        fs::write(
+            repo_path.join("test.c"),
+            "int subtract(int a, int b) { return a - b; }\n",
+        )
+        .unwrap();
+        fs::remove_file(repo_path.join("test.h")).unwrap();
+        git_commit(&repo_path, "second");
+        assert!(WorkdirIndex::build(&repo_path).unwrap().is_empty());
+
+        let status = std::process::Command::new("git")
+            .args(["reset", "--soft", "HEAD~1"])
+            .current_dir(&repo_path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let index = WorkdirIndex::build(&repo_path).unwrap();
+        assert!(index.is_dirty("test.c"));
+        assert!(index.find_function("subtract").is_some());
+        assert!(index.is_deleted("test.h"));
     }
 
     #[test]
