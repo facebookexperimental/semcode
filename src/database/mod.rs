@@ -158,6 +158,8 @@ pub(crate) fn parse_call_edges(json: &str) -> Result<Vec<crate::types::CallEdge>
     })
 }
 
+pub(crate) use search::FUZZY_LIMIT;
+
 #[cfg(test)]
 mod tests {
     use super::{parse_call_edges, parse_call_list};

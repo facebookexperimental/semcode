@@ -1092,21 +1092,7 @@ impl TypedefStore {
             }
         };
 
-        // Extract underlying type from definition field
-        let (underlying_type, actual_definition) = if definition.starts_with("// Underlying type: ")
-        {
-            if let Some(newline_pos) = definition.find('\n') {
-                let underlying_line = &definition[20..newline_pos]; // Skip "// Underlying type: "
-                let actual_def = &definition[newline_pos + 1..];
-                (underlying_line.to_string(), actual_def.to_string())
-            } else {
-                // Fallback if format is unexpected
-                ("unknown".to_string(), definition.to_string())
-            }
-        } else {
-            // No underlying type info embedded, use definition as-is
-            ("unknown".to_string(), definition.to_string())
-        };
+        let (underlying_type, definition) = decode_typedef(definition);
 
         Ok(Some(TypedefInfo {
             name: name_array.value(row).to_string(),
@@ -1114,7 +1100,34 @@ impl TypedefStore {
             git_file_hash: git_file_hash_array.value(row).to_string(),
             line_start: line_array.value(row) as u32,
             underlying_type,
-            definition: actual_definition,
+            definition,
         }))
+    }
+}
+
+pub(super) fn decode_typedef(definition: String) -> (String, String) {
+    let Some(text) = definition.strip_prefix("// Underlying type: ") else {
+        return ("unknown".into(), definition);
+    };
+    match text.split_once('\n') {
+        Some((underlying, declaration)) => (underlying.to_owned(), declaration.to_owned()),
+        None => ("unknown".into(), definition),
+    }
+}
+
+impl TypeInfo {
+    pub(super) fn into_typedef(self) -> Option<TypedefInfo> {
+        if self.kind != "typedef" {
+            return None;
+        }
+        let (underlying_type, definition) = decode_typedef(self.definition);
+        Some(TypedefInfo {
+            name: self.name,
+            file_path: self.file_path,
+            git_file_hash: self.git_file_hash,
+            line_start: self.line_start,
+            underlying_type,
+            definition,
+        })
     }
 }
