@@ -8,6 +8,8 @@ use lancedb::connection::Connection;
 use lancedb::index::{scalar::BTreeIndexBuilder, scalar::FtsIndexBuilder, Index as LanceIndex};
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use lancedb::table::{CompactionOptions, OptimizeAction, OptimizeOptions};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1057,6 +1059,7 @@ impl SchemaManager {
             return Ok(None);
         };
         let headers_as_cpp = self.recorded_headers_as_cpp().await?.unwrap_or(false);
+        let mut expected_versions: HashMap<OsString, String> = HashMap::new();
         loop {
             let files = batch
                 .column_by_name("file")
@@ -1072,7 +1075,17 @@ impl SchemaManager {
                 // (extractor_version_for_file): a hand-rolled lookup here
                 // drifts from the writer whenever a new path class (like
                 // the asm scanner's `N+asm-M`) appears on one side only.
-                let expected = crate::extractor_version_for_file(Path::new(file), headers_as_cpp);
+                // It reads nothing but the extension, and every query runs
+                // this over every file, so ask once per extension.
+                let path = Path::new(file);
+                let extension = path.extension().unwrap_or_default();
+                if !expected_versions.contains_key(extension) {
+                    expected_versions.insert(
+                        extension.to_owned(),
+                        crate::extractor_version_for_file(path, headers_as_cpp),
+                    );
+                }
+                let expected = &expected_versions[extension];
                 if version != Some(expected.as_str()) {
                     return Ok(Some(true));
                 }
