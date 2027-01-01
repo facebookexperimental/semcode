@@ -23,6 +23,9 @@ mod vectorizer;
 pub mod workdir;
 pub mod worktree;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Query functionality modules
 pub mod callchain;
 pub mod coverage;
@@ -50,7 +53,7 @@ pub use database::macro_via::{
 pub use database::processed_files::ProcessedFileRecord;
 pub use database::resolution::{Evidence, IndirectCaller};
 pub use database::SCHEMA_VERSION;
-pub use database::{DatabaseManager, LoreIdState, LoreInsertOutcome};
+pub use database::{DatabaseManager, LoreIdState, LoreInsertOutcome, TypeMatches};
 pub use database_utils::process_database_path;
 pub use git::{get_git_sha, get_git_sha_for_workdir};
 pub use hash::{compute_content_hash, compute_file_hash};
