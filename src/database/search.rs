@@ -40,6 +40,21 @@ pub(crate) struct FunctionLocation {
     pub line_start: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TypeSelection {
+    Types,
+    Typedefs,
+}
+
+impl TypeSelection {
+    pub(super) fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::Types => kind != "typedef",
+            Self::Typedefs => kind == "typedef",
+        }
+    }
+}
+
 pub struct SearchManager {
     connection: Connection,
     git_repo_path: String,

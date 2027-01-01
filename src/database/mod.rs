@@ -30,7 +30,7 @@ mod type_references;
 mod types;
 mod vectors;
 
-pub use connection::{DatabaseManager, LoreIdState, LoreInsertOutcome};
+pub use connection::{DatabaseManager, LoreIdState, LoreInsertOutcome, TypeMatches};
 
 use anyhow::Result;
 use arrow::array::{Array, BooleanArray, RecordBatch, StringArray};
