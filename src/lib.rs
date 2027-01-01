@@ -23,6 +23,9 @@ mod vectorizer;
 pub mod workdir;
 pub mod worktree;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // Query functionality modules
 pub mod callchain;
 pub mod coverage;
