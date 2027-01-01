@@ -354,18 +354,9 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let mut results = Vec::new();
-        for (name, funcs) in &self.functions {
-            if re.is_match(name) {
-                results.extend(funcs.iter());
-            }
-        }
-        for (name, macs) in &self.macros {
-            if re.is_match(name) {
-                results.extend(macs.iter());
-            }
-        }
-        results
+        self.all_functions_iter()
+            .filter(|function| re.is_match(&function.name))
+            .collect()
     }
 
     /// Find a type by exact name in the working directory overlay.
@@ -388,13 +379,9 @@ impl WorkdirIndex {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        let mut results = Vec::new();
-        for (name, tys) in &self.types {
-            if re.is_match(name) {
-                results.extend(tys.iter());
-            }
-        }
-        results
+        self.all_types_iter()
+            .filter(|ty| re.is_match(&ty.name))
+            .collect()
     }
 
     /// Count distinct dirty-worktree entities that call or reference target names.
