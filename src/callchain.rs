@@ -2535,8 +2535,22 @@ async fn write_callees_per_definition(
     } else {
         Vec::new()
     };
+    // What a definition calls through a member is in no callee list, and
+    // each definition has its own: told apart by the lines they cover.
+    let dispatched = db
+        .resolve_dispatches_in(&[name.to_string()], git_sha)
+        .await?;
+    let dispatched = dispatched.get(name).map(Vec::as_slice).unwrap_or_default();
     let mut cache = crate::database::callee_resolution::ForwardResolutionCache::new();
     for definition in answering {
+        let through_members: Vec<_> = dispatched
+            .iter()
+            .filter(|site| {
+                site.typed_method
+                    && site.file_path == definition.file_path
+                    && (definition.line_start..=definition.line_end).contains(&site.line)
+            })
+            .collect();
         // The owner first where there is one; an unqualified row reads as
         // it always has.
         if let Some(owner) = definition.qualifier.as_deref() {
@@ -2557,7 +2571,7 @@ async fn write_callees_per_definition(
                 crate::types::under(definition.guard.as_deref()).yellow()
             )?;
         }
-        if definition.callees.is_empty() {
+        if definition.callees.is_empty() && through_members.is_empty() {
             writeln!(writer, "    calls nothing")?;
             continue;
         }
@@ -2593,6 +2607,16 @@ async fn write_callees_per_definition(
                 write_direct_callee_details(db, edge, ctx, git_sha, &mut cache, true, true, writer)
                     .await?;
             }
+        }
+        for site in through_members {
+            writeln!(
+                writer,
+                "    {}->{} (line {}) reaches {}",
+                site.receiver_expr.bright_black(),
+                site.member.cyan(),
+                site.line,
+                site.targets.join(", ").yellow()
+            )?;
         }
     }
     Ok(())
