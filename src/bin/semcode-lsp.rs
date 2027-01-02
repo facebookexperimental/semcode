@@ -152,8 +152,7 @@ impl SemcodeLspBackend {
         let git_sha_guard = self.git_sha.lock().await;
         // Functions and macros live in one table, so one lookup answers for
         // both; asking twice was the same question twice.
-        let (functions, type_result, typedef_result) = if let Some(git_sha) = git_sha_guard.as_ref()
-        {
+        let places: Vec<(String, u32)> = if let Some(git_sha) = git_sha_guard.as_ref() {
             let mut functions = db
                 .find_all_functions_git_aware(identifier_name, git_sha)
                 .await
@@ -176,31 +175,49 @@ impl SemcodeLspBackend {
                         || func.line_start != chosen.function.line_start
                 });
             }
-            let typ = db.find_type_git_aware(identifier_name, git_sha).await;
-            let typedef = db.find_typedef_git_aware(identifier_name, git_sha).await;
-            (functions, typ, typedef)
+            if functions.is_empty() {
+                let matches = db
+                    .find_types_and_typedefs_git_aware(identifier_name, git_sha)
+                    .await
+                    .unwrap_or_default();
+                // Types lead so clients that jump to the first location keep
+                // the same priority. Return every matching declaration.
+                matches
+                    .types
+                    .into_iter()
+                    .map(|ty| (ty.file_path, ty.line_start))
+                    .chain(
+                        matches
+                            .typedefs
+                            .into_iter()
+                            .map(|alias| (alias.file_path, alias.line_start)),
+                    )
+                    .collect()
+            } else {
+                functions
+                    .into_iter()
+                    .map(|func| (func.file_path, func.line_start))
+                    .collect()
+            }
         } else {
-            // Fall back to non-git-aware lookup
             let functions = db
                 .find_all_functions(identifier_name)
                 .await
                 .unwrap_or_default();
-            let typ = db.find_type(identifier_name).await;
-            let typedef = db.find_typedef(identifier_name).await;
-            (functions, typ, typedef)
+            if !functions.is_empty() {
+                functions
+                    .into_iter()
+                    .map(|func| (func.file_path, func.line_start))
+                    .collect()
+            } else if let Ok(Some(ty)) = db.find_type(identifier_name).await {
+                vec![(ty.file_path, ty.line_start)]
+            } else if let Ok(Some(alias)) = db.find_typedef(identifier_name).await {
+                vec![(alias.file_path, alias.line_start)]
+            } else {
+                Vec::new()
+            }
         };
         drop(git_sha_guard);
-
-        // Prioritize: function > macro > type > typedef
-        let places: Vec<(String, u32)> = match (&functions, type_result, typedef_result) {
-            (functions, _, _) if !functions.is_empty() => functions
-                .iter()
-                .map(|func| (func.file_path.clone(), func.line_start))
-                .collect(),
-            (_, Ok(Some(typ)), _) => vec![(typ.file_path, typ.line_start)],
-            (_, _, Ok(Some(typedef))) => vec![(typedef.file_path, typedef.line_start)],
-            _ => return Vec::new(),
-        };
 
         // Convert relative file paths to absolute paths using git repo path
         let repo_path_guard = self.git_repo_path.lock().await;
@@ -269,19 +286,18 @@ impl SemcodeLspBackend {
                 // Try in priority order
                 if let Ok(Some(func)) = db.find_function_git_aware(&caller_name, git_sha).await {
                     (func.file_path, func.line_start)
-                } else if let Ok(Some(mac)) =
-                    db.find_function_git_aware(&caller_name, git_sha).await
-                {
-                    (mac.file_path, mac.line_start)
-                } else if let Ok(Some(typ)) = db.find_type_git_aware(&caller_name, git_sha).await {
-                    (typ.file_path, typ.line_start)
-                } else if let Ok(Some(typedef)) =
-                    db.find_typedef_git_aware(&caller_name, git_sha).await
-                {
-                    (typedef.file_path, typedef.line_start)
                 } else {
-                    drop(git_sha_guard);
-                    continue;
+                    let matches = db
+                        .find_types_and_typedefs_git_aware(&caller_name, git_sha)
+                        .await
+                        .unwrap_or_default();
+                    if let Some(ty) = matches.types.into_iter().next() {
+                        (ty.file_path, ty.line_start)
+                    } else if let Some(alias) = matches.typedefs.into_iter().next() {
+                        (alias.file_path, alias.line_start)
+                    } else {
+                        continue;
+                    }
                 }
             } else {
                 // Try in priority order

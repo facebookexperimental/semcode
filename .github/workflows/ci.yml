@@ -73,6 +73,20 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --check
 
+      # Cargo won't compile a file that a suite forgot to declare.
+      - name: Check integration test modules
+        run: |
+          for suite in tests/*/main.rs; do
+            for file in "${suite%/*}"/*.rs; do
+              [[ "$file" == "$suite" ]] && continue
+              module=$(basename "$file" .rs)
+              grep -Fxq "mod $module;" "$suite" || {
+                echo "Missing mod $module; in $suite"
+                exit 1
+              }
+            done
+          done
+
       # Stands in for `cargo check --all-targets` from pre-commit, which it
       # subsumes: clippy fails on the compile errors check would report, and
       # on the lints pre-push asks for.
@@ -150,29 +164,30 @@ jobs:
       - name: sccache (compiler cache across Cargo.lock bumps)
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # Integration binaries are the long pole (each links a ~1GB semcode
-      # binary), so they shard across jobs. The shard assignment is computed
-      # from the tracked test files at run time: a new tests/*.rs file joins
-      # a shard with no workflow edit. `git ls-files` (not `ls`) keeps local
-      # scratch files out of CI.
+      # Ask Cargo for test targets so tests/name.rs and tests/name/main.rs
+      # both join a shard automatically. Each suite runs all its modules.
       - name: cargo test (integration shard)
+        shell: bash
         env:
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: 3
         run: |
-          mapfile -t TESTS < <(git ls-files 'tests/*.rs' | xargs -n1 basename | sed 's/\.rs$//' | sort)
+          targets=$(cargo metadata --format-version 1 --no-deps |
+            jq -er '.packages[].targets[] | select(.kind == ["test"]) | .name' | sort)
+          mapfile -t TESTS <<< "$targets"
           ARGS=()
-          i=0
+          # Start the rotation on shard 1 to give calls_handover less work.
+          i=1
           for t in "${TESTS[@]}"; do
             # Slow binaries pinned one per shard (measured PR #181 run
             # 46698734302, 2026-12-01: calls_handover 336s,
             # tu_callgraph_resolution 61s, macro_via 61s, rest <=14s).
-            # The remainder spreads round-robin; re-pin if the suite
-            # changes shape.
+            # Keep the two largest grouped suites off the slowest shard.
+            # Spread the remaining targets round-robin.
             case "$t" in
               calls_handover) s=0 ;;
-              tu_callgraph_resolution) s=1 ;;
-              macro_via) s=2 ;;
+              tu_callgraph_resolution|cpp) s=1 ;;
+              macro_via|python|python_mro) s=2 ;;
               *) s=$((i % SHARD_COUNT)); i=$((i + 1)) ;;
             esac
             if [ "$s" -eq "$SHARD" ]; then
@@ -180,7 +195,7 @@ jobs:
             fi
           done
           if [ "${#ARGS[@]}" -eq 0 ]; then
-            echo "shard $SHARD of $SHARD_COUNT holds no tests (${#TESTS[@]} files); fix the matrix"
+            echo "shard $SHARD of $SHARD_COUNT holds no tests (${#TESTS[@]} targets); fix the matrix"
             exit 1
           fi
           cargo test "${ARGS[@]}"
