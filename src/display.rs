@@ -441,7 +441,7 @@ pub fn display_type_to_writer(type_info: &TypeInfo, writer: &mut dyn Write) -> R
         writer,
         "Name: {} {}",
         type_info.kind.magenta(),
-        type_info.name.yellow()
+        crate::types::qualified_name(&type_info.name, type_info.qualifier.as_deref()).yellow()
     )?;
     writeln!(writer, "File: {}", type_info.file_path.cyan())?;
     writeln!(writer, "Hash: {}", type_info.git_file_hash.bright_black())?;

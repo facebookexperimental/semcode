@@ -1181,6 +1181,8 @@ async fn query_function_or_macro_to_writer_with_options(
     writer: &mut dyn Write,
     verbose: bool,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     let search_msg = format!(
         "Searching for function: {} (git SHA: {})",
         name.cyan(),
@@ -1450,6 +1452,8 @@ pub async fn query_type_or_typedef_to_writer(
     git_sha: &str,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    let spelled = db.csharp_spelling(name, git_sha).await?;
+    let name = spelled.as_deref().unwrap_or(name);
     // Handle "struct", "union", "enum" prefixes
     let clean_name = name
         .trim_start_matches("struct ")

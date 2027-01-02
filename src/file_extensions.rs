@@ -22,6 +22,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "rs",  // Rust source files
     "py",  // Python source files
     "zig", // Zig source files
+    "cs",  // C# source files
     "S",   // Assembly sources (uppercase only; lowercase `.s` is compiler output)
 ];
 
@@ -114,6 +115,7 @@ mod tests {
         assert!(is_supported_for_analysis("test.hpp"));
         assert!(is_supported_for_analysis("test.py"));
         assert!(is_supported_for_analysis("test.zig"));
+        assert!(is_supported_for_analysis("test.cs"));
         assert!(is_supported_for_analysis("test.S"));
         assert!(!is_supported_for_analysis("test.s"));
         assert!(!is_supported_for_analysis("test.txt"));
@@ -130,6 +132,7 @@ mod tests {
         assert!(!is_c_cpp_file("test.rs"));
         assert!(!is_c_cpp_file("test.py"));
         assert!(!is_c_cpp_file("test.zig"));
+        assert!(!is_c_cpp_file("test.cs"));
     }
 
     #[test]

@@ -65,6 +65,7 @@ chrono-english = "0.2"  # Natural language date parsing
 base64 = "0.23"         # Base64 decoding for MIME-encoded email bodies
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 tokio-util = "0.7"     # CancellationToken shared with rmcp
+tree-sitter-c-sharp = "0.25"
 mimalloc = "3.7.3"      # Global allocator: indexing is allocation-heavy across many threads
 
 [dev-dependencies]
