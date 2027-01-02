@@ -23,6 +23,7 @@ enum SurveyLanguage {
     Rust,
     Python,
     Zig,
+    CSharp,
 }
 
 impl SurveyLanguage {
@@ -33,6 +34,7 @@ impl SurveyLanguage {
             "rs" => Some(Self::Rust),
             "py" => Some(Self::Python),
             "zig" => Some(Self::Zig),
+            "cs" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -86,7 +88,7 @@ pub fn survey_file(workspace_root: &Path, requested_path: &Path) -> Result<FileS
     // the same bail as every other unscanned extension.
     let Some(language) = SurveyLanguage::from_path(&path) else {
         bail!(
-            "unsupported source file '{}'; expected C, C++, Rust, Python, or Zig",
+            "unsupported source file '{}'; expected C, C++, Rust, Python, Zig, or C#",
             path.display()
         );
     };
@@ -98,6 +100,7 @@ pub fn survey_file(workspace_root: &Path, requested_path: &Path) -> Result<FileS
         SurveyLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
         SurveyLanguage::Python => tree_sitter_python::LANGUAGE.into(),
         SurveyLanguage::Zig => tree_sitter_zig::LANGUAGE.into(),
+        SurveyLanguage::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
     };
     parser.set_language(&grammar)?;
     let tree = parser
@@ -264,6 +267,8 @@ fn is_basic_type(language: SurveyLanguage, name: &str) -> bool {
             "None" | "bool" | "int" | "float" | "complex" | "str" | "bytes" | "bytearray"
         ),
         SurveyLanguage::Zig => is_zig_basic_type(name),
+        // The grammar gives these a node of their own.
+        SurveyLanguage::CSharp => matches!(name, "var" | "dynamic"),
     }
 }
 
@@ -329,6 +334,7 @@ fn walk(node: Node<'_>, source: &[u8], language: SurveyLanguage, out: &mut Surve
         SurveyLanguage::Rust => extract_rust(node, source, out),
         SurveyLanguage::Python => extract_python(node, source, out),
         SurveyLanguage::Zig => extract_zig(node, source, out),
+        SurveyLanguage::CSharp => extract_csharp(node, source, out),
     }
 
     let mut cursor = node.walk();
@@ -500,6 +506,52 @@ fn extract_zig(node: Node<'_>, source: &[u8], out: &mut SurveyBuilder) {
     }
 }
 
+fn extract_csharp(node: Node<'_>, source: &[u8], out: &mut SurveyBuilder) {
+    let name = |node: Node<'_>| {
+        node.child_by_field_name("name")
+            .and_then(|name| text(name, source))
+    };
+    match node.kind() {
+        "method_declaration" | "constructor_declaration" | "local_function_statement" => {
+            out.functions_defined
+                .extend(name(node).map(|name| (name, line(node))));
+        }
+        "destructor_declaration" => {
+            out.functions_defined
+                .extend(name(node).map(|name| (format!("~{name}"), line(node))));
+        }
+        "class_declaration" | "struct_declaration" | "enum_declaration" => {
+            let prefix = node.kind().trim_end_matches("_declaration");
+            out.types_defined
+                .extend(name(node).map(|name| (format!("{prefix} {name}"), line(node))));
+        }
+        "record_declaration" | "interface_declaration" | "delegate_declaration" => {
+            out.types_defined
+                .extend(name(node).map(|name| (name, line(node))));
+        }
+        "invocation_expression" => record_call(node, source, out),
+        _ => {}
+    }
+    // A type inside a type is read with the type that holds it.
+    if node.kind().ends_with("_type") || node.kind() == "tuple_element" {
+        return;
+    }
+    let source = std::str::from_utf8(source).unwrap_or_default();
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    while more {
+        let child = cursor.node();
+        let is_type = matches!(cursor.field_name(), Some("type" | "returns"))
+            || (node.kind() == "base_list" && child.kind() != "argument_list");
+        if is_type {
+            for name in crate::csharp::names_in_type(child, source) {
+                increment(&mut out.types_mentioned, name);
+            }
+        }
+        more = cursor.goto_next_sibling();
+    }
+}
+
 fn zig_type_binding(node: Node<'_>, source: &[u8]) -> Option<String> {
     let mut cursor = node.walk();
     let is_type = node.children(&mut cursor).any(|child| {
@@ -665,7 +717,7 @@ pub fn file_funcs_json(workspace_root: &Path, requested_path: &Path) -> Result<S
     let (root, path) = resolve_source_path(workspace_root, requested_path)?;
     if SurveyLanguage::from_path(&path).is_none() {
         bail!(
-            "unsupported source file '{}'; expected C, C++, Rust, Python, or Zig",
+            "unsupported source file '{}'; expected C, C++, Rust, Python, Zig, or C#",
             path.display()
         );
     }

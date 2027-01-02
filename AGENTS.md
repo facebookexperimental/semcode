@@ -7,7 +7,7 @@ Guidance for coding agents working in this repository.
 Semcode is a code search and analysis tool written in Rust. It parses
 codebases with Tree-sitter, stores functions, types, macros, call edges and
 git history in a LanceDB database, and optionally adds embeddings for
-semantic search. It indexes C, C++, Rust, Python and Zig (default extensions:
+semantic search. It indexes C, C++, Rust, Python, Zig and C# (default extensions:
 `c,h,rs,zig`; see `src/file_extensions.rs`). It can also index
 lore.kernel.org mailing-list archives (see `docs/lore.md`).
 

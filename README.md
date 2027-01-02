@@ -16,6 +16,12 @@ with tree-sitter, including 0.16 type builtins (`@Int`, `@Struct`,
 `@Union`, `@Enum`, `@Tuple`, `@Pointer`, `@Fn`, `@EnumLiteral`) and
 packed union backing integers.
 
+C# indexing: add `cs` to `--extensions`. Namespaces and nested types are
+part of a method's owner, written with `::` (`App::Core::Box::Open`), and
+`callers` finds the calls made through a typed field, property, parameter
+or local. See [the schema notes](docs/schema.md#12-dispatch_sites) for what
+the source has to state for a call to be found.
+
 Now with lore indexing!  semcode-index --lore lkml,netdev (or any list names) will
 pull down the latest git archive from those lists.  See [the lore documentation](docs/lore.md)
 for more details.  This is a database schema change, so you'll need to reindex.
@@ -26,7 +32,7 @@ you'll need to reindex your database.
 
 ## Features
 
-- **Fast indexing** of C/C++, Rust, Python, and Zig codebases using Tree-sitter
+- **Fast indexing** of C/C++, Rust, Python, Zig, and C# codebases using Tree-sitter
   (HIP and CUDA sources are read as C++: add `hip,cu,cuh` to `--extensions`;
   a kernel launch is recorded as a call to the kernel; a `.h` header is read
   as C++ when code outside its `#if` blocks, include guards aside, uses C++

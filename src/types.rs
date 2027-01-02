@@ -1004,6 +1004,10 @@ pub fn row_defines_the_function(return_type: &str, body: &str) -> bool {
 /// real body. Parenthesised groups go away before the brace test; strings
 /// ride along untouched so a paren inside one cannot unbalance the scan.
 ///
+/// A C# member may give its body as an expression, `int F() => 1;`: that is
+/// a definition that ends like a prototype. `<=>` is C++'s operator, whose
+/// declaration is a prototype like any other.
+///
 /// A C++20 constrained declaration keeps its requirement body outside
 /// every parenthesis (`... requires requires(T x) { x.y; };`), so it reads
 /// as a definition. Constraints with requirement bodies are rare in indexed
@@ -1036,7 +1040,8 @@ pub fn text_is_prototype(body: &str) -> bool {
         return false;
     }
     let flat = strip_parenthesised(code);
-    !code.starts_with('#') && !flat.contains('{') && code.ends_with(';')
+    let has_arrow_body = flat.replace("<=>", "").contains("=>");
+    !code.starts_with('#') && !flat.contains('{') && !has_arrow_body && code.ends_with(';')
 }
 
 /// The text with every parenthesised group removed: `int g(int n = {})`
