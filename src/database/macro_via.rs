@@ -1836,6 +1836,15 @@ fn row_in_snapshot(
         .is_some_and(|hash| hash == git_file_hash)
 }
 
+/// Workdir text of a dirty file, decoded lossily as the overlay decodes
+/// it, so an edit holding a non-UTF-8 byte is still read. `None` where the
+/// file is unreadable.
+fn dirty_text(db: &DatabaseManager, file_path: &str) -> Option<String> {
+    std::fs::read(std::path::Path::new(db.repo_path()).join(file_path))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Blob text at the snapshot revision. `None` where the file is absent or
 /// unreadable there; the caller falls back to overlay rows.
 fn blob_text_at(
@@ -1892,9 +1901,7 @@ pub async fn file_scopes(
     let map = if let Some(map) = cached {
         map
     } else if snapshot.dirty.contains(file_path) {
-        let map = std::fs::read_to_string(std::path::Path::new(db.repo_path()).join(file_path))
-            .ok()
-            .map(|text| rescan_preprocessor(&text));
+        let map = dirty_text(db, file_path).map(|text| rescan_preprocessor(&text));
         snapshot
             .rescans
             .borrow_mut()
@@ -4188,10 +4195,7 @@ async fn site_binding_evaluates(
         return Ok(true);
     };
     let text = if snapshot.dirty.contains(site_file) {
-        std::path::Path::new(db.repo_path())
-            .join(site_file)
-            .to_str()
-            .and_then(|path| std::fs::read_to_string(path).ok())
+        dirty_text(db, site_file)
     } else {
         snapshot.note_blob();
         blob_text_at(db.repo_path(), &snapshot.git_sha, site_file, &snapshot.repo)?
@@ -5566,8 +5570,7 @@ async fn enclosing_body_for(
         }
     }
     if snapshot.dirty.contains(site_file) {
-        let path = std::path::Path::new(db.repo_path()).join(site_file);
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(text) = dirty_text(db, site_file) {
             out.push((text, 1));
         }
     } else {
@@ -6229,8 +6232,7 @@ pub fn overlay_call_sites(
         return Ok(cached.clone());
     }
     let mut sites = Vec::new();
-    let path = std::path::Path::new(db.repo_path()).join(file);
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Some(text) = dirty_text(db, file) {
         let mut parser = tree_sitter::Parser::new();
         if parser.set_language(&tree_sitter_c::LANGUAGE.into()).is_ok() {
             if let Some(tree) = parser.parse(&text, None) {
@@ -6310,7 +6312,7 @@ pub fn call_arities(
     }
     let mut arities = Vec::new();
     let text = if snapshot.dirty.contains(file) {
-        std::fs::read_to_string(std::path::Path::new(db.repo_path()).join(file)).ok()
+        dirty_text(db, file)
     } else {
         snapshot.note_blob();
         blob_text_at(db.repo_path(), &snapshot.git_sha, file, &snapshot.repo).unwrap_or(None)
@@ -6406,7 +6408,7 @@ pub fn site_is_live(db: &DatabaseManager, snapshot: &ViaSnapshot, file: &str, li
             .any(|(start, end)| *start <= line && line <= *end);
     }
     let text = if snapshot.dirty.contains(file) {
-        std::fs::read_to_string(std::path::Path::new(db.repo_path()).join(file)).ok()
+        dirty_text(db, file)
     } else {
         snapshot.note_blob();
         blob_text_at(db.repo_path(), &snapshot.git_sha, file, &snapshot.repo).unwrap_or(None)
@@ -6437,8 +6439,7 @@ pub fn dirty_line_contains(
     needle: &str,
 ) -> bool {
     if !snapshot.dirty_lines.borrow().contains_key(file) {
-        let lines = std::path::Path::new(db.repo_path()).join(file);
-        let lines = std::fs::read_to_string(&lines)
+        let lines = dirty_text(db, file)
             .map(|text| text.lines().map(str::to_string).collect())
             .unwrap_or_default();
         snapshot
