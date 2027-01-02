@@ -12,6 +12,30 @@ We actively welcome your pull requests.
 5. Make sure your code lints.
 6. If you haven't already, complete the Contributor License Agreement ("CLA").
 
+## Running tests during development
+
+Cargo links each integration test target separately. Related tests share
+one binary under `tests/<suite>/main.rs`. Use the suite name to build just
+that integration target and a module or test name to narrow the run.
+
+```bash
+cargo test --lib                         # library unit tests
+cargo test --test cpp                    # all C++ modules
+cargo test --test cpp typed_member_calls::
+cargo test --test database schema_version::
+cargo test --test calls_handover         # standalone integration target
+cargo test                                # full suite, including doctests
+```
+
+For example, to add a C++ test module, create `tests/cpp/operators.rs`
+and add `mod operators;` to `tests/cpp/main.rs`. Tests within a suite can
+run concurrently in the same process. Use independent temporary directories
+and set environment variables on child commands. Keep a standalone
+`tests/<name>.rs` target when a suite needs process isolation.
+
+Before committing, run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`
+and the full `cargo test` suite.
+
 ## Kernel Style DCO contributions
 This project is aimed at the kernel community, and they use the developer 
 certificate of origin instead of CLAs like the one described below.

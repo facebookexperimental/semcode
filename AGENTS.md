@@ -61,9 +61,12 @@ Shared git hooks in `hooks/` enforce this. Enable them with
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests.
 
-Integration tests live in `tests/`. Tests that create their own git
-repositories must not depend on the caller's `GIT_*` environment variables
-(the pre-commit hook unsets them for this reason).
+Integration tests live in `tests/`. Prefer adding a module to an existing
+suite and declaring it in `tests/<suite>/main.rs` to avoid linking another
+copy of the database dependencies. See `CONTRIBUTING.md` for focused test
+commands. Tests that create their own git repositories must not depend on
+the caller's `GIT_*` environment variables (the pre-commit hook unsets them
+for this reason).
 
 ## Repository layout
 
@@ -152,13 +155,14 @@ explicitly about history across commits.
 
 The database is very large. Filter in LanceDB with `.only_if()` instead of
 reading a table and filtering in Rust, unless the operation is inherently a
-full scan. Escape values placed in filter strings:
+full scan. Double single quotes in LanceDB string literals. Preserve
+backslashes in regex patterns so the regex engine receives escapes like `\w`.
 
 ```rust
-let escaped = pattern.replace('\\', "\\\\").replace('\'', "''");
+let escaped = pattern.replace('\'', "''");
 let rows = table
     .query()
-    .only_if(format!("regexp_match(content, '{}')", escaped))
+    .only_if(format!("regexp_like(content, '{}')", escaped))
     .execute()
     .await?;
 ```
@@ -180,7 +184,7 @@ Points that are easy to get wrong:
 - Call relationships live in `call_edges`; indirect calls in
   `dispatch_sites` and `registrations`.
 - `schema_meta` records what wrote the index; schema changes need a version
-  bump (see `tests/schema_version.rs`).
+  bump (see `tests/database/schema_version.rs`).
 
 ## Code conventions
 

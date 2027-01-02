@@ -271,12 +271,12 @@ async fn mcp_query_type_or_typedef(
     name: &str,
     git_sha: &str,
 ) -> Result<String> {
-    // Always use git-aware methods
-    // Use exact git-aware lookup methods (which load full definitions)
-    let type_results = db.find_types_git_aware(name, git_sha).await?;
-    let typedef_result = db.find_typedef_git_aware(name, git_sha).await?;
+    let semcode::TypeMatches {
+        types: type_results,
+        typedefs,
+    } = db.find_types_and_typedefs_git_aware(name, git_sha).await?;
 
-    if type_results.is_empty() && typedef_result.is_none() {
+    if type_results.is_empty() && typedefs.is_empty() {
         return Ok(format!(
             "Type or typedef '{name}' not found at git SHA {git_sha}{}",
             absence_suffix(db, git_sha).await
@@ -303,9 +303,9 @@ async fn mcp_query_type_or_typedef(
             type_info.definition
         ));
     }
-    if let Some(typedef) = typedef_result {
+    for typedef in typedefs {
         result.push_str(&format!(
-            "Typedef: {} (git SHA: {})\nFile: {}:{}\nUnderlying Type: {}\n\nDefinition:\n{}",
+            "Typedef: {} (git SHA: {})\nFile: {}:{}\nUnderlying Type: {}\n\nDefinition:\n{}\n\n",
             typedef.name,
             git_sha,
             typedef.file_path,
