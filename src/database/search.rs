@@ -40,11 +40,32 @@ pub(crate) struct FunctionLocation {
     pub line_start: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TypeSelection {
+    Types,
+    Typedefs,
+}
+
+impl TypeSelection {
+    pub(super) fn matches(self, kind: &str) -> bool {
+        match self {
+            Self::Types => kind != "typedef",
+            Self::Typedefs => kind == "typedef",
+        }
+    }
+}
+
 pub struct SearchManager {
     connection: Connection,
     git_repo_path: String,
     content_store: ContentStore,
     function_store: FunctionStore,
+}
+
+fn name_regex_filter(pattern: &str) -> String {
+    // Double SQL quotes. Regex escapes such as \w must reach the matcher unchanged.
+    let escaped = pattern.replace("'", "''");
+    format!("regexp_like(name, '(?i){escaped}')")
 }
 
 impl SearchManager {
@@ -843,118 +864,57 @@ impl SearchManager {
         Ok(types)
     }
 
-    /// Search types using regex patterns on the name column (git-aware)
     pub async fn search_types_regex_git_aware(
         &self,
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypeInfo>> {
+        self.regex_types(pattern, git_sha, TypeSelection::Types)
+            .await
+    }
+
+    async fn regex_types(
+        &self,
+        pattern: &str,
+        git_sha: &str,
+        selection: TypeSelection,
+    ) -> Result<Vec<TypeInfo>> {
+        let Ok(regex) = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+        else {
+            return Ok(Vec::new());
+        };
         let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-
-        let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
         let files = self
-            .candidate_files(table.query().only_if(where_clause), None, git_sha)
+            .candidate_files(
+                table.query().only_if(name_regex_filter(pattern)),
+                None,
+                git_sha,
+            )
             .await?;
-
+        let store = super::types::TypeStore::new(self.connection.clone());
         let mut types = Vec::new();
         for chunk in files.chunks(100) {
-            let results = table
+            let mut batches = table
                 .query()
                 .only_if(super::file_versions_filter(chunk))
                 .execute()
-                .await?
-                .try_collect::<Vec<_>>()
                 .await?;
-
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let kind_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let size_array = batch
-                    .column(5)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let fields_array = batch
-                    .column(6)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let definition_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-
-                for i in 0..batch.num_rows() {
-                    let kind = kind_array.value(i);
-                    let name = name_array.value(i);
-
-                    // Filter out typedefs
-                    if kind == "typedef" {
+            while let Some(batch) = batches.try_next().await? {
+                let names = get_column::<StringArray>(&batch, "name")?;
+                let kinds = get_column::<StringArray>(&batch, "kind")?;
+                for row in 0..batch.num_rows() {
+                    if !selection.matches(kinds.value(row)) || !regex.is_match(names.value(row)) {
                         continue;
                     }
-
-                    // Apply regex matching in code since LanceDB has issues with combined conditions
-                    let regex = match regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        Ok(r) => r,
-                        Err(_) => continue, // Skip invalid regex patterns
-                    };
-                    if !regex.is_match(name) {
-                        continue;
+                    if let Some(mut ty) = store.extract_type_from_batch(&batch, row).await? {
+                        ty.types = None;
+                        types.push(ty);
                     }
-
-                    let fields: Vec<FieldInfo> = serde_json::from_str(fields_array.value(i))?;
-                    let size = if size_array.is_null(i) {
-                        None
-                    } else {
-                        Some(size_array.value(i) as u64)
-                    };
-
-                    let definition = self.resolve_definition(definition_hash_array, i).await?;
-
-                    types.push(TypeInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_array.value(i) as u32,
-                        kind: kind.to_string(),
-                        size,
-                        members: fields,
-                        definition,
-                        types: None,
-                        qualifier: crate::database::optional_string_column(batch, i, "qualifier"),
-                    });
                 }
             }
         }
-
         Ok(types)
     }
 
@@ -1053,95 +1013,13 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<TypedefInfo>> {
-        let table = self.connection.open_table("types").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-
-        let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
-        let files = self
-            .candidate_files(table.query().only_if(where_clause), None, git_sha)
+        let types = self
+            .regex_types(pattern, git_sha, TypeSelection::Typedefs)
             .await?;
-
-        let mut typedefs = Vec::new();
-        for chunk in files.chunks(100) {
-            let results = table
-                .query()
-                .only_if(super::file_versions_filter(chunk))
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
-
-            for batch in &results {
-                let name_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let file_path_array = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let git_hash_array = batch
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-                let line_array = batch
-                    .column(3)
-                    .as_any()
-                    .downcast_ref::<arrow::array::Int64Array>()
-                    .unwrap();
-                let kind_array = batch
-                    .column(4)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .unwrap();
-                let definition_hash_array = batch
-                    .column(7)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .unwrap();
-
-                for i in 0..batch.num_rows() {
-                    let kind = kind_array.value(i);
-                    let name = name_array.value(i);
-
-                    // Filter to only include typedefs
-                    if kind != "typedef" {
-                        continue;
-                    }
-
-                    // Apply regex matching in code since LanceDB has issues with combined conditions
-                    let regex = match regex::RegexBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        Ok(r) => r,
-                        Err(_) => continue, // Skip invalid regex patterns
-                    };
-                    if !regex.is_match(name) {
-                        continue;
-                    }
-
-                    let definition = self.resolve_definition(definition_hash_array, i).await?;
-
-                    let underlying_type = "unknown".to_string();
-                    let actual_definition = definition;
-
-                    typedefs.push(TypedefInfo {
-                        name: name_array.value(i).to_string(),
-                        file_path: file_path_array.value(i).to_string(),
-                        git_file_hash: git_hash_array.value(i).to_string(),
-                        line_start: line_array.value(i) as u32,
-                        underlying_type,
-                        definition: actual_definition,
-                    });
-                }
-            }
-        }
-
-        Ok(typedefs)
+        Ok(types
+            .into_iter()
+            .filter_map(TypeInfo::into_typedef)
+            .collect())
     }
 
     /// Search functions using regex patterns on the name column
@@ -1180,22 +1058,17 @@ impl SearchManager {
         pattern: &str,
         git_sha: &str,
     ) -> Result<Vec<FunctionInfo>> {
+        let Ok(regex) = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+        else {
+            return Ok(Vec::new());
+        };
         let table = self.connection.open_table("functions").execute().await?;
-        let escaped_pattern = pattern.replace("'", "''");
-
-        let where_clause = format!("regexp_like(name, '{escaped_pattern}')");
+        let where_clause = name_regex_filter(pattern);
         let files = self
             .candidate_files(table.query().only_if(where_clause), None, git_sha)
             .await?;
-
-        // Apply regex matching in code
-        let regex = match regex::RegexBuilder::new(pattern)
-            .case_insensitive(true)
-            .build()
-        {
-            Ok(r) => r,
-            Err(_) => return Ok(Vec::new()), // Return empty for invalid regex patterns
-        };
 
         let mut metadata = Vec::new();
         for chunk in files.chunks(100) {
