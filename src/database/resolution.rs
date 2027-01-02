@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::RwLock;
 
-use crate::types::{DispatchSite, Registration, ARRAY_ELEMENT_MEMBER};
+use crate::types::{DispatchSite, FunctionInfo, Registration, ARRAY_ELEMENT_MEMBER};
 
 /// A call site that can reach a function without naming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,142 @@ impl IndirectCaller {
         self.evidence.is_type_matched()
             || self.site_kind == crate::types::DispatchKind::LsmHookInt.as_str()
             || self.site_kind == crate::types::DispatchKind::LsmHookVoid.as_str()
+    }
+}
+
+/// The callers of one definition, and what the list does not hold.
+#[derive(Debug, Clone, Default)]
+pub struct CallersAbout {
+    pub callers: Vec<IndirectCaller>,
+    /// The other definitions of the name and owner whose callers are not in
+    /// `callers`, each with the number of call sites that reach it.
+    pub left_out: Vec<(FunctionInfo, usize)>,
+    /// How many of the call sites fit one of the other definitions as well.
+    pub undecided: usize,
+}
+
+impl CallersAbout {
+    /// What a denial is about: the name, with the place where only one of its
+    /// definitions is meant.
+    pub fn subject(&self, name: &str, function: &FunctionInfo) -> String {
+        if self.left_out.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}@{}:{}", function.file_path, function.line_start)
+        }
+    }
+}
+
+/// Counts the call sites that reach each definition of a name, while an
+/// answer about one of them is put together.
+pub(crate) struct OverloadTally<'a> {
+    about: Option<&'a FunctionInfo>,
+    /// The reader named this definition, rather than its name.
+    picked: bool,
+    /// Beside each definition, the sites that reach it and not `about`, and
+    /// whether one reaches both.
+    others: Vec<(FunctionInfo, usize, bool)>,
+    undecided: usize,
+}
+
+impl<'a> OverloadTally<'a> {
+    pub fn new(about: Option<&'a FunctionInfo>, picked: bool) -> Self {
+        OverloadTally {
+            about,
+            picked,
+            others: Vec::new(),
+            undecided: 0,
+        }
+    }
+
+    /// The definitions the name addresses.
+    pub fn define(&mut self, definitions: &[FunctionInfo]) {
+        self.others = definitions
+            .iter()
+            .filter(|one| {
+                self.about
+                    .is_some_and(|about| about.qualifier == one.qualifier)
+                    && self.leaves_out(one.qualifier.as_deref(), &one.file_path, one.line_start)
+            })
+            .map(|one| (one.clone(), 0, false))
+            .collect();
+    }
+
+    /// The definition the reader picked, where one was.
+    pub fn picked(&self) -> Option<&'a FunctionInfo> {
+        self.about.filter(|_| self.picked)
+    }
+
+    fn is_about(&self, file: &str, line: u32) -> bool {
+        self.about
+            .is_some_and(|about| about.file_path == file && about.line_start == line)
+    }
+
+    /// Whether the callers of this definition stay out of the answer. One
+    /// picked definition is all its answer is about. A name is answered with
+    /// one of the overloads of a file.
+    pub fn leaves_out(&self, owner: Option<&str>, file: &str, line: u32) -> bool {
+        let Some(about) = self.about else {
+            return false;
+        };
+        !self.is_about(file, line)
+            && (self.picked || (about.qualifier.as_deref() == owner && about.file_path == file))
+    }
+
+    /// The definition asked about, where it is one of these.
+    pub fn preferred<'b>(&self, definitions: &[&'b FunctionInfo]) -> Option<&'b FunctionInfo> {
+        definitions
+            .iter()
+            .copied()
+            .find(|one| self.is_about(&one.file_path, one.line_start))
+    }
+
+    /// One call site, and the definitions its arguments fit.
+    pub fn count<'b>(&mut self, reached: impl Iterator<Item = &'b FunctionInfo>) {
+        let reached: Vec<&FunctionInfo> = reached.collect();
+        let here = self.preferred(&reached);
+        let mut fits_another = false;
+        for (other, sites, shared) in &mut self.others {
+            if !reached
+                .iter()
+                .any(|one| one.file_path == other.file_path && one.line_start == other.line_start)
+            {
+                continue;
+            }
+            match here {
+                None => *sites += 1,
+                Some(here) => {
+                    *shared = true;
+                    fits_another |= !never_built_together(here, other);
+                }
+            }
+        }
+        self.undecided += usize::from(fits_another);
+    }
+
+    /// The definitions whose callers are missing from the answer, and how
+    /// many sites could not be decided. A definition that shares every site
+    /// it has misses none, and the other arm of an `#if` without a caller of
+    /// its own is the same function in another build.
+    pub fn finish(self) -> (Vec<(FunctionInfo, usize)>, usize) {
+        let about = self.about;
+        let left_out = self
+            .others
+            .into_iter()
+            .filter(|(other, sites, shared)| {
+                *sites > 0
+                    || !(*shared || about.is_some_and(|about| never_built_together(about, other)))
+            })
+            .map(|(other, sites, _)| (other, sites))
+            .collect();
+        (left_out, self.undecided)
+    }
+}
+
+fn never_built_together(one: &FunctionInfo, other: &FunctionInfo) -> bool {
+    match (one.guard.as_deref(), other.guard.as_deref()) {
+        (Some(one), Some(other)) => crate::guard::excludes(one, other),
+        _ => false,
     }
 }
 

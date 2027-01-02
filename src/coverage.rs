@@ -40,6 +40,8 @@ pub struct Coverage {
     pub not_indexed: Vec<(String, usize)>,
     /// Tracked C++ files (by extension), whatever the index was built for.
     pub cpp_files: usize,
+    /// Tracked C# files, where the index was built for them.
+    pub csharp_files: usize,
     /// Whether `.h` was indexed with each header read as C unless its code
     /// uses C++, rather than every header as C++, as the index records.
     pub headers_by_text: bool,
@@ -54,6 +56,7 @@ impl Coverage {
     {
         let mut with_indexed_extension = 0;
         let mut cpp_files = 0;
+        let mut csharp_files = 0;
         let mut other: HashMap<String, usize> = HashMap::new();
         for path in paths {
             if crate::file_extensions::is_c_cpp_file(path)
@@ -68,6 +71,7 @@ impl Coverage {
                 .unwrap_or_default();
             if !ext.is_empty() && extensions.contains(&ext) {
                 with_indexed_extension += 1;
+                csharp_files += usize::from(ext == "cs");
             } else {
                 *other.entry(ext).or_default() += 1;
             }
@@ -79,6 +83,7 @@ impl Coverage {
             with_indexed_extension,
             not_indexed,
             cpp_files,
+            csharp_files,
             headers_by_text: false,
         }
     }
@@ -104,6 +109,19 @@ impl Coverage {
             )
         } else {
             String::new()
+        }
+    }
+
+    /// What an answer about data leaves out: the reader of C# files records
+    /// calls and types, and no access and no installed function. "" where the
+    /// index holds no C#.
+    pub fn csharp_data_limit(&self) -> String {
+        match self.csharp_files {
+            0 => String::new(),
+            count => format!(
+                "Note: {count} C# (.cs) files are in this tree. Where their code reads, sets or \
+                 installs a field, property or event is not recorded; search the source text."
+            ),
         }
     }
 
@@ -218,6 +236,14 @@ pub async fn absence_note(db: &DatabaseManager, git_sha: &str) -> String {
         .unwrap_or_default()
 }
 
+/// [`Coverage::csharp_data_limit`] at `git_sha`.
+pub async fn csharp_data_note(db: &DatabaseManager, git_sha: &str) -> String {
+    coverage_at(db, git_sha)
+        .await
+        .map(|c| c.csharp_data_limit())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +337,14 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("could not read"), "{note}");
+    }
+
+    #[test]
+    fn an_answer_about_data_says_that_csharp_is_not_in_it() {
+        let paths = ["a.c", "b.cs", "c.cs"];
+        let limit = |list: &[&str]| Coverage::from_paths(paths, &exts(list)).csharp_data_limit();
+        assert!(limit(&["c", "cs"]).contains("2 C# (.cs) files"));
+        // Not indexed: the coverage line says that.
+        assert_eq!(limit(&["c"]), "");
     }
 }

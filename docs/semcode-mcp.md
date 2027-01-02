@@ -63,6 +63,12 @@ In the call-graph tools below (`find_callers`, `find_calls`,
 `find_callchain`), both sides of a call edge include functions and
 function-like macros.
 
+Their `name` may be `name@file:line`, for one of several definitions of a
+name: overloads differ in nothing else. The file can be the end of its path,
+and the line any line of the definition. An answer about one definition says
+which others it leaves out, how many call sites each of them has, and the name
+to ask with.
+
 **find_function**: search for functions and macros
   - name: function/macro name, or a regex
   - also displays details on callers and callees
